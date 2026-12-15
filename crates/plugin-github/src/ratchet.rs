@@ -1,0 +1,85 @@
+//! Stage 4 [`PostHook`] validating code anchors and enforcing [`triage_git::domain::PrBlockingPolicy`].
+
+use triage_git::CodePrDomain;
+use triage_git::artifacts::DiffArtifact;
+use triage_git::diff::is_line_in_diff_hunks;
+use triage_git::domain::PrOutcome;
+use triage_proto::artifact::ContextScope;
+use triage_proto::domain::RuleMode;
+use triage_proto::hooks::{HookError, HookMeta, PostHook};
+use triage_proto::stages::{AnchorPlacement, Brief, BriefStageInput, ReadOnlyContext};
+
+/// Stage 4 post-hook validating anchors against [`DiffArtifact::diff`] and ratcheting policy verdicts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnchorAndVerdictRatchetHook;
+
+impl AnchorAndVerdictRatchetHook {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl HookMeta for AnchorAndVerdictRatchetHook {
+    fn name(&self) -> &'static str {
+        "triage.github/anchor-and-verdict-ratchet"
+    }
+}
+
+impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContext<CodePrDomain>>
+    for AnchorAndVerdictRatchetHook
+{
+    fn after(
+        &self,
+        _input: &BriefStageInput<CodePrDomain>,
+        mut brief: Brief<CodePrDomain>,
+        ctx: &ReadOnlyContext<CodePrDomain>,
+    ) -> Result<Brief<CodePrDomain>, HookError> {
+        let diff_rec = ctx
+            .view(ContextScope::Full)
+            .get::<DiffArtifact>()
+            .map_err(|e| HookError::new(self.name(), e.to_string()))?;
+        let parsed_diff = diff_rec.as_ref().map(|r| &r.payload.diff);
+        let policy = &ctx.policy().policy;
+        let (mut has_visible, mut should_block) = (false, false);
+
+        for bf in &mut brief.findings {
+            let eff = policy.effective_rule(&bf.finding.rule_id);
+            bf.effective_mode = eff.mode;
+            bf.weight_bps = eff.weight_bps;
+            bf.placement = match (&bf.finding.anchor, parsed_diff) {
+                (None, _) => AnchorPlacement::Unanchored,
+                (Some(a), Some(d)) if is_line_in_diff_hunks(d, a) => {
+                    AnchorPlacement::Anchored(a.clone())
+                }
+                (Some(a), Some(_)) => AnchorPlacement::SummaryOnly {
+                    reason: format!(
+                        "anchor {}:{}..={} is outside diff hunks",
+                        a.path, a.start_line, a.end_line
+                    ),
+                },
+                (Some(a), None) => AnchorPlacement::SummaryOnly {
+                    reason: format!(
+                        "diff artifact unavailable to validate {}:{}..={}",
+                        a.path, a.start_line, a.end_line
+                    ),
+                },
+            };
+            if matches!(eff.mode, RuleMode::Comment | RuleMode::Block) {
+                has_visible = true;
+                should_block |= policy
+                    .ext
+                    .blocking_policy
+                    .is_blocking(eff.mode, bf.finding.ext.severity);
+            }
+        }
+
+        brief.blocking = should_block;
+        if has_visible && brief.outcome == PrOutcome::Pass {
+            brief.outcome = PrOutcome::AuthorFix;
+        } else if !has_visible && brief.outcome == PrOutcome::AuthorFix {
+            brief.outcome = PrOutcome::Pass;
+        }
+        Ok(brief)
+    }
+}

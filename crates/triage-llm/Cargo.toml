@@ -1,0 +1,13 @@
+[package]
+name = "triage-llm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

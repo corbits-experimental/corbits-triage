@@ -1,0 +1,168 @@
+//! Declarative analyzer specifications, security path matching, and the 5 default review lenses.
+
+use std::path::Path;
+
+use triage_git::artifacts::{
+    ChangedFilesArtifact, DiffArtifact, FactsArtifact, RegressionsArtifact,
+};
+use triage_llm::client::ReasoningEffort;
+use triage_proto::artifact::{ArtifactSpec, ContextScope};
+use triage_proto::keys::{ArtifactKey, KeyError};
+
+pub const PLUGIN_ID_INTENT: &str = "triage.review.intent";
+pub const PLUGIN_ID_ARCHITECTURE: &str = "triage.review.architecture";
+pub const PLUGIN_ID_LOGIC: &str = "triage.review.logic";
+pub const PLUGIN_ID_CONTRACTS: &str = "triage.review.contracts";
+pub const PLUGIN_ID_SECURITY: &str = "triage.review.security";
+
+const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors credential \
+    credentials crypt crypto csp csrf env iam jwt migration migrations oauth oauth2 oidc perm \
+    permission permissions perms pii privacy rbac redact redaction sandbox sandboxing sanitize \
+    sanitizer secret secrets security session sessions sql ssl tls token tokens webhook webhooks";
+
+const INTENT_INSTRUCTIONS: &str = "\
+### Intent, Necessity & Scope
+Review the pull request through this lens using the shared diff, pull request facts, linked documents, and workspace checkout:
+1. Verify that the implementation satisfies every stated requirement and explicit constraint in the pull request and linked specs.
+2. Inspect full changed files, callers, and `git log` history in the workspace when needed to confirm concrete intent gaps, broken user-facing behavior, or undeclared behavioral shifts.
+3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral or requirement defects.
+4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const ARCHITECTURE_INSTRUCTIONS: &str = "\
+### Architecture, Patterns & Ownership Boundaries
+Review the pull request through this lens using the shared diff, facts, linked documents, and workspace checkout:
+1. Inspect full changed modules and sibling implementations in the workspace to verify layer boundaries, repository conventions, and single sources of truth for state or policy.
+2. Report concrete defects such as logic placed in the wrong layer, duplicated control paths, broken public exports, leaky abstractions, or resource teardown bugs.
+3. Report code changes that leave documented invariants, schemas, or module contracts stale.
+4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const LOGIC_INSTRUCTIONS: &str = "\
+### Line-by-Line Logic & Edge-Case Audit
+Review changed production code line by line for concrete correctness defects:
+1. Read full changed functions and callers in the workspace to verify null, empty, zero, and boundary handling on realistic inputs from callers or external data.
+2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, and reachability.
+3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior.
+4. Focus strictly on concrete correctness defects in `findings`, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const CONTRACTS_INSTRUCTIONS: &str = "\
+### Cross-File Contracts, State & Concurrency
+Review changed code for concrete cross-file contract, state-transition, and concurrency defects:
+1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules.
+2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
+3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.
+4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const SECURITY_INSTRUCTIONS: &str = "\
+### Systems & Security Audit
+Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities:
+1. Verify authentication, authorization, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
+2. Verify protections against SQL, command, template, and header injection, XSS, CSRF, SSRF, path traversal, and unsafe deserialization.
+3. Verify secret handling, cryptography, constant-time secret comparisons, sandbox boundaries, and CI or deployment workflow safety.
+4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+/// Declarative specification parameterizing a [`crate::ShellAgentAnalyzer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzerSpec {
+    pub plugin_id: &'static str,
+    pub name: &'static str,
+    pub scope: ContextScope,
+    pub instructions: &'static str,
+    pub requires: Vec<ArtifactKey>,
+    pub only_when_security_paths: bool,
+}
+
+impl AnalyzerSpec {
+    /// Returns the adaptive `(primary, routine)` [`ReasoningEffort`] pair for this lens.
+    #[must_use]
+    pub fn adaptive_reasoning_effort(&self) -> (ReasoningEffort, Option<ReasoningEffort>) {
+        if self.only_when_security_paths || self.plugin_id == PLUGIN_ID_SECURITY {
+            (ReasoningEffort::High, Some(ReasoningEffort::Low))
+        } else {
+            (ReasoningEffort::Medium, Some(ReasoningEffort::Low))
+        }
+    }
+}
+
+/// Reports whether a single repository-relative `path` touches a security-sensitive surface.
+#[must_use]
+pub fn is_security_sensitive_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with(".github/workflows/")
+        || lower.contains("/.github/workflows/")
+        || Path::new(path).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("sql")
+                || ext.eq_ignore_ascii_case("tf")
+                || ext.eq_ignore_ascii_case("tfvars")
+        })
+        || lower
+            .split(['/', '\\', '.', '_', '-'])
+            .any(|seg| SECURITY_PATH_SEGMENTS.split(' ').any(|s| s == seg))
+}
+
+/// Reports whether any file in `diff` touches a security-sensitive path.
+#[must_use]
+pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
+    diff.diff.files.iter().any(|f| {
+        f.new_path
+            .as_deref()
+            .is_some_and(is_security_sensitive_path)
+            || f.old_path
+                .as_deref()
+                .is_some_and(is_security_sensitive_path)
+    })
+}
+
+/// Returns the 5 default review analyzer specifications.
+///
+/// # Errors
+/// Returns [`KeyError`] if any static artifact key fails validation.
+pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
+    let (diff, files, regs, facts) = (
+        DiffArtifact::key()?,
+        ChangedFilesArtifact::key()?,
+        RegressionsArtifact::key()?,
+        FactsArtifact::key()?,
+    );
+    Ok(vec![
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_INTENT,
+            name: "Intent, Necessity & Scope",
+            scope: ContextScope::Full,
+            instructions: INTENT_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone()],
+            only_when_security_paths: false,
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_ARCHITECTURE,
+            name: "Architecture, Patterns & Ownership",
+            scope: ContextScope::Full,
+            instructions: ARCHITECTURE_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone(), facts.clone()],
+            only_when_security_paths: false,
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_LOGIC,
+            name: "Line-by-Line Logic & Edge Cases",
+            scope: ContextScope::LeanOnly,
+            instructions: LOGIC_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone(), regs.clone(), facts.clone()],
+            only_when_security_paths: false,
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_CONTRACTS,
+            name: "Cross-File Contracts, State & Concurrency",
+            scope: ContextScope::LeanOnly,
+            instructions: CONTRACTS_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone(), facts.clone()],
+            only_when_security_paths: false,
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_SECURITY,
+            name: "Systems & Security Audit",
+            scope: ContextScope::LeanOnly,
+            instructions: SECURITY_INSTRUCTIONS,
+            requires: vec![diff, files, regs, facts],
+            only_when_security_paths: false,
+        },
+    ])
+}

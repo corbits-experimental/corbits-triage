@@ -1,0 +1,19 @@
+[package]
+name = "plugin-review-pack"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+triage-git = { path = "../triage-git" }
+triage-llm = { path = "../triage-llm" }
+triage-proto = { path = "../triage-proto" }
+
+[dev-dependencies]
+plugin-docs = { path = "../plugin-docs" }
+plugin-git = { path = "../plugin-git" }
+plugin-github = { path = "../plugin-github" }
+
+[lints]
+workspace = true

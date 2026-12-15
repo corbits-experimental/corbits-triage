@@ -1,0 +1,374 @@
+//! Stage 5 [`ActionPlanner`] translating a synthesized [`Brief`] into GitHub actions.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use triage_git::CodePrDomain;
+use triage_git::artifacts::FlowchartArtifact;
+use triage_git::domain::{CiConclusion, CodeAnchor, PrDeliveryMode, PrOutboundAction, PrOutcome};
+use triage_proto::artifact::ContextScope;
+use triage_proto::domain::RuleMode;
+use triage_proto::hooks::StageError;
+use triage_proto::keys::RuleId;
+use triage_proto::stages::{
+    ActionPlan, ActionPlanner, ActionVisibility, AnchorPlacement, Brief, BriefFinding,
+    CandidateAction, ReadOnlyContext, SuppressedAction, SuppressionReason,
+};
+
+use crate::router::parse_pr_subject;
+
+const DEFAULT_CHECK_NAME: &str = "Triage Review";
+
+/// Stage 5 [`ActionPlanner`] for GitHub pull-request reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubActionPlanner {
+    visibility: ActionVisibility,
+    check_name: String,
+}
+
+impl Default for GitHubActionPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GitHubActionPlanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            visibility: ActionVisibility::VisibleOnly,
+            check_name: DEFAULT_CHECK_NAME.to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_visibility(mut self, visibility: ActionVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_all_findings(mut self) -> Self {
+        self.visibility = ActionVisibility::AllFindings;
+        self
+    }
+
+    #[must_use]
+    pub fn with_check_name(mut self, name: impl Into<String>) -> Self {
+        self.check_name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn visibility(&self) -> ActionVisibility {
+        self.visibility
+    }
+
+    #[must_use]
+    pub fn check_name(&self) -> &str {
+        &self.check_name
+    }
+}
+
+fn format_inline_body(bf: &BriefFinding<CodePrDomain>) -> String {
+    let f = &bf.finding;
+    let mut out = format!(
+        "**[{}]** {} (`{}`)\n\n{}",
+        f.ext.severity.as_str(),
+        f.title,
+        f.rule_id,
+        f.summary
+    );
+    if !f.ext.evidence.is_empty() {
+        let _ = write!(out, "\n\nEvidence: {}", f.ext.evidence);
+    }
+    for fix in &f.ext.fixes {
+        let _ = write!(
+            out,
+            "\n\nSuggested fix ({}):\n```suggestion\n{}\n```",
+            fix.description, fix.replacement
+        );
+    }
+    out
+}
+
+fn format_outcome_line(outcome: &PrOutcome, blocking: bool) -> String {
+    let p = if blocking { "blocking" } else { "non-blocking" };
+    match outcome {
+        PrOutcome::Pass => format!("Outcome: Pass ({p})"),
+        PrOutcome::AuthorFix => format!("Outcome: AuthorFix ({p})"),
+        PrOutcome::RouteToPerson { owner, reason } => {
+            format!("Outcome: RouteToPerson {owner} ({p}) - {reason}")
+        }
+    }
+}
+
+fn format_summary_finding(bf: &BriefFinding<CodePrDomain>, note: Option<&str>) -> String {
+    let f = &bf.finding;
+    let loc = f.anchor.as_ref().map_or_else(
+        || "unanchored".to_owned(),
+        |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
+    );
+    let extra = note.map_or_else(String::new, |n| format!(" [{n}]"));
+    format!(
+        "- **[{}]** `{}` ({loc}): {} — {}{extra}",
+        f.ext.severity.as_str(),
+        f.rule_id,
+        f.title,
+        f.summary
+    )
+}
+
+fn format_summary_body(
+    brief: &Brief<CodePrDomain>,
+    summary_items: &[(&BriefFinding<CodePrDomain>, Option<String>)],
+    inline_count: usize,
+    flowchart: Option<&FlowchartArtifact>,
+) -> String {
+    let mut out = format!(
+        "## Triage Review Summary\n\n{}",
+        format_outcome_line(&brief.outcome, brief.blocking)
+    );
+    if !brief.summary.is_empty() {
+        let _ = write!(out, "\n\n{}", brief.summary);
+    }
+    if inline_count > 0 {
+        let _ = write!(out, "\n\nInline comments posted: {inline_count}");
+    }
+    if !summary_items.is_empty() {
+        out.push_str("\n\n### Findings");
+        for (bf, note) in summary_items {
+            let _ = write!(out, "\n{}", format_summary_finding(bf, note.as_deref()));
+        }
+    }
+    if !brief.open_questions.is_empty() {
+        out.push_str("\n\n### Open Questions");
+        for q in &brief.open_questions {
+            let _ = write!(out, "\n- {q}");
+        }
+    }
+    if let Some(c) = flowchart {
+        let _ = write!(
+            out,
+            "\n\n### {}\n\n```mermaid\n{}\n```",
+            c.title,
+            c.mermaid.trim_end()
+        );
+    }
+    out
+}
+
+fn push_candidate(
+    plan: &mut ActionPlan<CodePrDomain>,
+    action: PrOutboundAction,
+    rules: Vec<RuleId>,
+) {
+    plan.candidates.push(CandidateAction {
+        action,
+        contributing_rules: rules,
+        requires_approval: false,
+    });
+}
+
+fn inline_action(
+    repo: &str,
+    pr_number: u64,
+    anchor: CodeAnchor,
+    bf: &BriefFinding<CodePrDomain>,
+) -> PrOutboundAction {
+    PrOutboundAction::InlineComment {
+        repo: repo.to_owned(),
+        pr_number,
+        anchor,
+        rule_id: bf.finding.rule_id.clone(),
+        body: format_inline_body(bf),
+    }
+}
+
+fn plan_comment_delivery(
+    repo: &str,
+    pr_number: u64,
+    brief: &Brief<CodePrDomain>,
+    mode: PrDeliveryMode,
+    max_inline: Option<usize>,
+    flowchart: Option<&FlowchartArtifact>,
+    plan: &mut ActionPlan<CodePrDomain>,
+) {
+    let emits_inline = matches!(mode, PrDeliveryMode::InlineOnly | PrDeliveryMode::Both);
+    let emits_summary = matches!(mode, PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both);
+    let (mut inline_emitted, mut summary_items) = (0_usize, Vec::new());
+
+    for bf in &brief.findings {
+        if emits_inline
+            && let AnchorPlacement::Anchored(anchor) = &bf.placement
+            && max_inline.is_none_or(|lim| inline_emitted < lim)
+        {
+            push_candidate(
+                plan,
+                inline_action(repo, pr_number, anchor.clone(), bf),
+                vec![bf.finding.rule_id.clone()],
+            );
+            inline_emitted += 1;
+        } else if emits_summary {
+            let note = emits_inline
+                .then(|| match &bf.placement {
+                    AnchorPlacement::Anchored(_) => Some(format!(
+                        "overflowed inline comment cap ({})",
+                        max_inline.unwrap_or(0)
+                    )),
+                    AnchorPlacement::SummaryOnly { reason } => Some(reason.clone()),
+                    AnchorPlacement::Unanchored => None,
+                })
+                .flatten();
+            summary_items.push((bf, note));
+        } else {
+            let reason = if emits_inline {
+                match &bf.placement {
+                    AnchorPlacement::Anchored(_) => format!(
+                        "inline comment cap ({}) exceeded under InlineOnly mode",
+                        max_inline.unwrap_or(0)
+                    ),
+                    AnchorPlacement::SummaryOnly { reason } => format!(
+                        "finding demoted to summary ({reason}) cannot be delivered under InlineOnly mode"
+                    ),
+                    AnchorPlacement::Unanchored => {
+                        "unanchored finding cannot be delivered under InlineOnly mode".to_owned()
+                    }
+                }
+            } else {
+                max_inline.map_or_else(
+                    || "comment delivery disabled (PrDeliveryMode::None)".to_owned(),
+                    |lim| format!("comment delivery disabled (PrDeliveryMode::None; max_inline_comments={lim})"),
+                )
+            };
+            let action = bf.finding.anchor.clone().map_or_else(
+                || PrOutboundAction::SummaryComment {
+                    repo: repo.to_owned(),
+                    pr_number,
+                    outcome: brief.outcome.clone(),
+                    body: format_summary_finding(bf, None),
+                    include_flowchart: false,
+                },
+                |anchor| inline_action(repo, pr_number, anchor, bf),
+            );
+            plan.dropped.push(SuppressedAction {
+                action,
+                reason: SuppressionReason::PlannerDropped { reason },
+            });
+        }
+    }
+
+    if emits_summary {
+        let mut seen = BTreeSet::new();
+        let rules = brief
+            .findings
+            .iter()
+            .filter(|bf| seen.insert(bf.finding.rule_id.clone()))
+            .map(|bf| bf.finding.rule_id.clone())
+            .collect();
+        push_candidate(
+            plan,
+            PrOutboundAction::SummaryComment {
+                repo: repo.to_owned(),
+                pr_number,
+                outcome: brief.outcome.clone(),
+                body: format_summary_body(brief, &summary_items, inline_emitted, flowchart),
+                include_flowchart: flowchart.is_some(),
+            },
+            rules,
+        );
+    }
+}
+
+impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
+    fn finding_visibility(&self) -> ActionVisibility {
+        self.visibility
+    }
+
+    fn plan_actions(
+        &self,
+        brief: &Brief<CodePrDomain>,
+        ctx: &ReadOnlyContext<CodePrDomain>,
+    ) -> Result<ActionPlan<CodePrDomain>, StageError> {
+        let (repo, pr_number) = parse_pr_subject(ctx.subject())?;
+        let ext = &ctx.policy().policy.ext;
+        let max_inline = ext
+            .max_inline_comments
+            .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+        let emits_summary = matches!(
+            ext.delivery_mode,
+            PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both
+        );
+        let flowchart_rec = if emits_summary && ext.include_flowchart {
+            ctx.view(ContextScope::Full).get::<FlowchartArtifact>()?
+        } else {
+            None
+        };
+
+        let mut plan = ActionPlan::new();
+        plan_comment_delivery(
+            &repo,
+            pr_number,
+            brief,
+            ext.delivery_mode,
+            max_inline,
+            flowchart_rec.as_ref().map(|r| &r.payload),
+            &mut plan,
+        );
+
+        let visible_count = match self.visibility {
+            ActionVisibility::AllFindings => brief.findings.len(),
+            ActionVisibility::VisibleOnly => brief
+                .findings
+                .iter()
+                .filter(|bf| matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block))
+                .count(),
+        };
+
+        if ext.emit_ci_check {
+            let conclusion = if brief.blocking {
+                CiConclusion::Failure
+            } else {
+                match brief.outcome {
+                    PrOutcome::Pass => CiConclusion::Success,
+                    PrOutcome::AuthorFix => CiConclusion::Neutral,
+                    PrOutcome::RouteToPerson { .. } => CiConclusion::ActionRequired,
+                }
+            };
+            push_candidate(
+                &mut plan,
+                PrOutboundAction::CheckRun {
+                    repo: repo.clone(),
+                    head_sha: ctx.revision().clone(),
+                    name: self.check_name.clone(),
+                    conclusion,
+                    summary: format!(
+                        "{} (visible findings: {visible_count})",
+                        format_outcome_line(&brief.outcome, brief.blocking)
+                    ),
+                },
+                Vec::new(),
+            );
+        }
+
+        if ext.auto_merge_on_clean
+            && brief.outcome == PrOutcome::Pass
+            && !brief.blocking
+            && visible_count == 0
+        {
+            push_candidate(
+                &mut plan,
+                PrOutboundAction::AutoMerge {
+                    repo,
+                    pr_number,
+                    reason: format!(
+                        "clean review run {} passed with zero visible findings",
+                        ctx.run_id()
+                    ),
+                },
+                Vec::new(),
+            );
+        }
+        Ok(plan)
+    }
+}

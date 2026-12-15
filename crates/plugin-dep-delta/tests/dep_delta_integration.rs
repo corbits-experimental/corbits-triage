@@ -1,0 +1,619 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use plugin_dep_delta::{
+    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaPluginPack, PLUGIN_ID, extract_dep_deltas,
+};
+use triage_git::CodePrDomain;
+use triage_git::diff::parse_unified_diff;
+use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
+use triage_git::git::git_rev_parse;
+use triage_proto::artifact::{
+    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection,
+};
+use triage_proto::builtin::cache::InMemoryGatherCache;
+use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
+use triage_proto::engine::TriageEngine;
+use triage_proto::hooks::StageError;
+use triage_proto::keys::{
+    ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
+};
+use triage_proto::stages::{Analyzer, EventRouter, ReviewPlan, RouteCommand, RouteOutput, RunMeta};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestPrRouter;
+
+impl EventRouter<CodePrDomain> for TestPrRouter {
+    fn route(
+        &self,
+        trigger: &PrTrigger,
+        _policy: &PolicySnapshot<CodePrDomain>,
+    ) -> Result<RouteOutput<CodePrDomain>, StageError> {
+        match trigger {
+            PrTrigger::PrOpened(ev) | PrTrigger::PrSynchronized(ev) => Ok(RouteOutput {
+                commands: vec![RouteCommand::RunReview(ReviewPlan {
+                    run_id: ev.run_id.clone(),
+                    subject: SubjectKey::parse(format!("github:{}#{}", ev.repo, ev.pr_number))?,
+                    revision: ev.head_sha.clone(),
+                    review: ev.context.clone(),
+                })],
+            }),
+            _ => Ok(RouteOutput {
+                commands: vec![RouteCommand::Ignore {
+                    reason: "unsupported trigger in test".to_owned(),
+                }],
+            }),
+        }
+    }
+}
+
+type ObservedDepDelta = Arc<Mutex<Option<(DepDeltaArtifact, Vec<ContextSection>)>>>;
+
+struct LeanDepObserver {
+    id: PluginId,
+    version: PluginVersion,
+    observed: ObservedDepDelta,
+}
+
+impl LeanDepObserver {
+    fn new(observed: ObservedDepDelta) -> Result<Self, KeyError> {
+        Ok(Self {
+            id: PluginId::parse("test.lean-dep-observer")?,
+            version: PluginVersion::parse("0.1.0")?,
+            observed,
+        })
+    }
+}
+
+impl Analyzer<CodePrDomain> for LeanDepObserver {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::LeanOnly
+    }
+
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![DepDeltaArtifact::key()?])
+    }
+
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let record = artifacts.get_required::<DepDeltaArtifact>()?;
+        let sections = artifacts.context_sections_for(Audience::Lean);
+        let mut slot = self
+            .observed
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))?;
+        *slot = Some((record.payload, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> TestResult {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn make_trigger(
+    run_id: &str,
+    repo_root: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<PrTrigger, KeyError> {
+    Ok(PrTrigger::PrOpened(Box::new(PrEvent {
+        run_id: RunId::parse(run_id)?,
+        repo: "acme/deps".to_owned(),
+        pr_number: 7,
+        head_sha: RevisionKey::parse(head_sha)?,
+        author: "alice".to_owned(),
+        context: PrReviewContext {
+            repo_root: repo_root.to_path_buf(),
+            base_ref: base_sha.to_owned(),
+            head_ref: head_sha.to_owned(),
+            pr_title: "Bump runtime deps".to_owned(),
+            pr_body: String::new(),
+            linked_docs: Vec::new(),
+            changed_paths_override: None,
+        },
+    })))
+}
+
+const SAMPLE_MANIFEST_DIFF: &str = "\
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -1,7 +1,7 @@
+ {
+   \"name\": \"web-app\",
+-  \"version\": \"1.0.0\",
++  \"version\": \"2.0.0\",
+   \"dependencies\": {
+-    \"axios\": \"^1.2.0\",
+-    \"left-pad\": \"1.3.0\",
++    \"axios\": \"^2.0.0\",
++    \"zod\": \"^3.23.0\"
+   }
+ }
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = \"svc\"
+-version = \"0.1.0\"
++version = \"0.2.0\"
+ [dependencies]
+-serde = { version = \"0.9\", features = [\"derive\"] }
++serde = { version = \"1.0\", features = [\"derive\"] }
++tokio = \"1.38.0\"
+diff --git a/requirements.txt b/requirements.txt
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,3 +1,3 @@
+-requests==2.31.0
+-legacy-sdk==0.4.1
++requests==2.32.3
++pydantic>=2.7.0
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,3 +1,3 @@
+ dependencies = [
+-  \"httpx>=0.27.0\",
++  \"httpx>=1.0.0\",
+ ]
+diff --git a/go.mod b/go.mod
+--- a/go.mod
++++ b/go.mod
+@@ -3,3 +3,3 @@
+ require (
+-	github.com/gin-gonic/gin v1.9.1
++	github.com/gin-gonic/gin v2.0.0
+ )
+diff --git a/Gemfile b/Gemfile
+--- a/Gemfile
++++ b/Gemfile
+@@ -1,2 +1,2 @@
+-gem 'rails', '~> 7.1.0'
++gem 'rails', '~> 8.0.0'
+diff --git a/pom.xml b/pom.xml
+--- a/pom.xml
++++ b/pom.xml
+@@ -1,4 +1,4 @@
+ <dependency>
+   <artifactId>guava</artifactId>
+-  <version>32.1.3-jre</version>
++  <version>33.0.0-jre</version>
+ </dependency>
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,1 +1,1 @@
+-fn main() {}
++fn main() { println!(\"ok\"); }
+";
+
+struct ExpectedDep {
+    eco: &'static str,
+    path: &'static str,
+    name: &'static str,
+    old_v: Option<&'static str>,
+    new_v: Option<&'static str>,
+    kind: DepChangeKind,
+    major: bool,
+}
+
+impl ExpectedDep {
+    const fn new(
+        eco: &'static str,
+        path: &'static str,
+        name: &'static str,
+        old_v: Option<&'static str>,
+        new_v: Option<&'static str>,
+        kind: DepChangeKind,
+        major: bool,
+    ) -> Self {
+        Self {
+            eco,
+            path,
+            name,
+            old_v,
+            new_v,
+            kind,
+            major,
+        }
+    }
+
+    fn to_change(&self) -> DepChange {
+        DepChange {
+            ecosystem: self.eco.to_owned(),
+            manifest_path: self.path.to_owned(),
+            name: self.name.to_owned(),
+            old_version: self.old_v.map(str::to_owned),
+            new_version: self.new_v.map(str::to_owned),
+            kind: self.kind,
+            major_bump: self.major,
+        }
+    }
+}
+
+const EXPECTED_DEPS: &[ExpectedDep] = &[
+    ExpectedDep::new(
+        "npm",
+        "package.json",
+        "axios",
+        Some("^1.2.0"),
+        Some("^2.0.0"),
+        DepChangeKind::Updated,
+        true,
+    ),
+    ExpectedDep::new(
+        "npm",
+        "package.json",
+        "left-pad",
+        Some("1.3.0"),
+        None,
+        DepChangeKind::Removed,
+        false,
+    ),
+    ExpectedDep::new(
+        "npm",
+        "package.json",
+        "zod",
+        None,
+        Some("^3.23.0"),
+        DepChangeKind::Added,
+        false,
+    ),
+    ExpectedDep::new(
+        "cargo",
+        "Cargo.toml",
+        "serde",
+        Some("0.9"),
+        Some("1.0"),
+        DepChangeKind::Updated,
+        true,
+    ),
+    ExpectedDep::new(
+        "cargo",
+        "Cargo.toml",
+        "tokio",
+        None,
+        Some("1.38.0"),
+        DepChangeKind::Added,
+        false,
+    ),
+    ExpectedDep::new(
+        "pip",
+        "requirements.txt",
+        "legacy-sdk",
+        Some("==0.4.1"),
+        None,
+        DepChangeKind::Removed,
+        false,
+    ),
+    ExpectedDep::new(
+        "pip",
+        "requirements.txt",
+        "pydantic",
+        None,
+        Some(">=2.7.0"),
+        DepChangeKind::Added,
+        false,
+    ),
+    ExpectedDep::new(
+        "pip",
+        "requirements.txt",
+        "requests",
+        Some("==2.31.0"),
+        Some("==2.32.3"),
+        DepChangeKind::Updated,
+        false,
+    ),
+    ExpectedDep::new(
+        "pip",
+        "pyproject.toml",
+        "httpx",
+        Some(">=0.27.0"),
+        Some(">=1.0.0"),
+        DepChangeKind::Updated,
+        true,
+    ),
+    ExpectedDep::new(
+        "go",
+        "go.mod",
+        "github.com/gin-gonic/gin",
+        Some("v1.9.1"),
+        Some("v2.0.0"),
+        DepChangeKind::Updated,
+        true,
+    ),
+    ExpectedDep::new(
+        "bundler",
+        "Gemfile",
+        "rails",
+        Some("~> 7.1.0"),
+        Some("~> 8.0.0"),
+        DepChangeKind::Updated,
+        true,
+    ),
+    ExpectedDep::new(
+        "maven",
+        "pom.xml",
+        "guava",
+        Some("32.1.3-jre"),
+        Some("33.0.0-jre"),
+        DepChangeKind::Updated,
+        true,
+    ),
+];
+
+#[test]
+fn parses_manifest_diff_hunks_and_detects_major_bumps() {
+    let changes = extract_dep_deltas(&parse_unified_diff(SAMPLE_MANIFEST_DIFF));
+    let expected: Vec<DepChange> = EXPECTED_DEPS.iter().map(ExpectedDep::to_change).collect();
+    assert_eq!(changes, expected);
+}
+
+#[test]
+fn engine_end_to_end_lean_scope_markdown_and_gather_cache_hit() -> TestResult {
+    let tmp = TempDir::new("plugin-dep-delta-e2e")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.2.0\"\n  }\n}\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^19.0.0\",\n    \"zod\": \"^3.23.0\"\n  }\n}\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "upgrade react and add zod"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let cache = InMemoryGatherCache::new();
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(DepDeltaPluginPack::new())?;
+    engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
+    engine.set_gather_cache(cache.clone());
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    // Run 1: cache miss, Lean artifact produced and consumed by LeanOnly analyzer.
+    let dispatch1 =
+        engine.handle_trigger(make_trigger("run-1", repo, &base_sha, &head_sha)?, &policy)?;
+    let report1 = dispatch1.reviews.first().ok_or("missing review report 1")?;
+    assert_eq!(report1.artifacts.len(), 1);
+    let meta = report1.artifacts.first().ok_or("missing artifact meta")?;
+    assert_eq!(meta.key, DepDeltaArtifact::key()?);
+    assert_eq!(meta.key.as_str(), "triage.dep_delta/git.dep_delta");
+    assert_eq!(meta.audience, Audience::Lean);
+    assert_eq!(meta.producer_plugin.as_str(), PLUGIN_ID);
+
+    let call1 = report1
+        .gather
+        .calls
+        .first()
+        .ok_or("missing gather call 1")?;
+    assert!(!call1.from_cache);
+
+    let (artifact, sections1) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("LeanOnly analyzer should have observed DepDeltaArtifact")?;
+    assert_eq!(artifact.changes.len(), 2);
+    assert_eq!(sections1.len(), 1);
+    let sec1 = sections1.first().ok_or("missing dep delta section")?;
+    assert_eq!(sec1.heading, "Dependency Deltas");
+    assert!(!sec1.body.starts_with("## "));
+    assert!(sec1.body.contains("| npm | package.json | react |"));
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("| Ecosystem | Manifest | Package | Change | Old | New | Major |"));
+    assert!(md.contains("| npm | package.json | react | updated | ^18.2.0 | ^19.0.0 | yes |"));
+    assert!(md.contains("| npm | package.json | zod | added | - | ^3.23.0 | no |"));
+
+    // Run 2: identical base/head hits Gather cache cleanly and preserves ContextSection.
+    let dispatch2 =
+        engine.handle_trigger(make_trigger("run-2", repo, &base_sha, &head_sha)?, &policy)?;
+    let report2 = dispatch2.reviews.first().ok_or("missing review report 2")?;
+    let call2 = report2
+        .gather
+        .calls
+        .first()
+        .ok_or("missing gather call 2")?;
+    assert!(call2.from_cache);
+    let (_, sections2) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing cached observation")?;
+    assert_eq!(sections2, sections1);
+
+    assert_eq!(cache.misses(), 1);
+    assert_eq!(cache.writes(), 1);
+    assert_eq!(cache.hits(), 1);
+    Ok(())
+}
+
+#[test]
+fn dep_delta_artifact_codec_round_trip() -> TestResult {
+    let artifact = DepDeltaArtifact {
+        changes: vec![
+            DepChange {
+                ecosystem: "npm".to_owned(),
+                manifest_path: "apps/web/package.json".to_owned(),
+                name: "@types/node".to_owned(),
+                old_version: Some("^20.11.0".to_owned()),
+                new_version: Some("^22.0.0".to_owned()),
+                kind: DepChangeKind::Updated,
+                major_bump: true,
+            },
+            DepChange {
+                ecosystem: "bundler".to_owned(),
+                manifest_path: "Gemfile".to_owned(),
+                name: "puma".to_owned(),
+                old_version: None,
+                new_version: None,
+                kind: DepChangeKind::Added,
+                major_bump: false,
+            },
+            DepChange {
+                ecosystem: "maven".to_owned(),
+                manifest_path: "pom.xml".to_owned(),
+                name: "guava".to_owned(),
+                old_version: Some("32.1.3-jre".to_owned()),
+                new_version: None,
+                kind: DepChangeKind::Removed,
+                major_bump: false,
+            },
+        ],
+    };
+
+    let bytes = serde_json::to_vec(&artifact)?;
+    let decoded: DepDeltaArtifact = serde_json::from_slice(&bytes)?;
+    assert_eq!(decoded, artifact);
+
+    assert!(serde_json::from_str::<DepChangeKind>("\"Unknown\"").is_err());
+    Ok(())
+}
+
+#[test]
+fn handles_inline_comma_versions_pom_hunk_isolation_and_npm_aliases() {
+    let raw = "\
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,2 +1,2 @@
+-serde = { version = \">=0.0, <1.0\", features = [\"derive\"] }
++serde = { version = \">=2.0, <3.0\", features = [\"derive\"] }
+diff --git a/pom.xml b/pom.xml
+--- a/pom.xml
++++ b/pom.xml
+@@ -10,4 +10,4 @@
+ <dependency>
+ <artifactId>alpha</artifactId>
+-  <scope>compile</scope>
++  <scope>runtime</scope>
+@@ -80,3 +80,3 @@
+ <classifier>jdk15</classifier>
+-  <version>1.0.0</version>
++  <version>2.0.0</version>
+ </dependency>
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -1,4 +1,4 @@
+ {
+-  \"alias-a\": \"npm:lodash@^1.2.3\",
+-  \"alias-b\": \"npm:@scope/pkg@^1.0.0\",
++  \"alias-a\": \"npm:lodash@^2.0.0\",
++  \"alias-b\": \"npm:@scope/pkg@^3.0.0\",
+ }
+";
+    let changes = extract_dep_deltas(&parse_unified_diff(raw));
+    assert_eq!(
+        changes,
+        vec![
+            DepChange {
+                ecosystem: "cargo".to_owned(),
+                manifest_path: "Cargo.toml".to_owned(),
+                name: "serde".to_owned(),
+                old_version: Some(">=0.0, <1.0".to_owned()),
+                new_version: Some(">=2.0, <3.0".to_owned()),
+                kind: DepChangeKind::Updated,
+                major_bump: true,
+            },
+            DepChange {
+                ecosystem: "npm".to_owned(),
+                manifest_path: "package.json".to_owned(),
+                name: "alias-a".to_owned(),
+                old_version: Some("npm:lodash@^1.2.3".to_owned()),
+                new_version: Some("npm:lodash@^2.0.0".to_owned()),
+                kind: DepChangeKind::Updated,
+                major_bump: true,
+            },
+            DepChange {
+                ecosystem: "npm".to_owned(),
+                manifest_path: "package.json".to_owned(),
+                name: "alias-b".to_owned(),
+                old_version: Some("npm:@scope/pkg@^1.0.0".to_owned()),
+                new_version: Some("npm:@scope/pkg@^3.0.0".to_owned()),
+                kind: DepChangeKind::Updated,
+                major_bump: true,
+            },
+        ]
+    );
+}

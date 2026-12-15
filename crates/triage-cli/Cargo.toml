@@ -1,0 +1,22 @@
+[package]
+name = "triage-cli"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+plugin-code-graph = { path = "../plugin-code-graph" }
+plugin-dep-delta = { path = "../plugin-dep-delta" }
+plugin-docs = { path = "../plugin-docs" }
+plugin-git = { path = "../plugin-git" }
+plugin-github = { path = "../plugin-github" }
+plugin-review-pack = { path = "../plugin-review-pack" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+triage-git = { path = "../triage-git" }
+triage-llm = { path = "../triage-llm" }
+triage-proto = { path = "../triage-proto" }

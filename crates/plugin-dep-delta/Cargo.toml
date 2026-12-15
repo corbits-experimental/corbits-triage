@@ -1,0 +1,15 @@
+[package]
+name = "plugin-dep-delta"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+triage-git = { path = "../triage-git" }
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

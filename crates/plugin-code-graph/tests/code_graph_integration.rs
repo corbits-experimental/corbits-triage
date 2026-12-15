@@ -1,0 +1,751 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use plugin_code_graph::{
+    CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID, SymbolDef,
+};
+use triage_git::CodePrDomain;
+use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
+use triage_git::git::git_rev_parse;
+use triage_proto::artifact::{
+    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection,
+};
+use triage_proto::builtin::cache::InMemoryGatherCache;
+use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
+use triage_proto::engine::TriageEngine;
+use triage_proto::hooks::StageError;
+use triage_proto::keys::{
+    ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
+};
+use triage_proto::stages::{Analyzer, EventRouter, ReviewPlan, RouteCommand, RouteOutput, RunMeta};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestPrRouter;
+
+impl EventRouter<CodePrDomain> for TestPrRouter {
+    fn route(
+        &self,
+        trigger: &PrTrigger,
+        _policy: &PolicySnapshot<CodePrDomain>,
+    ) -> Result<RouteOutput<CodePrDomain>, StageError> {
+        match trigger {
+            PrTrigger::PrOpened(ev) | PrTrigger::PrSynchronized(ev) => Ok(RouteOutput {
+                commands: vec![RouteCommand::RunReview(ReviewPlan {
+                    run_id: ev.run_id.clone(),
+                    subject: SubjectKey::parse(format!("github:{}#{}", ev.repo, ev.pr_number))?,
+                    revision: ev.head_sha.clone(),
+                    review: ev.context.clone(),
+                })],
+            }),
+            _ => Ok(RouteOutput {
+                commands: vec![RouteCommand::Ignore {
+                    reason: "unsupported trigger in test".to_owned(),
+                }],
+            }),
+        }
+    }
+}
+
+type ObservedCodeGraph = Arc<Mutex<Option<(CodeGraphArtifact, Vec<ContextSection>)>>>;
+
+struct LeanGraphObserver {
+    id: PluginId,
+    version: PluginVersion,
+    observed: ObservedCodeGraph,
+}
+
+impl LeanGraphObserver {
+    fn new(observed: ObservedCodeGraph) -> Result<Self, KeyError> {
+        Ok(Self {
+            id: PluginId::parse("test.lean-code-graph-observer")?,
+            version: PluginVersion::parse("0.1.0")?,
+            observed,
+        })
+    }
+}
+
+impl Analyzer<CodePrDomain> for LeanGraphObserver {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::LeanOnly
+    }
+
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![CodeGraphArtifact::key()?])
+    }
+
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let record = artifacts.get_required::<CodeGraphArtifact>()?;
+        let sections = artifacts.context_sections_for(Audience::Lean);
+        let mut slot = self
+            .observed
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))?;
+        *slot = Some((record.payload, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> TestResult {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn init_repo(repo: &Path) -> TestResult {
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    Ok(())
+}
+
+fn make_trigger(
+    run_id: &str,
+    repo_root: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<PrTrigger, KeyError> {
+    Ok(PrTrigger::PrOpened(Box::new(PrEvent {
+        run_id: RunId::parse(run_id)?,
+        repo: "acme/app".to_owned(),
+        pr_number: 42,
+        head_sha: RevisionKey::parse(head_sha)?,
+        author: "alice".to_owned(),
+        context: PrReviewContext {
+            repo_root: repo_root.to_path_buf(),
+            base_ref: base_sha.to_owned(),
+            head_ref: head_sha.to_owned(),
+            pr_title: "Update tax calculator".to_owned(),
+            pr_body: String::new(),
+            linked_docs: Vec::new(),
+            changed_paths_override: None,
+        },
+    })))
+}
+
+#[cfg(feature = "lang-ts")]
+fn setup_ts_pr_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src"))?;
+    fs::create_dir_all(repo.join("scripts"))?;
+    fs::write(
+        repo.join("src/tax.ts"),
+        "import { roundCents } from './math';\n\n\
+         export function calculateTax(amount: number): number {\n  return roundCents(amount * 0.08);\n}\n\n\
+         export class TaxLedger {\n  recordEntry(total: number): void {}\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/checkout.ts"),
+        "import { calculateTax, TaxLedger } from './tax';\n\n\
+         export function finalizeOrder(subtotal: number): number {\n  const ledger = new TaxLedger();\n  const tax = calculateTax(subtotal);\n  ledger.recordEntry(tax);\n  return subtotal + tax;\n}\n",
+    )?;
+    // Unchanged Python file in the repo: Python grammar must NEVER be loaded.
+    fs::write(
+        repo.join("scripts/report.py"),
+        "import os\n\ndef build_report():\n    return os.getcwd()\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("src/tax.ts"),
+        "import { roundCents } from './math';\n\n\
+         export function calculateTax(amount: number, rate = 0.09): number {\n  return roundCents(amount * rate);\n}\n\n\
+         export const formatTaxRate = (rate: number): string => `${rate * 100}%`;\n\n\
+         export class TaxLedger {\n  recordEntry(total: number): void {}\n}\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "update tax calculation"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(feature = "lang-ts")]
+fn assert_ts_artifact(artifact: &CodeGraphArtifact) -> TestResult {
+    assert_eq!(artifact.languages_loaded, vec!["typescript".to_owned()]);
+    assert_eq!(artifact.files.len(), 1);
+    let tax_file = artifact.files.first().ok_or("missing src/tax.ts summary")?;
+    assert_eq!(tax_file.path, "src/tax.ts");
+    assert_eq!(tax_file.language, "typescript");
+    assert_eq!(tax_file.imports, vec!["./math".to_owned()]);
+
+    let def_pairs: Vec<(&str, &str)> = tax_file
+        .definitions
+        .iter()
+        .map(|d| (d.kind.as_str(), d.name.as_str()))
+        .collect();
+    assert!(def_pairs.contains(&("function", "calculateTax")));
+    assert!(def_pairs.contains(&("function", "formatTaxRate")));
+    assert!(def_pairs.contains(&("class", "TaxLedger")));
+    assert!(def_pairs.contains(&("method", "recordEntry")));
+
+    assert!(artifact.callers.iter().any(|c| {
+        c.symbol == "calculateTax"
+            && c.defined_in == "src/tax.ts"
+            && c.caller_path == "src/checkout.ts"
+            && c.caller_line == 1
+            && c.snippet.contains("import { calculateTax")
+    }));
+    assert!(artifact.callers.iter().any(|c| {
+        c.symbol == "calculateTax"
+            && c.defined_in == "src/tax.ts"
+            && c.caller_path == "src/checkout.ts"
+            && c.caller_line == 5
+            && c.snippet.contains("calculateTax(subtotal)")
+    }));
+    assert!(
+        artifact
+            .callers
+            .iter()
+            .all(|c| c.caller_path != "src/tax.ts")
+    );
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("## Code Graph"));
+    assert!(md.contains("Languages loaded: typescript"));
+    assert!(md.contains("src/tax.ts"));
+    assert!(md.contains("calculateTax"));
+    assert!(md.contains("src/checkout.ts"));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn typescript_pr_lazy_loads_only_ts_finds_callers_renders_md_and_hits_cache() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-ts")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_ts_pr_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let cache = InMemoryGatherCache::new();
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    engine.set_gather_cache(cache.clone());
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    let dispatch1 =
+        engine.handle_trigger(make_trigger("run-1", repo, &base_sha, &head_sha)?, &policy)?;
+    let report1 = dispatch1.reviews.first().ok_or("missing review report 1")?;
+    let meta = report1.artifacts.first().ok_or("missing artifact meta")?;
+    assert_eq!(meta.key, CodeGraphArtifact::key()?);
+    assert_eq!(meta.key.as_str(), "triage.code_graph/git.code_graph");
+    assert_eq!(meta.audience, Audience::Lean);
+    assert_eq!(meta.producer_plugin.as_str(), PLUGIN_ID);
+    assert!(
+        !report1
+            .gather
+            .calls
+            .first()
+            .ok_or("missing call 1")?
+            .from_cache
+    );
+
+    let (artifact, sections1) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("LeanOnly analyzer should have observed CodeGraphArtifact")?;
+    assert_ts_artifact(&artifact)?;
+    assert_eq!(sections1.len(), 1);
+    let sec1 = sections1.first().ok_or("missing code graph section")?;
+    assert_eq!(sec1.heading, "Code Graph");
+    assert!(!sec1.body.starts_with("## "));
+    assert!(sec1.body.contains("Languages loaded: typescript"));
+
+    // Repeat run hits Gather cache cleanly and preserves ContextSection.
+    let dispatch2 =
+        engine.handle_trigger(make_trigger("run-2", repo, &base_sha, &head_sha)?, &policy)?;
+    let call2 = dispatch2
+        .reviews
+        .first()
+        .ok_or("missing report 2")?
+        .gather
+        .calls
+        .first()
+        .ok_or("missing call 2")?;
+    assert!(call2.from_cache);
+    let (_, sections2) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing cached observation")?;
+    assert_eq!(sections2, sections1);
+    assert_eq!((cache.misses(), cache.writes(), cache.hits()), (1, 1, 1));
+
+    // Docs-only commit instantiates zero tree-sitter parsers and attaches no ContextSection.
+    fs::write(repo.join("README.md"), "# Tax docs\n")?;
+    run_git(repo, &["add", "README.md"])?;
+    run_git(repo, &["commit", "-q", "-m", "docs only"])?;
+    let docs_sha = git_rev_parse(repo, "HEAD")?;
+    engine.handle_trigger(
+        make_trigger("run-docs", repo, &head_sha, &docs_sha)?,
+        &policy,
+    )?;
+    let (docs_artifact, docs_sections) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing docs-only CodeGraphArtifact")?;
+    assert_eq!(docs_sections, Vec::<ContextSection>::new());
+    assert_eq!(docs_artifact.languages_loaded, Vec::<String>::new());
+    assert_eq!(docs_artifact.files, Vec::<FileSymbolSummary>::new());
+    assert_eq!(docs_artifact.callers, Vec::<CallerEdge>::new());
+    assert_eq!(
+        docs_artifact.render_markdown(),
+        "No supported source files changed."
+    );
+
+    assert_capped_code_graph(repo, &base_sha, &head_sha, &policy)
+}
+
+#[cfg(feature = "lang-ts")]
+fn assert_capped_code_graph(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    policy: &Policy<CodePrDomain>,
+) -> TestResult {
+    let capped_observed = Arc::new(Mutex::new(None));
+    let mut capped_engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let capped_pack = CodeGraphPluginPack::new()
+        .with_max_callers(Some(1))
+        .with_max_markdown_bytes(Some(180));
+    assert_eq!(capped_pack.max_markdown_bytes(), Some(180));
+    capped_engine.register_pack(capped_pack)?;
+    capped_engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&capped_observed))?);
+    capped_engine.handle_trigger(make_trigger("run-cap", repo, base_sha, head_sha)?, policy)?;
+    let (capped, capped_sections) = capped_observed
+        .lock()
+        .map_err(|_| "capped mutex poisoned")?
+        .clone()
+        .ok_or("missing capped artifact")?;
+    assert_eq!(capped.callers.len(), 1);
+    let capped_sec = capped_sections
+        .first()
+        .ok_or("missing capped code graph section")?;
+    assert!(capped_sec.body.len() <= 180);
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "lang-ts",
+    feature = "lang-py",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java"
+))]
+fn write_polyglot_files(repo: &Path) -> TestResult {
+    fs::write(
+        repo.join("app.ts"),
+        "import { z } from 'zod';\nexport interface Order { id: string }\nexport function placeOrder(o: Order) { return o.id; }\n",
+    )?;
+    fs::write(
+        repo.join("worker.py"),
+        "import json\nfrom typing import List\n\nclass JobRunner:\n    def execute_job(self, items: List[str]):\n        return json.dumps(items)\n\ndef schedule_batch():\n    pass\n",
+    )?;
+    fs::write(
+        repo.join("engine.rs"),
+        "use std::collections::BTreeMap;\n\npub struct Planner;\npub trait Executor { fn step(&self); }\nimpl Planner { pub fn compile_plan(&self) {} }\npub fn boot_engine() {}\n",
+    )?;
+    fs::write(
+        repo.join("server.go"),
+        "package server\n\nimport (\n\t\"context\"\n\t\"net/http\"\n)\n\ntype Handler struct{}\nfunc (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {}\nfunc StartServer(ctx context.Context) error { return nil }\n",
+    )?;
+    fs::write(
+        repo.join("BillingService.java"),
+        "import java.util.List;\n\npublic class BillingService {\n    public int computeInvoice(List<Integer> items) {\n        return items.size();\n    }\n}\n",
+    )?;
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "lang-ts",
+    feature = "lang-py",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java"
+))]
+fn assert_file_has(
+    artifact: &CodeGraphArtifact,
+    path: &str,
+    expected_defs: &[(&str, &str)],
+    expected_imports: &[&str],
+) -> TestResult {
+    let summary = artifact
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .ok_or_else(|| format!("missing summary for {path}"))?;
+    for &(kind, name) in expected_defs {
+        assert!(
+            summary
+                .definitions
+                .iter()
+                .any(|d| d.kind == kind && d.name == name),
+            "expected {kind} {name} in {path}, got {:?}",
+            summary.definitions
+        );
+    }
+    for &imp in expected_imports {
+        assert!(
+            summary.imports.iter().any(|i| i == imp),
+            "expected import {imp} in {path}, got {:?}",
+            summary.imports
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "lang-ts",
+    feature = "lang-py",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java"
+))]
+#[test]
+fn extracts_definitions_and_imports_across_all_five_languages() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-multilang")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::write(repo.join("README.md"), "# Polyglot Repo\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "initial"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    write_polyglot_files(repo)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "add five languages"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    engine.handle_trigger(
+        make_trigger("run-multi", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    assert_eq!(
+        artifact.languages_loaded,
+        vec!["go", "java", "python", "rust", "typescript"]
+    );
+    assert_eq!(artifact.files.len(), 5);
+    assert_file_has(
+        &artifact,
+        "app.ts",
+        &[("interface", "Order"), ("function", "placeOrder")],
+        &["zod"],
+    )?;
+    assert_file_has(
+        &artifact,
+        "worker.py",
+        &[
+            ("class", "JobRunner"),
+            ("method", "execute_job"),
+            ("function", "schedule_batch"),
+        ],
+        &["json", "typing"],
+    )?;
+    assert_file_has(
+        &artifact,
+        "engine.rs",
+        &[
+            ("struct", "Planner"),
+            ("trait", "Executor"),
+            ("method", "compile_plan"),
+            ("function", "boot_engine"),
+        ],
+        &["std::collections::BTreeMap"],
+    )?;
+    assert_file_has(
+        &artifact,
+        "server.go",
+        &[
+            ("struct", "Handler"),
+            ("method", "ServeHTTP"),
+            ("function", "StartServer"),
+        ],
+        &["context", "net/http"],
+    )?;
+    assert_file_has(
+        &artifact,
+        "BillingService.java",
+        &[("class", "BillingService"), ("method", "computeInvoice")],
+        &["java.util.List"],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn code_graph_artifact_codec_round_trip() -> TestResult {
+    let artifact = CodeGraphArtifact {
+        languages_loaded: vec!["rust".to_owned(), "typescript".to_owned()],
+        files: vec![FileSymbolSummary {
+            path: "src/tax.ts".to_owned(),
+            language: "typescript".to_owned(),
+            definitions: vec![
+                SymbolDef {
+                    name: "calculateTax".to_owned(),
+                    kind: "function".to_owned(),
+                    line: 3,
+                },
+                SymbolDef {
+                    name: "TaxLedger".to_owned(),
+                    kind: "class".to_owned(),
+                    line: 8,
+                },
+            ],
+            imports: vec!["./math".to_owned()],
+        }],
+        callers: vec![CallerEdge {
+            symbol: "calculateTax".to_owned(),
+            defined_in: "src/tax.ts".to_owned(),
+            caller_path: "src/checkout.ts".to_owned(),
+            caller_line: 5,
+            snippet: "const tax = calculateTax(subtotal);".to_owned(),
+        }],
+    };
+
+    let bytes = serde_json::to_vec(&artifact)?;
+    let decoded: CodeGraphArtifact = serde_json::from_slice(&bytes)?;
+    assert_eq!(decoded, artifact);
+    Ok(())
+}
+
+#[cfg(feature = "lang-py")]
+fn setup_generic_symbol_filter_repo(
+    repo: &Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src"))?;
+    let base_webhook = "class WebhookClient:\n\
+         \x20   def __init__(self):\n\
+         \x20       pass\n\
+         \x20   def get(self):\n\
+         \x20       pass\n\
+         \x20   def run(self):\n\
+         \x20       pass\n\
+         \x20   def id(self):\n\
+         \x20       pass\n\
+         \x20   def toString(self):\n\
+         \x20       return 'client'\n\
+         \x20   def verify_webhook_signature(self, payload):\n\
+         \x20       return bool(payload)\n\
+         \x20   def emit_audit_receipt(self, event_id):\n\
+         \x20       return event_id\n";
+    fs::write(repo.join("src/webhook.py"), base_webhook)?;
+    for name in ["caller_a.py", "caller_b.py", "caller_c.py", "caller_d.py"] {
+        fs::write(
+            repo.join("src").join(name),
+            "def invoke(client, payload):\n\
+             \x20   client.__init__()\n\
+             \x20   client.get()\n\
+             \x20   client.run()\n\
+             \x20   client.id()\n\
+             \x20   client.toString()\n\
+             \x20   return client.verify_webhook_signature(payload)\n",
+        )?;
+    }
+    fs::write(
+        repo.join("src/audit_hook.py"),
+        "def record_event(client, event_id):\n\
+         \x20   return client.emit_audit_receipt(event_id)\n",
+    )?;
+    // Lockfile and minified asset references must be excluded from caller grep.
+    fs::write(
+        repo.join("package-lock.json"),
+        "{\"verify_webhook_signature\": true}\n",
+    )?;
+    fs::write(
+        repo.join("bundle.min.js"),
+        "function x(){return verify_webhook_signature(1);}\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let head_webhook = base_webhook.replace("return bool(payload)", "return payload is not None");
+    fs::write(repo.join("src/webhook.py"), head_webhook)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "update webhook"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(feature = "lang-py")]
+#[test]
+fn skips_generic_and_short_symbols_and_bounds_callers_per_symbol() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-filter")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_generic_symbol_filter_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(
+        CodeGraphPluginPack::new()
+            .with_max_callers(Some(10))
+            .with_max_callers_per_symbol(Some(2)),
+    )?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-filter", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    for skipped in ["get", "run", "toString", "id", "__init__"] {
+        assert!(
+            artifact.callers.iter().all(|c| c.symbol != skipped),
+            "generic/short symbol {skipped} should not be searched in callers"
+        );
+    }
+
+    let webhook_callers: Vec<&CallerEdge> = artifact
+        .callers
+        .iter()
+        .filter(|c| c.symbol == "verify_webhook_signature")
+        .collect();
+    assert_eq!(webhook_callers.len(), 2);
+    assert!(
+        artifact
+            .callers
+            .iter()
+            .any(|c| c.symbol == "emit_audit_receipt" && c.caller_path == "src/audit_hook.py")
+    );
+    assert!(
+        artifact
+            .callers
+            .iter()
+            .all(|c| c.caller_path != "package-lock.json" && c.caller_path != "bundle.min.js")
+    );
+    Ok(())
+}
+
+#[test]
+fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestResult {
+    let artifact = CodeGraphArtifact {
+        languages_loaded: vec!["rust".to_owned()],
+        files: vec![FileSymbolSummary {
+            path: "src/billing_é.rs".to_owned(),
+            language: "rust".to_owned(),
+            definitions: vec![SymbolDef {
+                name: "verify_webhook_signature".to_owned(),
+                kind: "function".to_owned(),
+                line: 12,
+            }],
+            imports: vec!["crate::crypto::hmac_sha256".to_owned()],
+        }],
+        callers: (1..=25)
+            .map(|idx| CallerEdge {
+                symbol: "verify_webhook_signature".to_owned(),
+                defined_in: "src/billing_é.rs".to_owned(),
+                caller_path: format!("src/handler_{idx}.rs"),
+                caller_line: idx * 10,
+                snippet: format!("verify_webhook_signature(payload_{idx}) // 検証—é"),
+            })
+            .collect(),
+    };
+
+    let full = artifact.render_markdown();
+    assert_eq!(artifact.render_markdown_bounded(None), full);
+    assert_eq!(
+        artifact.render_markdown_bounded(Some(full.len() + 64)),
+        full
+    );
+
+    let notice = "\n... (code graph truncated to budget)\n";
+    let budget = 420;
+    let bounded = artifact.render_markdown_bounded(Some(budget));
+    assert!(bounded.len() <= budget);
+    let prefix = bounded
+        .strip_suffix(notice)
+        .ok_or("bounded markdown should end with truncation notice")?;
+    assert!(full.starts_with(prefix));
+    assert_eq!(full.as_bytes().get(prefix.len()), Some(&b'\n'));
+
+    for limit in 0..=160 {
+        let out = artifact.render_markdown_bounded(Some(limit));
+        assert!(out.len() <= limit);
+    }
+    Ok(())
+}

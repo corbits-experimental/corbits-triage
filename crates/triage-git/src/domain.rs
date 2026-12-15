@@ -1,0 +1,309 @@
+//! Shared `CodePrDomain` and strongly typed code pull-request domain models.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use triage_proto::domain::{PolicyError, RuleMode, TriageDomain};
+use triage_proto::keys::{RevisionKey, RuleId, RunId};
+
+/// Domain marker implementing [`TriageDomain`] for code pull-request review plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodePrDomain;
+
+impl TriageDomain for CodePrDomain {
+    type Trigger = PrTrigger;
+    type ReviewContext = PrReviewContext;
+    type WorkflowRequest = PrWorkflowRequest;
+    type Anchor = CodeAnchor;
+    type FindingExt = PrFindingExt;
+    type BriefOutcome = PrOutcome;
+    type OutboundAction = PrOutboundAction;
+    type PolicyExt = PrPolicyExt;
+    type PolicyPatch = PrPolicyPatch;
+}
+
+/// External specification, ticket, or design document linked to a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedDoc {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub content: String,
+}
+
+/// Context passed through Stages 2-5 for one pull-request review run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReviewContext {
+    pub repo_root: PathBuf,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub pr_title: String,
+    pub pr_body: String,
+    pub linked_docs: Vec<LinkedDoc>,
+    pub changed_paths_override: Option<Vec<String>>,
+}
+
+/// Payload for PR opened and synchronized events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrEvent {
+    pub run_id: RunId,
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: RevisionKey,
+    pub author: String,
+    pub context: PrReviewContext,
+}
+
+/// Payload for an incoming pull-request review comment event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentEvent {
+    pub repo: String,
+    pub pr_number: u64,
+    pub comment_id: u64,
+    pub author: String,
+    pub body: String,
+    pub anchor: Option<CodeAnchor>,
+}
+
+/// Payload for an incoming chat mention event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMentionEvent {
+    pub channel_id: String,
+    pub thread_ts: String,
+    pub user_id: String,
+    pub text: String,
+}
+
+/// Payload for a scheduled cron tick trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronTickEvent {
+    pub schedule_id: String,
+    pub tick_unix_secs: u64,
+}
+
+/// Incoming events routed by Stage 1 for [`CodePrDomain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrTrigger {
+    PrOpened(Box<PrEvent>),
+    PrSynchronized(Box<PrEvent>),
+    ReviewComment(ReviewCommentEvent),
+    ChatMention(ChatMentionEvent),
+    CronTick(CronTickEvent),
+}
+
+/// Line-range anchor within a repository-relative file path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CodeAnchor {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+impl CodeAnchor {
+    #[must_use]
+    pub fn single_line(path: impl Into<String>, line: u32) -> Self {
+        Self {
+            path: path.into(),
+            start_line: line,
+            end_line: line,
+        }
+    }
+}
+
+/// Severity classification attached to code-review findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PrSeverity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl PrSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Suggested code replacement attached to a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeFix {
+    pub description: String,
+    pub replacement: String,
+}
+
+/// Domain extension payload carried by each [`triage_proto::domain::Finding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFindingExt {
+    pub severity: PrSeverity,
+    pub evidence: String,
+    pub fixes: Vec<CodeFix>,
+}
+
+/// High-level review verdict synthesized in Stage 4 Brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrOutcome {
+    Pass,
+    AuthorFix,
+    RouteToPerson { owner: String, reason: String },
+}
+
+/// Conclusion status reported on a CI check run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CiConclusion {
+    Success,
+    Neutral,
+    Failure,
+    ActionRequired,
+}
+
+/// External side effects emitted by Stage 1 routing or Stage 5 Action Gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrOutboundAction {
+    InlineComment {
+        repo: String,
+        pr_number: u64,
+        anchor: CodeAnchor,
+        rule_id: RuleId,
+        body: String,
+    },
+    SummaryComment {
+        repo: String,
+        pr_number: u64,
+        outcome: PrOutcome,
+        body: String,
+        include_flowchart: bool,
+    },
+    CheckRun {
+        repo: String,
+        head_sha: RevisionKey,
+        name: String,
+        conclusion: CiConclusion,
+        summary: String,
+    },
+    AutoMerge {
+        repo: String,
+        pr_number: u64,
+        reason: String,
+    },
+    DirectReply {
+        channel_id: String,
+        thread_ts: String,
+        text: String,
+    },
+}
+
+/// Controls which review comment surfaces receive findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrDeliveryMode {
+    None,
+    InlineOnly,
+    SummaryOnly,
+    Both,
+}
+
+/// Controls when findings escalate a review brief to blocking status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrBlockingPolicy {
+    AdvisoryOnly,
+    BlockRulesOnly,
+    EscalateCritical,
+}
+
+impl PrBlockingPolicy {
+    #[must_use]
+    pub const fn is_blocking(self, mode: RuleMode, severity: PrSeverity) -> bool {
+        match self {
+            Self::AdvisoryOnly => false,
+            Self::BlockRulesOnly => matches!(mode, RuleMode::Block),
+            Self::EscalateCritical => {
+                matches!(mode, RuleMode::Block)
+                    || (matches!(mode, RuleMode::Comment)
+                        && matches!(severity, PrSeverity::Critical))
+            }
+        }
+    }
+}
+
+/// Domain-specific policy extension hashed into canonical [`triage_proto::keys::PolicyHash`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrPolicyExt {
+    pub delivery_mode: PrDeliveryMode,
+    pub max_inline_comments: Option<u32>,
+    pub emit_ci_check: bool,
+    pub blocking_policy: PrBlockingPolicy,
+    pub auto_merge_on_clean: bool,
+    pub include_flowchart: bool,
+}
+
+impl Default for PrPolicyExt {
+    fn default() -> Self {
+        Self {
+            delivery_mode: PrDeliveryMode::Both,
+            max_inline_comments: None,
+            emit_ci_check: true,
+            blocking_policy: PrBlockingPolicy::BlockRulesOnly,
+            auto_merge_on_clean: false,
+            include_flowchart: true,
+        }
+    }
+}
+
+/// Typed patch updating any individual field on [`PrPolicyExt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrPolicyPatch {
+    DeliveryMode(PrDeliveryMode),
+    MaxInlineComments(Option<u32>),
+    EmitCiCheck(bool),
+    BlockingPolicy(PrBlockingPolicy),
+    AutoMergeOnClean(bool),
+    IncludeFlowchart(bool),
+}
+
+/// Applies a validated [`PrPolicyPatch`] to `ext`.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::ExtPatchRejected`] if `patch` sets `max_inline_comments` to `Some(0)`.
+pub fn apply_pr_policy_patch(
+    ext: &mut PrPolicyExt,
+    patch: &PrPolicyPatch,
+) -> Result<(), PolicyError> {
+    match patch {
+        PrPolicyPatch::DeliveryMode(mode) => ext.delivery_mode = *mode,
+        PrPolicyPatch::MaxInlineComments(Some(0)) => {
+            return Err(PolicyError::ExtPatchRejected {
+                reason: "max_inline_comments cannot be Some(0); use None or >= 1".to_owned(),
+            });
+        }
+        PrPolicyPatch::MaxInlineComments(limit) => ext.max_inline_comments = *limit,
+        PrPolicyPatch::EmitCiCheck(enabled) => ext.emit_ci_check = *enabled,
+        PrPolicyPatch::BlockingPolicy(policy) => ext.blocking_policy = *policy,
+        PrPolicyPatch::AutoMergeOnClean(enabled) => ext.auto_merge_on_clean = *enabled,
+        PrPolicyPatch::IncludeFlowchart(enabled) => ext.include_flowchart = *enabled,
+    }
+    Ok(())
+}
+
+/// Asynchronous follow-up workflows requested by Stage 1 routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrWorkflowRequest {
+    PickChangeRequest {
+        channel_id: String,
+        thread_ts: String,
+        requester: String,
+        prompt: String,
+    },
+    RunImprove {
+        trigger_id: String,
+        tick_unix_secs: u64,
+    },
+}

@@ -1,0 +1,274 @@
+//! Pure-std L2 agentic code-review plugin pack for [`triage_git::CodePrDomain`].
+
+pub mod analyzer;
+pub mod brief;
+pub mod response;
+pub mod sections;
+pub mod specs;
+pub mod verifier;
+
+use std::sync::Arc;
+
+use triage_git::CodePrDomain;
+use triage_llm::agent::AgentLoopConfig;
+use triage_llm::client::{LlmClient, ReasoningEffort};
+use triage_proto::PluginPack;
+use triage_proto::builtin::verifier::SkepticVerifierPostHook;
+use triage_proto::engine::TriageEngine;
+use triage_proto::hooks::StageError;
+use triage_proto::isolation::Isolation;
+
+pub use analyzer::ShellAgentAnalyzer;
+pub use brief::LlmBriefSynthesizer;
+pub use response::{
+    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, decode_analyzer_response,
+    encode_analyzer_response,
+};
+pub use sections::{render_full_sections, render_lean_sections};
+pub use specs::{
+    AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC,
+    PLUGIN_ID_SECURITY, default_analyzer_specs, has_security_sensitive_paths,
+    is_security_sensitive_path,
+};
+pub use verifier::{
+    LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, VERIFIER_STEER_EVERY_TURNS,
+    build_verifier_evidence_pack,
+};
+
+/// Semantic version reported by all analyzers in this review pack.
+pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Default shared base system prompt placed at the start of every analyzer's KV-cache prefix.
+pub const SYSTEM_BASE_PROMPT: &str = "\
+You are Triage, a precision pull-request code reviewer.
+The full repository and git history are checked out read-only in your workspace.
+Use the read-only `shell` tool freely to read full changed files beyond diff hunks, inspect callers and sibling modules, check `git log` history, and run concise read-only reproductions (`python3 -c` or the repository's native runtime) to confirm defects.
+Batch independent read-only checks into parallel shell calls, stop exploring once your evidence converges to confirm or rule out defects, and return your final JSON immediately.
+Return one valid JSON object matching this exact schema:
+{\"findings\":[{\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code or diff quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":null,\"reason\":\"<why dismissed>\"}],\"notes\":[]}
+Cite concrete code or runtime evidence for every finding, and return an empty `findings` array when every checked path is sound.";
+
+/// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReasoningStrategy {
+    /// Inherit explicit `AgentLoopConfig` reasoning settings verbatim.
+    #[default]
+    Explicit,
+    /// Per-role adaptive defaults (`medium`/`low` lenses, `high`/`low` security,
+    /// `high`/`medium` verifier, `medium` brief).
+    Adaptive,
+    /// Uniform effort level applied across every stage.
+    Uniform(ReasoningEffort),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum VerifierMaxTurns {
+    #[default]
+    Inherit,
+    Bounded(usize),
+    Unlimited,
+}
+
+/// Multi-capability L2 code-review bundle implementing [`PluginPack`] for [`CodePrDomain`].
+#[derive(Debug, Clone)]
+pub struct ReviewPluginPack {
+    client: Arc<dyn LlmClient>,
+    isolation: Arc<dyn Isolation>,
+    agent_config: AgentLoopConfig,
+    verifier_model: Option<String>,
+    verifier_max_turns: VerifierMaxTurns,
+    brief_model: Option<String>,
+    system_base: String,
+    enable_verifier: bool,
+    enable_verifier_shell: bool,
+    specs: Option<Vec<AnalyzerSpec>>,
+    reasoning: ReasoningStrategy,
+}
+
+impl ReviewPluginPack {
+    /// Creates a [`ReviewPluginPack`] wired to `client`, `isolation`, and `model`.
+    #[must_use]
+    pub fn new(
+        client: Arc<dyn LlmClient>,
+        isolation: Arc<dyn Isolation>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            isolation,
+            agent_config: AgentLoopConfig::new(model),
+            verifier_model: None,
+            verifier_max_turns: VerifierMaxTurns::Inherit,
+            brief_model: None,
+            system_base: SYSTEM_BASE_PROMPT.to_owned(),
+            enable_verifier: true,
+            enable_verifier_shell: true,
+            specs: None,
+            reasoning: ReasoningStrategy::Explicit,
+        }
+    }
+
+    #[must_use]
+    pub fn with_agent_config(mut self, config: AgentLoopConfig) -> Self {
+        self.agent_config = config;
+        self
+    }
+
+    #[must_use]
+    pub fn with_verifier_model(mut self, model: impl Into<String>) -> Self {
+        self.verifier_model = Some(model.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_verifier_max_turns(mut self, max_turns: Option<usize>) -> Self {
+        self.verifier_max_turns = match max_turns {
+            Some(limit) => VerifierMaxTurns::Bounded(limit),
+            None => VerifierMaxTurns::Unlimited,
+        };
+        self
+    }
+
+    #[must_use]
+    pub fn with_brief_model(mut self, model: impl Into<String>) -> Self {
+        self.brief_model = Some(model.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_system_base(mut self, system_base: impl Into<String>) -> Self {
+        self.system_base = system_base.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_specs(mut self, specs: Vec<AnalyzerSpec>) -> Self {
+        self.specs = Some(specs);
+        self
+    }
+
+    #[must_use]
+    pub const fn without_verifier(mut self) -> Self {
+        self.enable_verifier = false;
+        self
+    }
+
+    #[must_use]
+    pub const fn without_verifier_shell(mut self) -> Self {
+        self.enable_verifier_shell = false;
+        self
+    }
+
+    /// Sets the [`ReasoningStrategy`] applied across analyzers, verifier, and brief synthesizer.
+    #[must_use]
+    pub const fn with_reasoning_strategy(mut self, strategy: ReasoningStrategy) -> Self {
+        self.reasoning = strategy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_adaptive_reasoning(mut self, enabled: bool) -> Self {
+        self.reasoning = if enabled {
+            ReasoningStrategy::Adaptive
+        } else {
+            ReasoningStrategy::Explicit
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning = match effort {
+            Some(level) => ReasoningStrategy::Uniform(level),
+            None => ReasoningStrategy::Explicit,
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn verifier_enabled(&self) -> bool {
+        self.enable_verifier
+    }
+}
+
+impl ReasoningStrategy {
+    const fn resolve(
+        self,
+        adaptive: (ReasoningEffort, Option<ReasoningEffort>),
+        explicit: (Option<ReasoningEffort>, Option<ReasoningEffort>),
+    ) -> (Option<ReasoningEffort>, Option<ReasoningEffort>) {
+        match self {
+            Self::Explicit => explicit,
+            Self::Adaptive => (Some(adaptive.0), adaptive.1),
+            Self::Uniform(level) => (Some(level), None),
+        }
+    }
+}
+
+impl PluginPack<CodePrDomain> for ReviewPluginPack {
+    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+        let specs = match self.specs {
+            Some(custom) => custom,
+            None => default_analyzer_specs()?,
+        };
+        let explicit = (
+            self.agent_config.reasoning_effort,
+            self.agent_config.routine_reasoning_effort,
+        );
+        for spec in specs {
+            let mut config = self.agent_config.clone();
+            let (primary, routine) = self
+                .reasoning
+                .resolve(spec.adaptive_reasoning_effort(), explicit);
+            config.reasoning_effort = primary;
+            config.routine_reasoning_effort = routine;
+            let analyzer = ShellAgentAnalyzer::new(
+                spec,
+                Arc::clone(&self.client),
+                Arc::clone(&self.isolation),
+                config,
+            )?
+            .with_system_base(self.system_base.clone());
+            engine.add_analyzer(analyzer);
+        }
+
+        if self.enable_verifier {
+            let (effort, routine) = self.reasoning.resolve(
+                (ReasoningEffort::High, Some(ReasoningEffort::Medium)),
+                explicit,
+            );
+            let mut vcfg = self.agent_config.clone();
+            if let Some(model) = self.verifier_model {
+                vcfg.model = model;
+            }
+            match self.verifier_max_turns {
+                VerifierMaxTurns::Inherit => {}
+                VerifierMaxTurns::Bounded(limit) => vcfg.max_turns = Some(limit),
+                VerifierMaxTurns::Unlimited => vcfg.max_turns = None,
+            }
+            vcfg.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
+            vcfg.reasoning_effort = effort;
+            vcfg.routine_reasoning_effort = routine;
+            let mut backend =
+                LlmSkepticVerifierBackend::new(Arc::clone(&self.client), String::new())
+                    .with_agent_config(vcfg);
+            if self.enable_verifier_shell {
+                backend = backend.with_isolation(Arc::clone(&self.isolation));
+            }
+            engine
+                .analyze_hooks
+                .add_post(SkepticVerifierPostHook::new(backend));
+        }
+
+        let (brief_effort, _) = self
+            .reasoning
+            .resolve((ReasoningEffort::Medium, None), (None, None));
+        let brief_model = self
+            .brief_model
+            .unwrap_or_else(|| self.agent_config.model.clone());
+        engine.set_brief_synthesizer(
+            LlmBriefSynthesizer::new(self.client, brief_model).with_reasoning_effort(brief_effort),
+        );
+        Ok(())
+    }
+}

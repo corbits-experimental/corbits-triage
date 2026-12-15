@@ -1,0 +1,11 @@
+[package]
+name = "plugin-git"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+triage-git = { path = "../triage-git" }
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

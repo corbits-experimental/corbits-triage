@@ -1,0 +1,16 @@
+[package]
+name = "triage-git"
+version.workspace = true
+edition.workspace = true
+description = "L1 code-PR domain, git/diff utilities, and shared artifacts for Triage"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+triage-proto = { path = "../triage-proto" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

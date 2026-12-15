@@ -1,0 +1,549 @@
+//! Bounded `git` subprocess wrappers and path-safe source excerpt readers.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Component, Path};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+
+use crate::diff::{ParsedDiff, parse_unified_diff};
+use crate::domain::CodeAnchor;
+
+/// Default upper bound on captured `git` stdout or source file reads (8 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Error returned by bounded `git` invocations and path-safe file reads.
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error("invalid git ref '{value}': {reason}")]
+    InvalidRef { value: String, reason: &'static str },
+    #[error("rejected unsafe path '{path}': {reason}")]
+    PathTraversal { path: String, reason: &'static str },
+    #[error("invalid line range {start_line}..={end_line} (must be 1-based with start <= end)")]
+    InvalidLineRange { start_line: u32, end_line: u32 },
+    #[error("output exceeded safety limit of {limit} bytes")]
+    OutputLimitExceeded { limit: usize },
+    #[error("git command '{command}' failed (exit {exit_code:?}): {stderr}")]
+    CommandFailed {
+        command: String,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    #[error("git output or file content is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl GitError {
+    fn invalid_ref(value: &str, reason: &'static str) -> Self {
+        Self::InvalidRef {
+            value: value.to_owned(),
+            reason,
+        }
+    }
+
+    fn path_traversal(path: &str, reason: &'static str) -> Self {
+        Self::PathTraversal {
+            path: path.to_owned(),
+            reason,
+        }
+    }
+
+    fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+fn validate_git_ref(rev: &str) -> Result<(), GitError> {
+    let reason = if rev.is_empty() {
+        Some("ref must not be empty")
+    } else if rev.starts_with('-') {
+        Some("ref must not start with '-'")
+    } else if rev.starts_with('.') || rev.ends_with('.') {
+        Some("ref must not start or end with '.'")
+    } else if rev.contains(':') {
+        Some("ref must not contain ':'")
+    } else if rev.contains("..") {
+        Some("single ref must not contain '..'")
+    } else if rev.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Some("ref must not contain whitespace or control characters")
+    } else {
+        None
+    };
+    reason.map_or(Ok(()), |r| Err(GitError::invalid_ref(rev, r)))
+}
+
+fn validate_relative_path(path: &str) -> Result<(), GitError> {
+    if path.is_empty() {
+        return Err(GitError::path_traversal(path, "path must not be empty"));
+    }
+    if path.contains('\0') {
+        return Err(GitError::path_traversal(
+            path,
+            "path must not contain NUL bytes",
+        ));
+    }
+    if path.starts_with('/') || path.starts_with('\\') || Path::new(path).is_absolute() {
+        return Err(GitError::path_traversal(
+            path,
+            "absolute paths are forbidden",
+        ));
+    }
+    if path.split(['/', '\\']).any(|s| s == ".") {
+        return Err(GitError::path_traversal(
+            path,
+            "current directory component ('.') is forbidden",
+        ));
+    }
+    for component in Path::new(path).components() {
+        match component {
+            Component::ParentDir => {
+                return Err(GitError::path_traversal(
+                    path,
+                    "parent directory traversal ('..') is forbidden",
+                ));
+            }
+            Component::CurDir => {
+                return Err(GitError::path_traversal(
+                    path,
+                    "current directory component ('.') is forbidden",
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(GitError::path_traversal(
+                    path,
+                    "root or drive prefix is forbidden",
+                ));
+            }
+            Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill_now(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        let Some(child) = self.0.as_mut() else {
+            return Err(io::Error::other("child process already reaped"));
+        };
+        let status = child.wait()?;
+        self.0 = None;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_bounded<R: io::Read>(reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(cap).read_to_end(&mut buf)?;
+    let exceeded = buf.len() > limit;
+    Ok((buf, exceeded))
+}
+
+fn read_capped_and_drain<R: io::Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    reader.by_ref().take(cap).read_to_end(&mut buf)?;
+    let _ = io::copy(&mut reader, &mut io::sink());
+    Ok(buf)
+}
+
+#[derive(Clone, Copy)]
+struct GitRunOptions {
+    max_bytes: usize,
+    allow_exit_one: bool,
+    truncate_on_limit: bool,
+}
+
+impl GitRunOptions {
+    const fn strict(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            allow_exit_one: false,
+            truncate_on_limit: false,
+        }
+    }
+}
+
+fn run_git_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    opts: GitRunOptions,
+) -> Result<String, GitError> {
+    let spawned = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| GitError::io(format!("failed to spawn git {args:?}"), err))?;
+    let mut child = ChildGuard(Some(spawned));
+
+    let stdout_pipe = child
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| GitError::io("missing git stdout pipe", io::Error::other("no stdout")))?;
+    let stderr_pipe = child
+        .0
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| GitError::io("missing git stderr pipe", io::Error::other("no stderr")))?;
+
+    let (stdout_res, stderr_bytes) = thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || {
+            read_capped_and_drain(stderr_pipe, MAX_STDERR_BYTES).unwrap_or_default()
+        });
+        let stdout_res = read_bounded(stdout_pipe, opts.max_bytes);
+        if matches!(&stdout_res, Ok((_, true)) | Err(_)) {
+            child.kill_now();
+        }
+        (stdout_res, stderr_handle.join().unwrap_or_default())
+    });
+
+    let (mut stdout_bytes, exceeded) =
+        stdout_res.map_err(|err| GitError::io("failed reading git stdout", err))?;
+    if exceeded {
+        if !opts.truncate_on_limit {
+            return Err(GitError::OutputLimitExceeded {
+                limit: opts.max_bytes,
+            });
+        }
+        stdout_bytes.truncate(opts.max_bytes);
+        if let Some(pos) = stdout_bytes.iter().rposition(|&b| b == b'\n') {
+            stdout_bytes.truncate(pos);
+        }
+        return Ok(String::from_utf8_lossy(&stdout_bytes).into_owned());
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| GitError::io("failed waiting for git process", err))?;
+    if !status.success() {
+        if opts.allow_exit_one && status.code() == Some(1) {
+            return Ok(String::new());
+        }
+        return Err(GitError::CommandFailed {
+            command: args.join(" "),
+            exit_code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
+        });
+    }
+    String::from_utf8(stdout_bytes).map_err(|_| GitError::InvalidUtf8)
+}
+
+/// Runs `git diff --unified=3 <base_ref> <head_ref> --` with the default output cap.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid refs, git command failure, limit overflow, or non-UTF-8 output.
+pub fn git_diff(repo_root: &Path, base_ref: &str, head_ref: &str) -> Result<String, GitError> {
+    git_diff_bounded(repo_root, base_ref, head_ref, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Runs `git diff --unified=3 <base_ref> <head_ref> --` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid refs, git command failure, limit overflow, or non-UTF-8 output.
+pub fn git_diff_bounded(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    git_diff_bounded_paths(repo_root, base_ref, head_ref, &[], max_bytes)
+}
+
+/// Runs `git diff --unified=3 <base_ref> <head_ref> -- <pathspecs...>` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid refs, git command failure, limit overflow, or non-UTF-8 output.
+pub fn git_diff_bounded_paths(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    pathspecs: &[&str],
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    validate_git_ref(base_ref)?;
+    validate_git_ref(head_ref)?;
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+        base_ref,
+        head_ref,
+        "--",
+    ];
+    args.extend_from_slice(pathspecs);
+    run_git_bounded(repo_root, &args, GitRunOptions::strict(max_bytes))
+}
+
+/// Runs `git diff --name-only --diff-filter=ACMR <base_ref> <head_ref> --` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid refs, git command failure, limit overflow, or non-UTF-8 output.
+pub fn git_diff_name_only(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    max_bytes: usize,
+) -> Result<Vec<String>, GitError> {
+    validate_git_ref(base_ref)?;
+    validate_git_ref(head_ref)?;
+    let out = run_git_bounded(
+        repo_root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMR",
+            base_ref,
+            head_ref,
+            "--",
+        ],
+        GitRunOptions::strict(max_bytes),
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// Runs bounded `git grep -n -I -F -w [-m <max_matches_per_file>] -e <pattern> <rev> -- <pathspecs...>`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `rev` is invalid, spawning fails, or `git grep` exits with code > 1.
+pub fn git_grep_bounded(
+    repo_root: &Path,
+    rev: &str,
+    pattern: &str,
+    max_matches_per_file: Option<usize>,
+    pathspecs: &[&str],
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    validate_git_ref(rev)?;
+    if max_matches_per_file == Some(0) {
+        return Ok(String::new());
+    }
+    let max_count_str = max_matches_per_file.map(|n| n.to_string());
+    let mut args = vec!["-c", "core.quotePath=false", "grep", "-n", "-I", "-F", "-w"];
+    if let Some(limit) = max_count_str.as_deref() {
+        args.extend_from_slice(&["-m", limit]);
+    }
+    args.extend_from_slice(&["-e", pattern, rev, "--"]);
+    args.extend_from_slice(pathspecs);
+    run_git_bounded(
+        repo_root,
+        &args,
+        GitRunOptions {
+            max_bytes,
+            allow_exit_one: true,
+            truncate_on_limit: true,
+        },
+    )
+}
+
+/// Runs [`git_diff`] and parses the unified diff into a [`ParsedDiff`].
+///
+/// # Errors
+///
+/// Returns any [`GitError`] produced by [`git_diff`].
+pub fn git_diff_parsed(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<ParsedDiff, GitError> {
+    Ok(parse_unified_diff(&git_diff(
+        repo_root, base_ref, head_ref,
+    )?))
+}
+
+/// Runs `git cat-file blob <rev>:<rel_path>` with the default output cap.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid ref/path, command failure, limit overflow, or non-UTF-8 output.
+pub fn git_show(repo_root: &Path, rev: &str, rel_path: &str) -> Result<String, GitError> {
+    git_show_bounded(repo_root, rev, rel_path, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Runs `git cat-file blob <rev>:<rel_path>` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid ref/path, command failure, limit overflow, or non-UTF-8 output.
+pub fn git_show_bounded(
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    validate_git_ref(rev)?;
+    validate_relative_path(rel_path)?;
+    let spec = format!("{rev}:{rel_path}");
+    run_git_bounded(
+        repo_root,
+        &["cat-file", "blob", &spec],
+        GitRunOptions::strict(max_bytes),
+    )
+}
+
+/// Resolves `rev` via `git rev-parse --verify <rev>` and returns the trimmed object ID.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `rev` fails validation or `git rev-parse` fails.
+pub fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, GitError> {
+    validate_git_ref(rev)?;
+    let out = run_git_bounded(
+        repo_root,
+        &["rev-parse", "--verify", rev],
+        GitRunOptions::strict(4096),
+    )?;
+    Ok(out.trim().to_owned())
+}
+
+/// Reads a 1-based line-numbered excerpt covering `anchor.start_line - radius` through
+/// `anchor.end_line + radius` from `repo_root`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on path traversal, invalid line range, size limit overflow, or I/O failure.
+pub fn read_line_window(
+    repo_root: &Path,
+    anchor: &CodeAnchor,
+    radius: u32,
+) -> Result<String, GitError> {
+    read_line_window_bounded(repo_root, anchor, radius, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Bounded variant of [`read_line_window`] capping file reads at `max_file_bytes`.
+///
+/// # Errors
+///
+/// Returns the same [`GitError`] variants as [`read_line_window`].
+pub fn read_line_window_bounded(
+    repo_root: &Path,
+    anchor: &CodeAnchor,
+    radius: u32,
+    max_file_bytes: usize,
+) -> Result<String, GitError> {
+    validate_relative_path(&anchor.path)?;
+    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
+        return Err(GitError::InvalidLineRange {
+            start_line: anchor.start_line,
+            end_line: anchor.end_line,
+        });
+    }
+
+    let canonical_root = fs::canonicalize(repo_root).map_err(|err| {
+        GitError::io(
+            format!("failed to canonicalize repo_root '{}'", repo_root.display()),
+            err,
+        )
+    })?;
+    let canonical_target = fs::canonicalize(canonical_root.join(&anchor.path))
+        .map_err(|err| GitError::io(format!("failed to resolve '{}'", anchor.path), err))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(GitError::path_traversal(
+            &anchor.path,
+            "resolved path escapes repo_root",
+        ));
+    }
+
+    let pre_meta = fs::symlink_metadata(&canonical_target)
+        .map_err(|err| GitError::io(format!("failed to stat '{}'", anchor.path), err))?;
+    if !pre_meta.file_type().is_file() {
+        return Err(GitError::path_traversal(
+            &anchor.path,
+            "target is not a regular file",
+        ));
+    }
+
+    let file = File::open(&canonical_target)
+        .map_err(|err| GitError::io(format!("failed to open '{}'", anchor.path), err))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| GitError::io(format!("failed to stat '{}'", anchor.path), err))?;
+    if !meta.is_file() {
+        return Err(GitError::path_traversal(
+            &anchor.path,
+            "target is not a regular file",
+        ));
+    }
+
+    let (bytes, exceeded) = read_bounded(file, max_file_bytes)
+        .map_err(|err| GitError::io(format!("failed reading '{}'", anchor.path), err))?;
+    if exceeded {
+        return Err(GitError::OutputLimitExceeded {
+            limit: max_file_bytes,
+        });
+    }
+
+    let content = String::from_utf8(bytes).map_err(|_| GitError::InvalidUtf8)?;
+    let win_start = anchor.start_line.saturating_sub(radius).max(1);
+    let win_end = anchor.end_line.saturating_add(radius);
+    let excerpt: Vec<String> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            (
+                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
+                line,
+            )
+        })
+        .take_while(|(line_no, _)| *line_no <= win_end)
+        .filter(|(line_no, _)| *line_no >= win_start)
+        .map(|(line_no, line)| format!("{line_no}: {line}"))
+        .collect();
+    Ok(excerpt.join("\n"))
+}

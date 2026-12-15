@@ -1,0 +1,583 @@
+//! Concrete macOS `sandbox-exec` (`Seatbelt`) adapter implementing L0 [`Isolation`].
+//!
+//! Enforces read-only repository access, denied network egress, denied `$HOME` reads,
+//! bounded stdout/stderr capture, and wall-clock timeout termination with child reaping.
+//! Fails closed with [`IsolationError::Unavailable`] on non-macOS hosts.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+
+/// Default per-command execution timeout (30 seconds).
+pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default combined stdout/stderr capture cap (`9_400` bytes).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 9_400;
+
+/// Concrete L3 [`Isolation`] adapter backed by macOS `/usr/bin/sandbox-exec`.
+#[derive(Debug, Clone)]
+pub struct MacOsSeatbeltIsolation {
+    repo_root: PathBuf,
+    cwd: PathBuf,
+    timeout: Duration,
+    max_output_bytes: usize,
+}
+
+impl MacOsSeatbeltIsolation {
+    /// Creates an isolation adapter rooted at the canonical directory of `repo_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolationError::Io`] if `repo_root` cannot be canonicalized, or
+    /// [`IsolationError::InvalidCommand`] if `repo_root` is not a directory or
+    /// contains unsafe path characters.
+    pub fn new(repo_root: impl AsRef<Path>) -> Result<Self, IsolationError> {
+        let raw = repo_root.as_ref();
+        let canonical = fs::canonicalize(raw).map_err(|err| {
+            IsolationError::Io(format!(
+                "failed to canonicalize repo_root '{}': {err}",
+                raw.display()
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(IsolationError::InvalidCommand(format!(
+                "repo_root '{}' must be a directory",
+                canonical.display()
+            )));
+        }
+        let _ = escape_sbpl_path(&canonical)?;
+
+        Ok(Self {
+            cwd: canonical.clone(),
+            repo_root: canonical,
+            timeout: DEFAULT_SHELL_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        })
+    }
+
+    /// Sets the working directory for command execution after verifying it stays inside `repo_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolationError::InvalidCommand`] if `cwd` does not exist, is not a directory,
+    /// or resolves (including through symlinks) outside `repo_root`.
+    pub fn with_cwd(mut self, cwd: impl AsRef<Path>) -> Result<Self, IsolationError> {
+        self.cwd = resolve_safe_cwd(&self.repo_root, cwd.as_ref())?;
+        Ok(self)
+    }
+
+    /// Overrides the default wall-clock timeout (clamped to at least 1 millisecond).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Overrides the default output capture cap in bytes (clamped to at least 1 byte).
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes.max(1);
+        self
+    }
+
+    /// Returns the canonical repository root path.
+    #[must_use]
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    /// Returns the validated working directory path inside `repo_root`.
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Builds the Seatbelt SBPL profile enforcing read-only `repo_root` and denied network/$HOME reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolationError::InvalidCommand`] if `repo_root` cannot be escaped for SBPL.
+    pub fn build_seatbelt_profile(&self) -> Result<String, IsolationError> {
+        let escaped_root = escape_sbpl_path(&self.repo_root)?;
+        let home_deny = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .and_then(|p| escape_sbpl_path(&p).ok())
+            .map_or_else(String::new, |escaped_home| {
+                format!("(deny file-read* (subpath \"{escaped_home}\"))\n")
+            });
+
+        Ok(format!(
+            "(version 1)\n\
+             (deny default)\n\
+             (allow process-exec process-fork)\n\
+             (allow process-info* (target self))\n\
+             (allow signal (target self))\n\
+             (allow sysctl-read)\n\
+             (allow mach-lookup)\n\
+             (allow file-map-executable\n\
+               (subpath \"/bin\")\n\
+               (subpath \"/sbin\")\n\
+               (subpath \"/usr\")\n\
+               (subpath \"/System\")\n\
+               (subpath \"/Library\")\n\
+               (subpath \"/opt/homebrew\"))\n\
+             (allow file-read-metadata)\n\
+             {home_deny}\
+             (allow file-read*\n\
+               (literal \"/\")\n\
+               (subpath \"{escaped_root}\")\n\
+               (subpath \"/bin\")\n\
+               (subpath \"/sbin\")\n\
+               (subpath \"/usr\")\n\
+               (subpath \"/System\")\n\
+               (subpath \"/Library\")\n\
+               (subpath \"/opt/homebrew\")\n\
+               (subpath \"/private/etc\")\n\
+               (subpath \"/etc\")\n\
+               (subpath \"/private/var/db\")\n\
+               (subpath \"/private/tmp\")\n\
+               (subpath \"/tmp\")\n\
+               (subpath \"/dev\"))\n\
+             (allow file-write*\n\
+               (subpath \"/private/tmp\")\n\
+               (subpath \"/tmp\")\n\
+               (literal \"/dev/null\")\n\
+               (literal \"/dev/zero\"))\n\
+             (deny file-write* (subpath \"{escaped_root}\"))\n\
+             (deny network*)\n"
+        ))
+    }
+}
+
+impl Isolation for MacOsSeatbeltIsolation {
+    fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
+        request.validate()?;
+        let effective_cwd = resolve_safe_cwd(&self.repo_root, &self.cwd)?;
+        let timeout = request
+            .timeout_ms
+            .map_or(self.timeout, Duration::from_millis)
+            .max(Duration::from_millis(1));
+        let max_bytes = request
+            .max_output_bytes
+            .unwrap_or(self.max_output_bytes)
+            .max(1);
+        run_sandboxed(self, &effective_cwd, &request.command, timeout, max_bytes)
+    }
+}
+
+fn resolve_safe_cwd(repo_root: &Path, candidate: &Path) -> Result<PathBuf, IsolationError> {
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        repo_root.join(candidate)
+    };
+    let canonical = fs::canonicalize(&joined).map_err(|err| {
+        IsolationError::InvalidCommand(format!(
+            "cwd '{}' cannot be resolved inside repo_root: {err}",
+            candidate.display()
+        ))
+    })?;
+    if !canonical.starts_with(repo_root) {
+        return Err(IsolationError::InvalidCommand(format!(
+            "cwd '{}' escapes repo_root '{}'",
+            candidate.display(),
+            repo_root.display()
+        )));
+    }
+    if !canonical.is_dir() {
+        return Err(IsolationError::InvalidCommand(format!(
+            "cwd '{}' is not a directory",
+            candidate.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn escape_sbpl_path(path: &Path) -> Result<String, IsolationError> {
+    let raw = path.to_str().ok_or_else(|| {
+        IsolationError::InvalidCommand(format!(
+            "path '{}' must be valid UTF-8 for Seatbelt profile",
+            path.display()
+        ))
+    })?;
+    if raw.chars().any(char::is_control) {
+        return Err(IsolationError::InvalidCommand(
+            "path must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_sandboxed(
+    _sandbox: &MacOsSeatbeltIsolation,
+    _cwd: &Path,
+    _command: &str,
+    _timeout: Duration,
+    _max_bytes: usize,
+) -> Result<IsolatedOutput, IsolationError> {
+    Err(IsolationError::Unavailable(
+        "macOS sandbox-exec is not available on this host".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+use macos::run_sandboxed;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use triage_proto::isolation::{IsolatedOutput, IsolationError};
+
+    use super::MacOsSeatbeltIsolation;
+
+    const MAX_DRAIN_OVERFLOW_BYTES: usize = 256 * 1024;
+    const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+    const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+    const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+    #[derive(Default)]
+    struct StreamCapture {
+        bytes: Vec<u8>,
+        truncated: bool,
+    }
+
+    struct ShellChildGuard {
+        child: Option<Child>,
+        own_process_group: bool,
+    }
+
+    impl ShellChildGuard {
+        fn new(child: Child, own_process_group: bool) -> Self {
+            Self {
+                child: Some(child),
+                own_process_group,
+            }
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            let Some(child) = self.child.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(status) = child.try_wait()? {
+                self.child = None;
+                return Ok(Some(status));
+            }
+            Ok(None)
+        }
+
+        fn kill_and_reap(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let pid = child.id();
+                let _ = child.kill();
+                if self.own_process_group && pid > 0 {
+                    // Signal the isolated process group before wait() reaps `pid` so
+                    // timed-out grandchildren cannot survive or collide with a reused PID.
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", "--", &format!("-{pid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ShellChildGuard {
+        fn drop(&mut self) {
+            self.kill_and_reap();
+        }
+    }
+
+    pub(super) fn run_sandboxed(
+        sandbox: &MacOsSeatbeltIsolation,
+        cwd: &Path,
+        command: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<IsolatedOutput, IsolationError> {
+        if !Path::new(SANDBOX_EXEC_PATH).is_file() {
+            return Err(IsolationError::Unavailable(
+                "/usr/bin/sandbox-exec is not available on this host".to_owned(),
+            ));
+        }
+
+        let profile = sandbox.build_seatbelt_profile()?;
+        let spawned = Command::new(SANDBOX_EXEC_PATH)
+            .args(["-p", &profile, "/bin/sh", "-c", command])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", SANDBOX_PATH)
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("HOME", "/tmp")
+            .env("TMPDIR", "/tmp")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|err| IsolationError::Io(format!("failed to spawn sandbox-exec: {err}")))?;
+
+        run_child_bounded(spawned, true, timeout, max_bytes)
+    }
+
+    fn run_child_bounded(
+        spawned: Child,
+        own_process_group: bool,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<IsolatedOutput, IsolationError> {
+        let mut child = ShellChildGuard::new(spawned, own_process_group);
+        let stdout_pipe = child
+            .child
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or_else(|| IsolationError::Io("missing sandbox-exec stdout pipe".to_owned()))?;
+        let stderr_pipe = child
+            .child
+            .as_mut()
+            .and_then(|c| c.stderr.take())
+            .ok_or_else(|| IsolationError::Io("missing sandbox-exec stderr pipe".to_owned()))?;
+
+        let overflow = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stdout_cap, stdout_done) = spawn_stream_reader(
+            "seatbelt-stdout",
+            stdout_pipe,
+            max_bytes,
+            Arc::clone(&overflow),
+            Arc::clone(&stop),
+        )?;
+        let (stderr_cap, stderr_done) = spawn_stream_reader(
+            "seatbelt-stderr",
+            stderr_pipe,
+            max_bytes,
+            Arc::clone(&overflow),
+            Arc::clone(&stop),
+        )?;
+
+        let (exit_code, timed_out) = match wait_with_timeout(&mut child, timeout, &overflow) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                stop.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        // Wait only a bounded grace window for pipe EOF so orphaned grandchildren holding
+        // inherited stdout/stderr descriptors can never block the host indefinitely.
+        let drain_start = Instant::now();
+        for rx in [&stdout_done, &stderr_done] {
+            let remaining = PIPE_DRAIN_GRACE.saturating_sub(drain_start.elapsed());
+            if !remaining.is_zero() {
+                let _ = rx.recv_timeout(remaining);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let stdout_buf =
+            std::mem::take(&mut *stdout_cap.lock().unwrap_or_else(PoisonError::into_inner));
+        let stderr_buf =
+            std::mem::take(&mut *stderr_cap.lock().unwrap_or_else(PoisonError::into_inner));
+        let (stdout, stderr, combined_truncated) =
+            finalize_bounded_output(&stdout_buf.bytes, &stderr_buf.bytes, max_bytes);
+
+        Ok(IsolatedOutput {
+            exit_code,
+            stdout,
+            stderr,
+            truncated: stdout_buf.truncated || stderr_buf.truncated || combined_truncated,
+            timed_out,
+        })
+    }
+
+    fn spawn_stream_reader<R: Read + Send + 'static>(
+        thread_name: &str,
+        reader: R,
+        max_bytes: usize,
+        overflow: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(Arc<Mutex<StreamCapture>>, mpsc::Receiver<()>), IsolationError> {
+        let capture = Arc::new(Mutex::new(StreamCapture::default()));
+        let thread_capture = Arc::clone(&capture);
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                read_stream_bounded(reader, max_bytes, &overflow, &stop, &thread_capture);
+                let _ = done_tx.send(());
+            })
+            .map_err(|err| {
+                IsolationError::Io(format!(
+                    "failed to spawn {thread_name} reader thread: {err}"
+                ))
+            })?;
+        Ok((capture, done_rx))
+    }
+
+    fn read_stream_bounded<R: Read>(
+        mut reader: R,
+        max_bytes: usize,
+        overflow: &AtomicBool,
+        stop: &AtomicBool,
+        capture: &Mutex<StreamCapture>,
+    ) {
+        let mut chunk = [0u8; 4096];
+        let mut drained: usize = 0;
+
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(n) = reader.read(&mut chunk) else {
+                break;
+            };
+            let Some(slice) = chunk.get(..n).filter(|s| !s.is_empty()) else {
+                break;
+            };
+            {
+                let mut guard = capture.lock().unwrap_or_else(PoisonError::into_inner);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let take = max_bytes.saturating_sub(guard.bytes.len()).min(slice.len());
+                if let Some(head) = slice.get(..take) {
+                    guard.bytes.extend_from_slice(head);
+                }
+                if slice.len() > take {
+                    guard.truncated = true;
+                    drained = drained.saturating_add(slice.len().saturating_sub(take));
+                }
+            }
+            if drained >= MAX_DRAIN_OVERFLOW_BYTES {
+                overflow.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+
+    fn wait_with_timeout(
+        child: &mut ShellChildGuard,
+        timeout: Duration,
+        overflow: &AtomicBool,
+    ) -> Result<(i32, bool), IsolationError> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| IsolationError::Io(format!("failed polling sandbox-exec: {err}")))?
+            {
+                return Ok((status.code().unwrap_or(-1), false));
+            }
+            if overflow.load(Ordering::Relaxed) {
+                child.kill_and_reap();
+                return Ok((-1, false));
+            }
+            if start.elapsed() >= timeout {
+                child.kill_and_reap();
+                return Ok((-1, true));
+            }
+            thread::sleep(WAIT_POLL_INTERVAL);
+        }
+    }
+
+    fn finalize_bounded_output(
+        stdout_bytes: &[u8],
+        stderr_bytes: &[u8],
+        max_bytes: usize,
+    ) -> (String, String, bool) {
+        let stdout_raw = String::from_utf8_lossy(stdout_bytes);
+        let stderr_raw = String::from_utf8_lossy(stderr_bytes);
+        let mut truncated = false;
+        let stdout = truncate_utf8_bytes(&stdout_raw, max_bytes, &mut truncated);
+        let stderr = truncate_utf8_bytes(
+            &stderr_raw,
+            max_bytes.saturating_sub(stdout.len()),
+            &mut truncated,
+        );
+        (stdout, stderr, truncated)
+    }
+
+    fn truncate_utf8_bytes(text: &str, max_bytes: usize, truncated: &mut bool) -> String {
+        if text.len() <= max_bytes {
+            return text.to_owned();
+        }
+        *truncated = true;
+        let end = text.floor_char_boundary(max_bytes);
+        text.get(..end).unwrap_or_default().to_owned()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::seatbelt::DEFAULT_MAX_OUTPUT_BYTES;
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        #[test]
+        fn orphaned_grandchild_holding_stdout_returns_within_drain_grace() -> TestResult {
+            let spawned = Command::new("/bin/sh")
+                .args(["-c", "(sleep 30) & echo done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()?;
+
+            let started = Instant::now();
+            let output = run_child_bounded(
+                spawned,
+                true,
+                Duration::from_secs(5),
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )?;
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "pipe drain hung on orphaned grandchild: elapsed={elapsed:?}"
+            );
+            assert_eq!(output.exit_code, 0);
+            assert!(!output.timed_out);
+            assert_eq!(output.stdout.trim(), "done");
+
+            // Timed-out command with a background grandchild also returns promptly with timed_out = true.
+            let slow_spawned = Command::new("/bin/sh")
+                .args(["-c", "(sleep 30) & sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()?;
+
+            let timeout_started = Instant::now();
+            let timed_out = run_child_bounded(
+                slow_spawned,
+                true,
+                Duration::from_millis(150),
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )?;
+            let timeout_elapsed = timeout_started.elapsed();
+
+            assert!(
+                timeout_elapsed < Duration::from_secs(2),
+                "timed-out child with grandchild hung: elapsed={timeout_elapsed:?}"
+            );
+            assert!(timed_out.timed_out);
+            assert_eq!(timed_out.exit_code, -1);
+            Ok(())
+        }
+    }
+}

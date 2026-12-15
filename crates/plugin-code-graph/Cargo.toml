@@ -1,0 +1,29 @@
+[package]
+name = "plugin-code-graph"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["lang-ts", "lang-py", "lang-rust", "lang-go", "lang-java"]
+lang-ts = ["dep:tree-sitter-typescript"]
+lang-py = ["dep:tree-sitter-python"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-go = ["dep:tree-sitter-go"]
+lang-java = ["dep:tree-sitter-java"]
+
+[dependencies]
+serde = { workspace = true }
+triage-git = { path = "../triage-git" }
+triage-proto = { path = "../triage-proto" }
+tree-sitter = "0.25"
+tree-sitter-go = { version = "0.23", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-rust = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
