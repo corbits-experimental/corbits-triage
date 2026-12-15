@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 repository.workspace = true
-description = "L3 CLI composition root with macOS Seatbelt and Apple container microVM sandbox adapters for Triage"
+description = "L3 CLI composition root for running modular Triage pull-request reviews"
 
 [lints]
 workspace = true
@@ -17,6 +17,8 @@ plugin-dep-delta = { path = "../plugin-dep-delta" }
 plugin-docs = { path = "../plugin-docs" }
 plugin-git = { path = "../plugin-git" }
 plugin-github = { path = "../plugin-github" }
+plugin-isolation-apple-container = { path = "../plugin-isolation-apple-container" }
+plugin-isolation-seatbelt = { path = "../plugin-isolation-seatbelt" }
 plugin-review-pack = { path = "../plugin-review-pack" }
 serde = { workspace = true }
 serde_json = { workspace = true }

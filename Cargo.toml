@@ -8,6 +8,8 @@ members = [
     "crates/plugin-docs",
     "crates/plugin-git",
     "crates/plugin-github",
+    "crates/plugin-isolation-apple-container",
+    "crates/plugin-isolation-seatbelt",
     "crates/plugin-review-pack",
     "crates/triage-cli",
 ]

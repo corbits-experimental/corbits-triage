@@ -3,23 +3,141 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use plugin_review_pack::response::{
+    StructuredAnalyzerResponse, StructuredFinding, encode_analyzer_response,
+};
+use serde_json::json;
 use triage_cli::{
-    CliCommand, GatherPacksConfig, MacOsSeatbeltIsolation, OutputFormat, ReasoningStrategy,
-    ReviewConfig, parse_args, run_review,
+    CliCommand, GatherPacksConfig, OutputFormat, ReasoningStrategy, ReviewConfig, parse_args,
+    run_review_with_clients,
 };
-use triage_git::domain::{PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome};
+use triage_git::diff::{DiffLineKind, ParsedDiff};
+use triage_git::domain::{
+    CodeAnchor, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
+};
+use triage_git::git::git_diff_parsed;
 use triage_llm::ReasoningEffort;
-use triage_proto::isolation::{
-    IsolatedCommand, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
-};
+use triage_llm::client::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
+use triage_llm::error::LlmError;
+use triage_llm::shell::MockIsolation;
 use triage_proto::stages::{ActionVisibility, VerificationStatus};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+const ANALYZER_USAGE: TokenUsage = TokenUsage {
+    input_tokens: 1_200,
+    output_tokens: 120,
+    cached_input_tokens: 960,
+};
+const BRIEF_JSON: &str = r#"{"summary":"Review completed across active analyzers with verified findings.","open_questions":[]}"#;
+const BRIEF_USAGE: TokenUsage = TokenUsage {
+    input_tokens: 600,
+    output_tokens: 60,
+    cached_input_tokens: 300,
+};
+const TEST_MODEL_NAME: &str = "test-triage-model";
+const VERIFIER_USAGE: TokenUsage = TokenUsage {
+    input_tokens: 900,
+    output_tokens: 80,
+    cached_input_tokens: 600,
+};
+
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct ScriptedTestClient {
+    logic_content: String,
+    empty_content: String,
+}
+
+impl ScriptedTestClient {
+    fn for_diff(diff: &ParsedDiff) -> Self {
+        let (anchor, evidence) = first_added_anchor(diff).map_or_else(
+            || (None, "diff change detected".to_owned()),
+            |(anchor, line)| (Some(anchor), line.trim().to_owned()),
+        );
+        let logic_payload = StructuredAnalyzerResponse {
+            findings: vec![StructuredFinding {
+                rule: "test-edge-case".to_owned(),
+                title: "Verify boundary handling on modified path".to_owned(),
+                summary: "Test logic analyzer flagged the changed hunk for verification."
+                    .to_owned(),
+                severity: PrSeverity::Medium,
+                confidence_bps: 8_500,
+                anchor,
+                evidence,
+                fixes: Vec::new(),
+            }],
+            ruled_out: Vec::new(),
+            notes: vec!["test logic pass".to_owned()],
+        };
+        Self {
+            logic_content: encode_analyzer_response(&logic_payload),
+            empty_content: encode_analyzer_response(&StructuredAnalyzerResponse::default()),
+        }
+    }
+}
+
+impl LlmClient for ScriptedTestClient {
+    fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        request.validate()?;
+        let system = request.messages.first().map_or("", |m| m.content.as_str());
+        let user = request.messages.get(1).map_or("", |m| m.content.as_str());
+
+        if system.starts_with("You are the Triage Skeptic Verifier.") {
+            let verdicts: Vec<_> = user
+                .lines()
+                .filter_map(|line| line.strip_prefix("- id: "))
+                .filter_map(|id| id.trim().parse::<u64>().ok())
+                .map(|id| json!({ "id": id, "decision": "keep" }))
+                .collect();
+            return Ok(text_response(
+                json!({ "verdicts": verdicts }).to_string(),
+                VERIFIER_USAGE,
+            ));
+        }
+        if system.starts_with("You are the Triage Brief Synthesizer.") {
+            return Ok(text_response(BRIEF_JSON.to_owned(), BRIEF_USAGE));
+        }
+        let content = if user
+            .lines()
+            .take(10)
+            .any(|line| line.contains("Line-by-Line Logic"))
+        {
+            self.logic_content.clone()
+        } else {
+            self.empty_content.clone()
+        };
+        Ok(text_response(content, ANALYZER_USAGE))
+    }
+}
+
+fn text_response(content: String, usage: TokenUsage) -> ChatResponse {
+    ChatResponse {
+        content,
+        tool_calls: Vec::new(),
+        usage,
+    }
+}
+
+fn first_added_anchor(diff: &ParsedDiff) -> Option<(CodeAnchor, String)> {
+    diff.files.iter().find_map(|file| {
+        let path = file.new_path.as_deref()?;
+        file.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .find_map(|line| match (line.kind, line.new_line) {
+                (DiffLineKind::Added, Some(line_no)) => {
+                    Some((CodeAnchor::single_line(path, line_no), line.content.clone()))
+                }
+                _ => None,
+            })
+    })
+}
 
 struct TempWorkspace {
     root: PathBuf,
@@ -76,18 +194,7 @@ impl Drop for TempWorkspace {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn sandbox_exec_supports_nested_apply() -> bool {
-    if !Path::new("/usr/bin/sandbox-exec").is_file() {
-        return false;
-    }
-    Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-fn create_mock_review_repo() -> Result<(TempWorkspace, TempWorkspace), Box<dyn std::error::Error>> {
+fn create_test_review_repo() -> Result<(TempWorkspace, TempWorkspace), Box<dyn std::error::Error>> {
     let repo = TempWorkspace::create("repo")?;
     repo.git(&["init"])?;
     repo.git(&["config", "user.name", "Triage CLI Test"])?;
@@ -127,9 +234,22 @@ fn create_mock_review_repo() -> Result<(TempWorkspace, TempWorkspace), Box<dyn s
     Ok((repo, docs))
 }
 
+fn run_with_scripted_clients(
+    config: &ReviewConfig,
+    diff: &ParsedDiff,
+) -> Result<triage_cli::CliReviewOutput, triage_cli::CliError> {
+    run_review_with_clients(
+        config,
+        Arc::new(ScriptedTestClient::for_diff(diff)),
+        Arc::new(MockIsolation::new(Vec::new())),
+        TEST_MODEL_NAME,
+    )
+}
+
 #[test]
-fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestResult {
-    let (repo, docs) = create_mock_review_repo()?;
+fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestResult {
+    let (repo, docs) = create_test_review_repo()?;
+    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
 
     let config = ReviewConfig {
         repo_root: repo.path().to_path_buf(),
@@ -137,11 +257,10 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
         head_ref: "HEAD".to_owned(),
         pr_title: Some("Allow empty timeout input".to_owned()),
         docs_dir: Some(docs.path().to_path_buf()),
-        mock: true,
         ..ReviewConfig::default()
     };
 
-    let output = run_review(&config)?;
+    let output = run_with_scripted_clients(&config, &diff)?;
 
     // Gather ran git scanner, docs loader, dependency delta, and code graph packs by default.
     let artifact_keys: Vec<&str> = output
@@ -169,7 +288,7 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
         brief
             .findings
             .iter()
-            .any(|bf| bf.finding.rule_id.as_str() == "triage.review.logic/mock-edge-case")
+            .any(|bf| bf.finding.rule_id.as_str() == "triage.review.logic/test-edge-case")
     );
 
     // GitHubPluginPack planned inline, summary, and check actions.
@@ -202,26 +321,32 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
     assert!(
         output
             .rendered
-            .contains("triage.review.logic/mock-edge-case")
+            .contains("triage.review.logic/test-edge-case")
     );
     assert!(output.rendered.contains("src/config.rs"));
     assert!(output.rendered.contains("Wall-clock duration:"));
     assert!(output.rendered.contains("Executed commands: 0"));
     assert_eq!(output.executed_commands, 0);
 
-    let json_output = run_review(&ReviewConfig {
-        output_format: OutputFormat::Json,
-        ..config.clone()
-    })?;
+    let json_output = run_with_scripted_clients(
+        &ReviewConfig {
+            output_format: OutputFormat::Json,
+            ..config.clone()
+        },
+        &diff,
+    )?;
     assert_json_report_fields(&json_output.rendered)?;
 
-    let disabled_output = run_review(&ReviewConfig {
-        gather_packs: GatherPacksConfig {
-            dep_delta: false,
-            code_graph: false,
+    let disabled_output = run_with_scripted_clients(
+        &ReviewConfig {
+            gather_packs: GatherPacksConfig {
+                dep_delta: false,
+                code_graph: false,
+            },
+            ..config.clone()
         },
-        ..config.clone()
-    })?;
+        &diff,
+    )?;
     let disabled_keys: Vec<&str> = disabled_output
         .report
         .artifacts
@@ -231,16 +356,19 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
     assert!(!disabled_keys.contains(&"triage.dep_delta/git.dep_delta"));
     assert!(!disabled_keys.contains(&"triage.code_graph/git.code_graph"));
 
-    assert_capped_round_handoff(config)
+    assert_capped_round_handoff(config, &diff)
 }
 
-fn assert_capped_round_handoff(config: ReviewConfig) -> TestResult {
-    let capped_output = run_review(&ReviewConfig {
-        review_round: 3,
-        max_review_rounds: Some(2),
-        output_format: OutputFormat::Json,
-        ..config
-    })?;
+fn assert_capped_round_handoff(config: ReviewConfig, diff: &ParsedDiff) -> TestResult {
+    let capped_output = run_with_scripted_clients(
+        &ReviewConfig {
+            review_round: 3,
+            max_review_rounds: Some(2),
+            output_format: OutputFormat::Json,
+            ..config
+        },
+        diff,
+    )?;
     assert_eq!(capped_output.metrics.calls, 0);
     let capped_json: serde_json::Value = serde_json::from_str(&capped_output.rendered)?;
     assert_eq!(
@@ -271,7 +399,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     for (ptr, expected) in [
         ("/outcome", "AuthorFix"),
         ("/verification_status", "verified"),
-        ("/findings/0/rule", "triage.review.logic/mock-edge-case"),
+        ("/findings/0/rule", "triage.review.logic/test-edge-case"),
         ("/findings/0/plugin", "triage.review.logic"),
         ("/findings/0/severity", "medium"),
         (
@@ -280,7 +408,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
         ),
         (
             "/findings/0/summary",
-            "Mock logic analyzer flagged the changed hunk for verification.",
+            "Test logic analyzer flagged the changed hunk for verification.",
         ),
         ("/findings/0/path", "src/config.rs"),
     ] {
@@ -354,7 +482,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
 }
 
 #[test]
-fn cli_arg_parsing_and_seatbelt_isolation_enforce_flags_and_cwd_bounds() -> TestResult {
+fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
     let defaults = ReviewConfig::default();
     assert!(defaults.gather_packs.dep_delta);
     assert!(defaults.gather_packs.code_graph);
@@ -390,69 +518,8 @@ fn cli_arg_parsing_and_seatbelt_isolation_enforce_flags_and_cwd_bounds() -> Test
     );
     assert_eq!(cfg.output_format, OutputFormat::Json);
 
-    let unknown_err = parse_args(["review", "--bogus-flag"]);
-    assert!(unknown_err.is_err());
-    let bad_effort = parse_args(["review", "--reasoning-effort", "ultra"]);
-    assert!(bad_effort.is_err());
-
-    // Seatbelt isolation validates cwd bounds and rejects path escapes.
-    let repo = TempWorkspace::create("seatbelt-repo")?;
-    let outside = TempWorkspace::create("seatbelt-outside")?;
-    let isolation = MacOsSeatbeltIsolation::new(repo.path())?;
-    assert_eq!(
-        isolation.policy(),
-        IsolationPolicy {
-            writable_scratch: true,
-            network: NetworkPolicy::Denied,
-        }
-    );
-
-    let profile = isolation.build_seatbelt_profile()?;
-    assert!(profile.contains("(deny default)"));
-    assert!(profile.contains("(deny network*)"));
-    assert!(profile.contains("(deny file-write*"));
-
-    assert!(matches!(
-        isolation.clone().with_cwd(outside.path()),
-        Err(IsolationError::InvalidCommand(_))
-    ));
-    assert!(matches!(
-        isolation.clone().with_cwd(".."),
-        Err(IsolationError::InvalidCommand(_))
-    ));
-    #[cfg(unix)]
-    {
-        let link_path = repo.path().join("escape_link");
-        std::os::unix::fs::symlink(outside.path(), &link_path)?;
-        assert!(matches!(
-            isolation.clone().with_cwd(&link_path),
-            Err(IsolationError::InvalidCommand(_))
-        ));
-    }
-    assert!(matches!(
-        isolation.exec(&IsolatedCommand::new("   ")),
-        Err(IsolationError::InvalidCommand(_))
-    ));
-
-    #[cfg(target_os = "macos")]
-    if sandbox_exec_supports_nested_apply() {
-        let out = isolation.exec(&IsolatedCommand::new("pwd").with_timeout_ms(5_000))?;
-        assert_eq!(out.exit_code, 0, "pwd stderr: {}", out.stderr);
-        assert!(!out.timed_out);
-        assert_eq!(Path::new(out.stdout.trim()), isolation.repo_root());
-
-        let orphan_start = std::time::Instant::now();
-        let orphan_out = isolation
-            .exec(&IsolatedCommand::new("(sleep 30) & echo done").with_timeout_ms(5_000))?;
-        assert!(
-            orphan_start.elapsed() < Duration::from_secs(2),
-            "seatbelt exec hung on background grandchild: elapsed={:?}",
-            orphan_start.elapsed()
-        );
-        assert_eq!(orphan_out.exit_code, 0, "stderr: {}", orphan_out.stderr);
-        assert!(!orphan_out.timed_out);
-        assert_eq!(orphan_out.stdout.trim(), "done");
-    }
+    assert!(parse_args(["review", "--bogus-flag"]).is_err());
+    assert!(parse_args(["review", "--reasoning-effort", "ultra"]).is_err());
 
     Ok(())
 }

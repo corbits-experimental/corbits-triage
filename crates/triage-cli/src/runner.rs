@@ -19,6 +19,8 @@ use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
 use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
+use plugin_isolation_apple_container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
+use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
 use plugin_review_pack::{ReasoningStrategy, ReviewPluginPack};
 use serde::Serialize;
 use serde_json::json;
@@ -27,13 +29,12 @@ use triage_git::domain::{
     LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt,
     PrReviewContext, PrTrigger,
 };
-use triage_git::git::{git_diff_parsed, git_rev_parse};
+use triage_git::git::git_rev_parse;
 use triage_llm::agent::AgentLoopConfig;
 use triage_llm::client::{
     ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient, ReasoningEffort,
 };
 use triage_llm::error::LlmError;
-use triage_llm::shell::MockIsolation;
 use triage_proto::domain::{GateMode, Policy};
 use triage_proto::engine::{ReviewRunReport, TriageEngine};
 use triage_proto::hooks::StageError;
@@ -45,10 +46,6 @@ use triage_proto::stages::{
     ActionGateOutput, ActionVisibility, AnalyzeStageOutput, Brief, GatherStageOutput,
     SuppressedAction, VerificationStatus,
 };
-
-use crate::container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
-use crate::mock::{MOCK_MODEL_NAME, ScriptedMockClient};
-use crate::seatbelt::MacOsSeatbeltIsolation;
 
 const DEFAULT_MAX_TURNS: usize = 12;
 const DEFAULT_VERIFIER_MAX_TURNS: usize = 8;
@@ -68,7 +65,7 @@ pub enum OutputFormat {
     Json,
 }
 
-/// L3 command isolation backend for executing analyzer shell commands.
+/// L2 command isolation backend for executing analyzer shell commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxBackend {
     /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
@@ -178,9 +175,6 @@ pub struct ReviewConfig {
         default_value = DEFAULT_CONTAINER_IMAGE
     )]
     pub container_image: String,
-    /// Run offline smoke mode with scripted responses and mock isolation.
-    #[arg(long)]
-    pub mock: bool,
     /// Pull-request review round number (`>= 1`).
     #[arg(
         long = "review-round",
@@ -221,7 +215,6 @@ impl Default for ReviewConfig {
             gather_packs: GatherPacksConfig::default(),
             sandbox: SandboxBackend::Seatbelt,
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
-            mock: false,
             review_round: 1,
             max_review_rounds: Some(2),
             output_format: OutputFormat::Markdown,
@@ -539,6 +532,31 @@ pub fn run_from_env() -> ExitCode {
 /// Returns [`CliError`] if repository paths, git refs, docs files, environment
 /// variables, OS isolation setup, or pipeline execution fail.
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
+    let started = Instant::now();
+    let repo_root = prepare_review(config)?;
+    let runtime = build_runtime(config, &repo_root)?;
+    execute_review(config, repo_root, &runtime, started)
+}
+
+/// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if configuration validation, repository paths, git refs,
+/// docs files, or pipeline execution fail.
+pub fn run_review_with_clients(
+    config: &ReviewConfig,
+    client: Arc<dyn LlmClient>,
+    isolation: Arc<dyn Isolation>,
+    model: impl Into<String>,
+) -> Result<CliReviewOutput, CliError> {
+    let started = Instant::now();
+    let repo_root = prepare_review(config)?;
+    let runtime = RuntimeWiring::new(client, isolation, model.into(), None, None);
+    execute_review(config, repo_root, &runtime, started)
+}
+
+fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
     if config.review_round == 0 {
         return Err(CliError::Config(
             "invalid review_round '0'; expected >= 1".to_owned(),
@@ -549,16 +567,22 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
             "invalid max_review_rounds 'Some(0)'; use None or >= 1".to_owned(),
         ));
     }
-    let started = Instant::now();
-    let repo_root = fs::canonicalize(&config.repo_root).map_err(|err| {
+    fs::canonicalize(&config.repo_root).map_err(|err| {
         CliError::Runtime(format!(
             "failed to resolve repo '{}': {err}",
             config.repo_root.display()
         ))
-    })?;
-    let runtime = build_runtime(config, &repo_root)?;
+    })
+}
+
+fn execute_review(
+    config: &ReviewConfig,
+    repo_root: PathBuf,
+    runtime: &RuntimeWiring,
+    started: Instant,
+) -> Result<CliReviewOutput, CliError> {
     let trigger = build_trigger(config, repo_root)?;
-    let engine = build_engine(config, &runtime)?;
+    let engine = build_engine(config, runtime)?;
 
     let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
         delivery_mode: config.delivery,
@@ -639,30 +663,12 @@ impl RuntimeWiring {
 }
 
 fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
-    if config.mock {
-        let diff =
-            git_diff_parsed(repo_root, &config.base_ref, &config.head_ref).map_err(|err| {
-                CliError::Runtime(format!("failed to inspect git diff for mock: {err}"))
-            })?;
-        return Ok(RuntimeWiring::new(
-            Arc::new(ScriptedMockClient::for_diff(&diff)),
-            Arc::new(MockIsolation::new(Vec::new())),
-            MOCK_MODEL_NAME.to_owned(),
-            None,
-            None,
-        ));
-    }
-    build_live_runtime(config, repo_root)
-}
-
-fn build_live_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
     let base_url = env_first(&["TRIAGE_API_BASE_URL", "OPENAI_BASE_URL"]).ok_or_else(|| {
-        CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL for live mode".to_owned())
+        CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL".to_owned())
     })?;
     let api_key = env_first(&["TRIAGE_API_KEY", "OPENAI_API_KEY"]);
-    let model = env_first(&["TRIAGE_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
-        CliError::Config("missing TRIAGE_MODEL or OPENAI_MODEL for live mode".to_owned())
-    })?;
+    let model = env_first(&["TRIAGE_MODEL", "OPENAI_MODEL"])
+        .ok_or_else(|| CliError::Config("missing TRIAGE_MODEL or OPENAI_MODEL".to_owned()))?;
     let timeout_secs = match env_first(&["TRIAGE_TIMEOUT_SECS"]) {
         Some(raw) => raw
             .parse::<u64>()
@@ -1169,6 +1175,8 @@ fn render_json_report(
 
 #[cfg(test)]
 mod tests {
+    use triage_llm::shell::MockIsolation;
+
     use super::*;
 
     #[test]

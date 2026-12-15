@@ -1,0 +1,14 @@
+[package]
+name = "plugin-isolation-apple-container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "L2 Apple container Linux microVM isolation plugin for Triage"
+
+[dependencies]
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

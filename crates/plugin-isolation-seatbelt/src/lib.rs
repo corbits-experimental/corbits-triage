@@ -1,4 +1,4 @@
-//! Concrete macOS `sandbox-exec` (`Seatbelt`) adapter implementing L0 [`Isolation`].
+//! L2 macOS `sandbox-exec` (`Seatbelt`) isolation plugin implementing L0 [`Isolation`].
 //!
 //! Enforces read-only repository access, denied network egress, denied `$HOME` reads,
 //! bounded stdout/stderr capture, and wall-clock timeout termination with child reaping.
@@ -18,7 +18,7 @@ pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default combined stdout/stderr capture cap (`9_400` bytes).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 9_400;
 
-/// Concrete L3 [`Isolation`] adapter backed by macOS `/usr/bin/sandbox-exec`.
+/// Concrete L2 [`Isolation`] plugin backed by macOS `/usr/bin/sandbox-exec`.
 #[derive(Debug, Clone)]
 pub struct MacOsSeatbeltIsolation {
     repo_root: PathBuf,
@@ -32,9 +32,10 @@ impl MacOsSeatbeltIsolation {
     ///
     /// # Errors
     ///
-    /// Returns [`IsolationError::Io`] if `repo_root` cannot be canonicalized, or
-    /// [`IsolationError::InvalidCommand`] if `repo_root` is not a directory or
-    /// contains unsafe path characters.
+    /// Returns [`IsolationError::Unavailable`] on non-macOS hosts or when
+    /// `/usr/bin/sandbox-exec` is missing, [`IsolationError::Io`] if `repo_root` cannot be
+    /// canonicalized, or [`IsolationError::InvalidCommand`] if `repo_root` is not a directory
+    /// or contains unsafe path characters.
     pub fn new(repo_root: impl AsRef<Path>) -> Result<Self, IsolationError> {
         let raw = repo_root.as_ref();
         let canonical = fs::canonicalize(raw).map_err(|err| {
@@ -50,6 +51,7 @@ impl MacOsSeatbeltIsolation {
             )));
         }
         let _ = escape_sbpl_path(&canonical)?;
+        ensure_seatbelt_available()?;
 
         Ok(Self {
             cwd: canonical.clone(),
@@ -221,6 +223,13 @@ fn escape_sbpl_path(path: &Path) -> Result<String, IsolationError> {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn ensure_seatbelt_available() -> Result<(), IsolationError> {
+    Err(IsolationError::Unavailable(
+        "macOS sandbox-exec is not available on this host".to_owned(),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run_sandboxed(
     _sandbox: &MacOsSeatbeltIsolation,
     _cwd: &Path,
@@ -234,9 +243,7 @@ fn run_sandboxed(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::run_child_bounded;
-#[cfg(target_os = "macos")]
-use macos::run_sandboxed;
+use macos::{ensure_seatbelt_available, run_sandboxed};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -314,6 +321,20 @@ mod macos {
         }
     }
 
+    fn check_sandbox_exec_path(path: &Path) -> Result<(), IsolationError> {
+        if !path.is_file() {
+            return Err(IsolationError::Unavailable(format!(
+                "{} is not available on this host",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_seatbelt_available() -> Result<(), IsolationError> {
+        check_sandbox_exec_path(Path::new(SANDBOX_EXEC_PATH))
+    }
+
     pub(super) fn run_sandboxed(
         sandbox: &MacOsSeatbeltIsolation,
         cwd: &Path,
@@ -321,11 +342,7 @@ mod macos {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<IsolatedOutput, IsolationError> {
-        if !Path::new(SANDBOX_EXEC_PATH).is_file() {
-            return Err(IsolationError::Unavailable(
-                "/usr/bin/sandbox-exec is not available on this host".to_owned(),
-            ));
-        }
+        ensure_seatbelt_available()?;
 
         let profile = sandbox.build_seatbelt_profile()?;
         let spawned = Command::new(SANDBOX_EXEC_PATH)
@@ -347,7 +364,7 @@ mod macos {
         run_child_bounded("sandbox-exec", spawned, timeout, max_bytes)
     }
 
-    pub(crate) fn run_child_bounded(
+    fn run_child_bounded(
         label: &str,
         spawned: Child,
         timeout: Duration,
@@ -546,9 +563,22 @@ mod macos {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::seatbelt::DEFAULT_MAX_OUTPUT_BYTES;
+        use crate::DEFAULT_MAX_OUTPUT_BYTES;
 
         type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        #[test]
+        fn sandbox_exec_availability_fails_closed_when_missing_or_directory() {
+            assert!(matches!(
+                check_sandbox_exec_path(Path::new("/nonexistent/sandbox-exec")),
+                Err(IsolationError::Unavailable(_))
+            ));
+            assert!(matches!(
+                check_sandbox_exec_path(&std::env::temp_dir()),
+                Err(IsolationError::Unavailable(_))
+            ));
+            assert!(ensure_seatbelt_available().is_ok());
+        }
 
         #[test]
         fn orphaned_grandchild_holding_stdout_returns_within_drain_grace() -> TestResult {

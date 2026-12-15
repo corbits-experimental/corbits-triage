@@ -4,24 +4,24 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Network egress policy enforced by an L3 [`Isolation`] host or proxy.
+/// Network egress policy enforced by an [`Isolation`] backend or proxy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkPolicy {
     /// No external network egress (loopback inside the sandbox only).
     #[default]
     Denied,
-    /// Egress restricted to explicit approved hostnames or origins enforced by the L3 host/proxy.
+    /// Egress restricted to explicit approved hostnames or origins enforced by the [`Isolation`] backend or proxy.
     Allowlist(Vec<String>),
-    /// General public internet egress with RFC 1918, link-local, and cloud metadata IPs blocked by the L3 host/proxy.
+    /// General public internet egress with RFC 1918, link-local, and cloud metadata IPs blocked by the [`Isolation`] backend or proxy.
     PublicNoPrivateIps,
 }
 
-/// Read-only isolation policy granted and enforced by an L3 [`Isolation`] backend.
+/// Read-only isolation policy granted and enforced by an [`Isolation`] backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationPolicy {
     /// Whether ephemeral scratch space (such as `/tmp`) is writable while the repo stays read-only.
     pub writable_scratch: bool,
-    /// Network egress policy enforced by the L3 host or proxy.
+    /// Network egress policy enforced by the [`Isolation`] backend or proxy.
     pub network: NetworkPolicy,
 }
 
@@ -147,7 +147,7 @@ pub enum IsolationError {
 
 /// L0 port trait for executing untrusted agent commands inside an isolated boundary.
 pub trait Isolation: fmt::Debug + Send + Sync {
-    /// Returns the read-only isolation policy granted by this L3 backend.
+    /// Returns the read-only isolation policy granted by this [`Isolation`] backend.
     fn policy(&self) -> IsolationPolicy {
         IsolationPolicy::read_only_offline()
     }

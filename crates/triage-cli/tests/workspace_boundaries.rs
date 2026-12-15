@@ -65,6 +65,10 @@ fn classify_package(name: &str) -> Option<Layer> {
     }
 }
 
+fn is_isolation_plugin(pkg_name: &str) -> bool {
+    pkg_name.starts_with("plugin-isolation-")
+}
+
 fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool {
     match layer {
         Layer::L0 => matches!(dep_name, "serde" | "serde_json" | "sha2" | "thiserror"),
@@ -72,6 +76,7 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
             matches!(dep_name, "serde" | "serde_json" | "thiserror")
                 || (pkg_name == "triage-llm" && dep_name == "ureq")
         }
+        Layer::L2 if is_isolation_plugin(pkg_name) => false,
         Layer::L2 => {
             matches!(dep_name, "serde" | "serde_json" | "thiserror")
                 || (pkg_name == "plugin-dep-delta" && matches!(dep_name, "toml" | "semver"))
@@ -187,6 +192,18 @@ fn validate_normal_dep(
                 dep.name
             )),
         },
+        Layer::L2 if is_isolation_plugin(pkg_name) => match classify_package(&dep.name) {
+            Some(Layer::L0) => None,
+            Some(other) => Some(format!(
+                "L2 isolation crate '{pkg_name}' may only depend on L0, found {} crate '{}'",
+                other.as_str(),
+                dep.name
+            )),
+            None => Some(format!(
+                "L2 isolation crate '{pkg_name}' depends on unclassified workspace crate '{}'",
+                dep.name
+            )),
+        },
         Layer::L2 => match classify_package(&dep.name) {
             Some(Layer::L0 | Layer::L1) => None,
             Some(other) => Some(format!(
@@ -294,9 +311,21 @@ fn workspace_crates_obey_layer_boundaries() -> TestResult {
     let stdout = String::from_utf8(output.stdout)?;
     let packages = parse_cargo_metadata(&stdout)?;
     assert!(
-        packages.len() >= 10,
-        "expected full workspace package list, found {}",
+        packages.len() >= 12,
+        "expected full 12-crate workspace package list, found {}",
         packages.len()
+    );
+    assert!(
+        packages
+            .iter()
+            .any(|pkg| pkg.name == "plugin-isolation-seatbelt"),
+        "workspace must include plugin-isolation-seatbelt"
+    );
+    assert!(
+        packages
+            .iter()
+            .any(|pkg| pkg.name == "plugin-isolation-apple-container"),
+        "workspace must include plugin-isolation-apple-container"
     );
 
     let violations = validate_workspace_boundaries(&packages);
@@ -359,6 +388,14 @@ fn boundary_validator_accepts_allowlisted_graph() {
             ],
         ),
         pkg(
+            "plugin-isolation-seatbelt",
+            vec![workspace_dep("triage-proto")],
+        ),
+        pkg(
+            "plugin-isolation-apple-container",
+            vec![workspace_dep("triage-proto")],
+        ),
+        pkg(
             "plugin-review-pack",
             vec![
                 workspace_dep("triage-proto"),
@@ -374,6 +411,8 @@ fn boundary_validator_accepts_allowlisted_graph() {
                 workspace_dep("triage-git"),
                 workspace_dep("triage-llm"),
                 workspace_dep("plugin-code-graph"),
+                workspace_dep("plugin-isolation-seatbelt"),
+                workspace_dep("plugin-isolation-apple-container"),
                 workspace_dep("plugin-review-pack"),
                 external_dep("clap"),
             ],
@@ -436,6 +475,38 @@ fn boundary_validator_rejects_synthetic_violations() {
             |msg| msg.contains("L2 crate 'plugin-github'") && msg.contains("triage-cli")
         )
     );
+
+    let isolation_violations = vec![
+        pkg("triage-proto", Vec::new()),
+        pkg("triage-git", vec![workspace_dep("triage-proto")]),
+        pkg(
+            "plugin-isolation-seatbelt",
+            vec![
+                workspace_dep("triage-proto"),
+                workspace_dep("triage-git"),
+                external_dep("serde"),
+            ],
+        ),
+        pkg(
+            "plugin-isolation-apple-container",
+            vec![
+                workspace_dep("triage-proto"),
+                workspace_dep("plugin-isolation-seatbelt"),
+            ],
+        ),
+    ];
+    let violations = validate_workspace_boundaries(&isolation_violations);
+    assert_eq!(violations.len(), 3);
+    assert!(violations.iter().any(|msg| {
+        msg.contains("L2 isolation crate 'plugin-isolation-seatbelt'") && msg.contains("triage-git")
+    }));
+    assert!(violations.iter().any(|msg| {
+        msg.contains("L2 crate 'plugin-isolation-seatbelt'") && msg.contains("serde")
+    }));
+    assert!(violations.iter().any(|msg| {
+        msg.contains("L2 isolation crate 'plugin-isolation-apple-container'")
+            && msg.contains("plugin-isolation-seatbelt")
+    }));
 
     let unclassified_and_external = vec![
         pkg("mystery-crate", Vec::new()),

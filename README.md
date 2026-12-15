@@ -1,68 +1,42 @@
-# Triage
+# Corbits Triage
 
-Triage is a modular Rust code review pipeline and protocol. It structures pull-request review into six typed stages:
+The ability to determine what should or should not ship is not something a product can define for a team. Triage is a modular Rust code review pipeline built around six stages (`Route -> Gather -> Analyze -> Brief -> Action Gate -> Improve`) so teams can set their own bar for what ships without fighting the tool.
 
-`Route -> Gather -> Analyze -> Synthesize -> Act -> Improve`
-
-## Architecture
-
-The workspace enforces a strict four-layer dependency hierarchy from core protocol down to the CLI host.
-
-| Layer | Crate(s) | Responsibility |
-| --- | --- | --- |
-| L0 | `triage-proto` | Domain-neutral 6-stage engine, typed artifact store, hooks, policy snapshots, and isolation trait. |
-| L1 | `triage-git`, `triage-llm` | Git diff and PR domain types, bounded git subprocess helpers, synchronous OpenAI-compatible HTTP client, and shell agent loop. |
-| L2 | `plugin-git`, `plugin-docs`, `plugin-dep-delta`, `plugin-code-graph`, `plugin-review-pack`, `plugin-github` | Six single-purpose plugins covering git context, linked documents, dependency manifest deltas, tree-sitter code graphs, multi-lens review with skeptic verification, and GitHub routing and action planning. |
-| L3 | `triage-cli` | Composition root, CLI runner, scripted offline mock mode, and macOS `sandbox-exec` isolation adapter. |
-
-An integration test in `crates/triage-cli/tests/workspace_boundaries.rs` parses `cargo metadata` and rejects any cross-layer or non-allowlisted dependency.
-
-The workspace uses a small synchronous dependency set: `serde`, `serde_json`, `sha2`, `thiserror`, `clap`, `toml`, `semver`, `ureq`, plus `tree-sitter` in `plugin-code-graph`. It uses zero `tokio` and zero `reqwest`.
+This repo is the Rust prototype built to test the pipeline, shared prompt caching, sandbox isolation, and review quality ahead of Corbits Core integration. On Martian's 50-PR offline benchmark, it scored 55.0% F1 and 69.7% High/Critical bug recall running Qwen4-35B-A3B with no codebase index and no Stage 6 improvement loop yet.
 
 ## Quickstart
 
-### Offline Mock Smoke Run
-
-Run the full pipeline offline against the current repository with scripted responses and mock isolation:
-
-```sh
-cargo run -p triage-cli -- review --repo . --mock
-```
-
-Pass `--json` to emit a structured JSON report instead of Markdown.
-
-### Live OpenAI-Compatible Run
-
-Set an OpenAI-compatible endpoint and model, then run `triage-cli review`:
+Export any OpenAI-compatible endpoint and model, then run `triage-cli` against a local git repo:
 
 ```sh
 export TRIAGE_API_BASE_URL="https://api.openai.com/v1"
 export TRIAGE_MODEL="gpt-4.1"
 export TRIAGE_API_KEY="sk-..."
 
-cargo run --release -p triage-cli -- review --repo /path/to/repo --base HEAD~1 --head HEAD
+cargo run --release -p triage-cli -- review \
+  --repo /path/to/repo \
+  --base HEAD~1 \
+  --head HEAD
 ```
 
-Supported environment variables:
+Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), review round caps, and test/Wasm verification commands.
 
-- `TRIAGE_API_BASE_URL` (or `OPENAI_BASE_URL`): Base URL for `/v1/chat/completions`. Plain `http://` is restricted to `127.0.0.1` and `localhost`.
-- `TRIAGE_MODEL` (or `OPENAI_MODEL`): Model identifier for analyzers, skeptic verifier, and brief synthesizer.
-- `TRIAGE_API_KEY` (or `OPENAI_API_KEY`): Optional bearer token for the endpoint.
-- `TRIAGE_CA_CERT`: Optional PEM CA certificate path for `https://` endpoints.
-- `TRIAGE_REASONING_EFFORT`: Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Defaults to `adaptive`.
-- `TRIAGE_MAX_TURNS`: Maximum shell agent turns per analyzer and verifier (`0` disables the limit). Defaults to `12` for analyzers and `8` for the verifier.
-- `TRIAGE_TIMEOUT_SECS`: Per-request HTTP timeout in seconds. Defaults to `300`.
+## Workspace
 
-### Host Isolation Note
-
-Live mode executes read-only analyzer and verifier shell commands inside macOS `/usr/bin/sandbox-exec` (Seatbelt). The profile enforces read-only repository access, denied network egress, denied `$HOME` reads, bounded output capture, and wall-clock timeouts. Non-macOS hosts fail closed with `IsolationError::Unavailable` in live mode; `--mock` mode runs offline on any host.
-
-## Verification
-
-Run formatting, lints, and tests across the entire workspace:
-
-```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+```text
+crates/
+├── triage-proto/                       L0: 6-stage engine, ReviewSession, IsolationPolicy, Access
+├── triage-git/                         L1: git diff parser and PR domain types
+├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
+├── plugin-git/                         L2: git diff and repo context gather plugin
+├── plugin-docs/                        L2: PR description and linked docs gather plugin
+├── plugin-dep-delta/                   L2: manifest dependency semver delta plugin
+├── plugin-code-graph/                  L2: tree-sitter caller and symbol gather plugin
+├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
+├── plugin-github/                      L2: GitHub router, review round cap, and action planner
+├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin
+├── plugin-isolation-apple-container/   L2: Apple container Linux microVM plugin
+└── triage-cli/                         L3: CLI runner and report output
 ```
+
+Reviews isolate analyzer shell commands with macOS Seatbelt by default or Apple `container` Linux microVMs (`--sandbox apple-container`). Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`.
