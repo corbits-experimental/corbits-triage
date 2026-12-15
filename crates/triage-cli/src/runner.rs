@@ -552,7 +552,10 @@ pub fn run_review_with_clients(
 ) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
-    let runtime = RuntimeWiring::new(client, isolation, model.into(), None, None);
+    let reasoning = config
+        .reasoning_effort
+        .unwrap_or(ReasoningStrategy::Adaptive);
+    let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning);
     execute_review(config, repo_root, &runtime, started)
 }
 
@@ -635,6 +638,7 @@ struct RuntimeWiring {
     model: String,
     max_turns: Option<usize>,
     verifier_max_turns: Option<usize>,
+    reasoning: ReasoningStrategy,
 }
 
 impl RuntimeWiring {
@@ -642,8 +646,7 @@ impl RuntimeWiring {
         client: Arc<dyn LlmClient>,
         isolation: Arc<dyn Isolation>,
         model: String,
-        max_turns: Option<usize>,
-        verifier_max_turns: Option<usize>,
+        reasoning: ReasoningStrategy,
     ) -> Self {
         Self {
             llm: Arc::new(CountingLlmClient::new(client)),
@@ -652,9 +655,20 @@ impl RuntimeWiring {
                 executed_commands: AtomicU64::new(0),
             }),
             model,
-            max_turns,
-            verifier_max_turns,
+            max_turns: Some(DEFAULT_MAX_TURNS),
+            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
+            reasoning,
         }
+    }
+
+    const fn with_turn_limits(
+        mut self,
+        max_turns: Option<usize>,
+        verifier_max_turns: Option<usize>,
+    ) -> Self {
+        self.max_turns = max_turns;
+        self.verifier_max_turns = verifier_max_turns;
+        self
     }
 
     fn executed_commands(&self) -> u64 {
@@ -677,6 +691,10 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
     };
     let (max_turns, verifier_max_turns) =
         resolve_max_turns(env::var("TRIAGE_MAX_TURNS").ok().as_deref())?;
+    let reasoning = resolve_reasoning_strategy(
+        config.reasoning_effort,
+        env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
+    )?;
 
     let mut client = OpenAiCompatClient::new(&base_url, api_key.as_deref())
         .map_err(|err| CliError::Config(format!("invalid LLM client config: {err}")))?
@@ -706,37 +724,26 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
         ),
     };
 
-    Ok(RuntimeWiring::new(
-        Arc::new(client),
-        isolation,
-        model,
-        max_turns,
-        verifier_max_turns,
-    ))
+    Ok(
+        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
+            .with_turn_limits(max_turns, verifier_max_turns),
+    )
 }
 
 fn build_engine(
     config: &ReviewConfig,
     runtime: &RuntimeWiring,
 ) -> Result<TriageEngine<CodePrDomain>, CliError> {
-    let reasoning = resolve_reasoning_strategy(
-        config.reasoning_effort,
-        env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
-    )?;
+    let mut agent_config = AgentLoopConfig::new(runtime.model.clone());
+    agent_config.max_turns = runtime.max_turns;
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
         runtime.model.clone(),
     )
-    .with_reasoning_strategy(reasoning);
-    if let Some(limit) = runtime.max_turns {
-        let mut agent_config = AgentLoopConfig::new(runtime.model.clone());
-        agent_config.max_turns = Some(limit);
-        review_pack = review_pack.with_agent_config(agent_config);
-    }
-    if runtime.verifier_max_turns.is_some() {
-        review_pack = review_pack.with_verifier_max_turns(runtime.verifier_max_turns);
-    }
+    .with_agent_config(agent_config)
+    .with_verifier_max_turns(runtime.verifier_max_turns)
+    .with_reasoning_strategy(runtime.reasoning);
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
     }
@@ -822,7 +829,12 @@ fn build_handoff_report(
 fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger, CliError> {
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --head ref: {err}")))?;
-    let pr_body = read_optional_body(config.pr_body_file.as_deref())?;
+    let pr_body = config
+        .pr_body_file
+        .as_deref()
+        .map(|path| read_bounded_utf8_file(path, "--pr-body-file"))
+        .transpose()?
+        .unwrap_or_default();
     let linked_docs = load_docs_dir(config.docs_dir.as_deref())?;
     Ok(PrTrigger::PrOpened(Box::new(PrEvent {
         run_id: RunId::parse("local-cli-run")?,
@@ -872,14 +884,11 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|val| !val.is_empty())
 }
 
-fn read_optional_body(path: Option<&Path>) -> Result<String, CliError> {
-    let Some(file_path) = path else {
-        return Ok(String::new());
-    };
-    let file = fs::File::open(file_path).map_err(|err| {
+fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, CliError> {
+    let file = fs::File::open(path).map_err(|err| {
         CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
+            "failed to read {label} '{}': {err}",
+            path.display()
         ))
     })?;
     let cap = u64::try_from(MAX_DOC_FILE_BYTES)
@@ -888,20 +897,20 @@ fn read_optional_body(path: Option<&Path>) -> Result<String, CliError> {
     let mut bytes = Vec::new();
     file.take(cap).read_to_end(&mut bytes).map_err(|err| {
         CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
+            "failed to read {label} '{}': {err}",
+            path.display()
         ))
     })?;
     if bytes.len() > MAX_DOC_FILE_BYTES {
         return Err(CliError::Runtime(format!(
-            "--pr-body-file '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
-            file_path.display()
+            "{label} '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
+            path.display()
         )));
     }
     String::from_utf8(bytes).map_err(|err| {
         CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
+            "failed to read {label} '{}': {err}",
+            path.display()
         ))
     })
 }
@@ -934,18 +943,7 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
 
     let mut docs = Vec::with_capacity(entries.len());
     for path in entries {
-        let meta = fs::metadata(&path).map_err(|err| {
-            CliError::Runtime(format!("failed to stat '{}': {err}", path.display()))
-        })?;
-        if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_DOC_FILE_BYTES {
-            return Err(CliError::Runtime(format!(
-                "doc file '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
-                path.display()
-            )));
-        }
-        let content = fs::read_to_string(&path).map_err(|err| {
-            CliError::Runtime(format!("failed to read '{}': {err}", path.display()))
-        })?;
+        let content = read_bounded_utf8_file(&path, "doc file")?;
         let stem = path
             .file_stem()
             .and_then(OsStr::to_str)
@@ -1384,7 +1382,8 @@ mod tests {
     }
 
     #[test]
-    fn read_optional_body_enforces_max_doc_file_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    fn read_bounded_utf8_file_and_load_docs_dir_enforce_max_doc_file_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = env::temp_dir().join(format!("triage-cli-body-limit-{}", std::process::id()));
         fs::create_dir_all(&dir)?;
         let ok_path = dir.join("ok.md");
@@ -1392,13 +1391,31 @@ mod tests {
         fs::write(&ok_path, "valid body")?;
         fs::write(&big_path, vec![b'a'; MAX_DOC_FILE_BYTES + 1])?;
 
-        let ok_res = read_optional_body(Some(&ok_path));
-        let big_res = read_optional_body(Some(&big_path));
+        let ok_res = read_bounded_utf8_file(&ok_path, "--pr-body-file");
+        let big_res = read_bounded_utf8_file(&big_path, "--pr-body-file");
+        let docs_res = load_docs_dir(Some(&dir));
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(ok_res?, "valid body");
         assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
+        assert!(matches!(docs_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
         Ok(())
+    }
+
+    #[test]
+    fn runtime_wiring_uses_unified_default_turn_limits() {
+        let client: Arc<dyn LlmClient> =
+            Arc::new(triage_llm::client::MockLlmClient::new(Vec::new()));
+        let isolation: Arc<dyn Isolation> = Arc::new(MockIsolation::new(Vec::new()));
+        let wiring = RuntimeWiring::new(
+            client,
+            isolation,
+            "test-model".to_owned(),
+            ReasoningStrategy::Adaptive,
+        );
+        assert_eq!(wiring.max_turns, Some(DEFAULT_MAX_TURNS));
+        assert_eq!(wiring.verifier_max_turns, Some(DEFAULT_VERIFIER_MAX_TURNS));
+        assert_eq!(wiring.reasoning, ReasoningStrategy::Adaptive);
     }
 
     #[test]

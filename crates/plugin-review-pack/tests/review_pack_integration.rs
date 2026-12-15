@@ -1217,7 +1217,37 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
     assert_eq!(verifier_effort, Some(Some(ReasoningEffort::High)));
     assert_eq!(brief_effort, Some(Some(ReasoningEffort::Medium)));
 
-    assert_security_adaptive_efforts(trigger)
+    assert_security_adaptive_efforts(trigger.clone())?;
+    assert_explicit_reasoning_propagates_to_brief(trigger)
+}
+
+fn assert_explicit_reasoning_propagates_to_brief(trigger: PrTrigger) -> TestResult {
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(empty_analyzer_json()),
+        ok_response("{\"summary\":\"Explicit reasoning completed.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let mut agent_config = triage_llm::agent::AgentLoopConfig::new("qwen4-35b-a3b");
+    agent_config.reasoning_effort = Some(ReasoningEffort::High);
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_agent_config(agent_config)
+            .with_specs(vec![find_spec(PLUGIN_ID_LOGIC)?])
+            .with_reasoning_strategy(ReasoningStrategy::Explicit)
+            .without_verifier(),
+        )?;
+    let _ = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
+    let recorded = client.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    let brief_req = recorded.last().ok_or("missing brief request")?;
+    assert_eq!(brief_req.reasoning_effort, Some(ReasoningEffort::High));
+    Ok(())
 }
 
 #[test]

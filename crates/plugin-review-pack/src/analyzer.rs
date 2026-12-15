@@ -4,12 +4,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
-use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
+use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::{CodeAnchor, PrFindingExt};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
-use triage_llm::prefix::{build_shared_prefix, extend_prefix};
-use triage_proto::artifact::{ArtifactReader, Audience, ContextScope};
+use triage_proto::artifact::{ArtifactReader, ContextScope};
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, Finding, RuledOut};
 use triage_proto::hooks::StageError;
 use triage_proto::isolation::Isolation;
@@ -17,7 +16,7 @@ use triage_proto::keys::{ArtifactKey, Fingerprint, KeyError, PluginId, PluginVer
 use triage_proto::stages::{Analyzer, RunMeta};
 
 use crate::response::{StructuredFinding, decode_analyzer_response};
-use crate::sections::{render_full_sections, render_lean_sections};
+use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
@@ -81,33 +80,10 @@ impl ShellAgentAnalyzer {
         diff: &DiffArtifact,
         artifacts: ArtifactReader<'_>,
     ) -> Result<String, StageError> {
-        let changed_files = artifacts.get_required::<ChangedFilesArtifact>()?;
-        let extra_lean: Vec<(String, String)> = artifacts
-            .context_sections_for(Audience::Lean)
-            .into_iter()
-            .map(|s| (s.heading, s.body))
-            .collect();
-        // Pass `flowchart = None` so `LeanOnly` and `Full` analyzers share an identical
-        // byte-for-byte lean KV-cache prefix (`FlowchartArtifact` has `Audience::Renderable`).
-        let lean_sections = render_lean_sections(diff, &changed_files.payload, None, &extra_lean);
-        let lean_prefix = build_shared_prefix(&self.system_base, &lean_sections);
-        if self.spec.scope != ContextScope::Full {
-            return Ok(lean_prefix);
+        if self.spec.scope == ContextScope::Full {
+            return build_full_system_prompt(&self.system_base, diff, artifacts);
         }
-        let mut full_sections = artifacts
-            .get::<DocsBundleArtifact>()?
-            .map_or_else(Vec::new, |r| render_full_sections(&r.payload));
-        full_sections.extend(
-            artifacts
-                .context_sections_for(Audience::Full)
-                .into_iter()
-                .map(|s| (s.heading, s.body)),
-        );
-        Ok(if full_sections.is_empty() {
-            lean_prefix
-        } else {
-            extend_prefix(&lean_prefix, &full_sections)
-        })
+        build_lean_system_prompt(&self.system_base, diff, artifacts)
     }
 }
 

@@ -11,8 +11,6 @@ use triage_git::CodePrDomain;
 use triage_git::domain::CodeAnchor;
 #[cfg(feature = "native")]
 use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, read_line_window_bounded};
-#[cfg(not(feature = "native"))]
-const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
 use triage_proto::builtin::verifier::{
@@ -22,6 +20,9 @@ use triage_proto::domain::Finding;
 use triage_proto::isolation::Isolation;
 use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
+
+#[cfg(not(feature = "native"))]
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
 pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
@@ -169,9 +170,18 @@ pub fn build_verifier_evidence_pack(
     max_file_bytes: usize,
 ) -> String {
     let candidates = unique_candidates(findings);
+    render_verifier_evidence_pack(repo_root, &candidates, radius, max_file_bytes)
+}
+
+fn render_verifier_evidence_pack(
+    repo_root: &Path,
+    candidates: &[(usize, &Finding<CodePrDomain>)],
+    radius: u32,
+    max_file_bytes: usize,
+) -> String {
     let mut out = String::with_capacity(candidates.len().saturating_mul(512));
     out.push_str("# Candidate Findings & Pre-Loaded Source Excerpts\n");
-    for (id, f) in candidates {
+    for &(id, f) in candidates {
         let _ = write!(
             out,
             "\n## Candidate #{id}\n- id: {id}\n- rule_id: {}\n- severity: {:?}\n\
@@ -214,9 +224,9 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let evidence_pack = build_verifier_evidence_pack(
+        let evidence_pack = render_verifier_evidence_pack(
             &ctx.review().repo_root,
-            findings,
+            &candidates,
             self.excerpt_radius,
             self.max_file_bytes,
         );

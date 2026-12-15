@@ -4,15 +4,62 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use triage_git::artifacts::{
-    ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
-};
+use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
 use triage_git::diff::{DiffFile, DiffLineKind, FileStatus};
+use triage_llm::prefix::{build_shared_prefix, extend_prefix};
+use triage_proto::artifact::{ArtifactReader, Audience};
+use triage_proto::hooks::StageError;
 
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
 pub const MAX_INLINED_DIFF_BYTES: usize = 128 * 1024;
 const MAX_OMITTED_SUMMARY_FILES: usize = 200;
+
+/// Builds the shared `Audience::Lean` system prompt prefix from `system_base`, `diff`,
+/// and lean gathered artifacts.
+///
+/// # Errors
+/// Returns [`StageError`] if required lean artifacts cannot be read.
+pub fn build_lean_system_prompt(
+    system_base: &str,
+    diff: &DiffArtifact,
+    artifacts: ArtifactReader<'_>,
+) -> Result<String, StageError> {
+    let changed_files = artifacts.get_required::<ChangedFilesArtifact>()?;
+    let extra_lean: Vec<(String, String)> = artifacts
+        .context_sections_for(Audience::Lean)
+        .into_iter()
+        .map(|s| (s.heading, s.body))
+        .collect();
+    let lean_sections = render_lean_sections(diff, &changed_files.payload, &extra_lean);
+    Ok(build_shared_prefix(system_base, &lean_sections))
+}
+
+/// Builds the `Audience::Full` system prompt by extending [`build_lean_system_prompt`]
+/// with linked documents and full-audience context sections.
+///
+/// # Errors
+/// Returns [`StageError`] if required artifacts or optional full-audience documents fail decoding.
+pub fn build_full_system_prompt(
+    system_base: &str,
+    diff: &DiffArtifact,
+    artifacts: ArtifactReader<'_>,
+) -> Result<String, StageError> {
+    let lean_prefix = build_lean_system_prompt(system_base, diff, artifacts)?;
+    let mut full_sections = artifacts
+        .get::<DocsBundleArtifact>()?
+        .map_or_else(Vec::new, |r| render_full_sections(&r.payload));
+    full_sections.extend(
+        artifacts
+            .context_sections_for(Audience::Full)
+            .into_iter()
+            .map(|s| (s.heading, s.body)),
+    );
+    if full_sections.is_empty() {
+        return Ok(lean_prefix);
+    }
+    Ok(extend_prefix(&lean_prefix, &full_sections))
+}
 
 /// Renders all `Audience::Lean` PR sections plus non-empty extra plugin sections,
 /// preceded by a dynamic `Workspace Resource Map`.
@@ -20,29 +67,16 @@ const MAX_OMITTED_SUMMARY_FILES: usize = 200;
 pub fn render_lean_sections(
     diff: &DiffArtifact,
     changed_files: &ChangedFilesArtifact,
-    flowchart: Option<&FlowchartArtifact>,
     extra_lean_sections: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut body_sections = Vec::with_capacity(3 + extra_lean_sections.len());
-    let mut map_headings: Vec<&str> = Vec::with_capacity(3 + extra_lean_sections.len());
+    let mut body_sections = Vec::with_capacity(2 + extra_lean_sections.len());
+    let mut map_headings: Vec<&str> = Vec::with_capacity(2 + extra_lean_sections.len());
 
     map_headings.push("Changed Files");
     body_sections.push((
         "Changed Files".to_owned(),
         render_changed_files_body(changed_files, diff),
     ));
-
-    if let Some(a) = flowchart {
-        map_headings.push("Change Flowchart");
-        body_sections.push((
-            "Change Flowchart".to_owned(),
-            format!(
-                "### {}\n```mermaid\n{}\n```\n",
-                a.title,
-                a.mermaid.trim_end_matches('\n')
-            ),
-        ));
-    }
 
     map_headings.push("Unified Diff");
     body_sections.push((
@@ -84,14 +118,16 @@ pub fn render_full_sections(docs_bundle: &DocsBundleArtifact) -> Vec<(String, St
         if idx > 0 {
             body.push('\n');
         }
-        let _ = writeln!(
-            body,
-            "### {}: {} (source: {})\n{}",
-            doc.id,
-            doc.title,
-            doc.source,
-            doc.content.trim_end_matches('\n')
-        );
+        let content = doc.content.trim_end_matches('\n');
+        if content.trim_start().starts_with('#') {
+            let _ = writeln!(body, "{content}");
+        } else {
+            let _ = writeln!(
+                body,
+                "### {}: {} (source: {})\n{content}",
+                doc.id, doc.title, doc.source
+            );
+        }
     }
     vec![("Linked Context Documents".to_owned(), body)]
 }
@@ -332,12 +368,7 @@ mod tests {
 
     use super::*;
 
-    fn sample_artifacts() -> (
-        DiffArtifact,
-        ChangedFilesArtifact,
-        FlowchartArtifact,
-        DocsBundleArtifact,
-    ) {
+    fn sample_artifacts() -> (DiffArtifact, ChangedFilesArtifact, DocsBundleArtifact) {
         let raw_diff = "\
 diff --git a/src/service.py b/src/service.py
 --- a/src/service.py
@@ -378,25 +409,29 @@ diff --git a/src/removed.py b/src/removed.py
                 },
             ],
         };
-        let flowchart = FlowchartArtifact {
-            title: "Service Load Flow".to_owned(),
-            mermaid: "flowchart LR\n  Req --> Load".to_owned(),
-        };
         let docs = DocsBundleArtifact {
-            docs: vec![LinkedDoc {
-                id: "ADR-014".to_owned(),
-                title: "Service timeouts".to_owned(),
-                source: "linear".to_owned(),
-                content: "Timeouts must remain bounded.".to_owned(),
-            }],
+            docs: vec![
+                LinkedDoc {
+                    id: "pr-description".to_owned(),
+                    title: "Update timeout".to_owned(),
+                    source: "pull-request".to_owned(),
+                    content: "# Update timeout\n\nKeep service timeouts bounded.".to_owned(),
+                },
+                LinkedDoc {
+                    id: "ADR-014".to_owned(),
+                    title: "Service timeouts".to_owned(),
+                    source: "linear".to_owned(),
+                    content: "Timeouts must remain bounded.".to_owned(),
+                },
+            ],
         };
-        (diff, changed_files, flowchart, docs)
+        (diff, changed_files, docs)
     }
 
     #[test]
     fn resource_map_lists_dynamic_l2_sections_and_preserves_nested_kv_prefix()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (diff, changed_files, flowchart, docs) = sample_artifacts();
+        let (diff, changed_files, docs) = sample_artifacts();
 
         let extra_sections = vec![
             (
@@ -410,8 +445,7 @@ diff --git a/src/removed.py b/src/removed.py
             ),
         ];
 
-        let lean_sections =
-            render_lean_sections(&diff, &changed_files, Some(&flowchart), &extra_sections);
+        let lean_sections = render_lean_sections(&diff, &changed_files, &extra_sections);
         let lean_a = build_shared_prefix("Base system prompt.", &lean_sections);
         let lean_b = build_shared_prefix("Base system prompt.", &lean_sections);
         assert_eq!(lean_a, lean_b);
@@ -426,7 +460,7 @@ diff --git a/src/removed.py b/src/removed.py
         assert!(lean_a.contains("at `feat/timeout` compared against `main`"));
         assert!(lean_a.contains("- Changed files: 2\n"));
         assert!(lean_a.contains(
-            "- Deterministic sections below: Changed Files, Change Flowchart, Unified Diff, Dependency Deltas, Code Graph\n"
+            "- Deterministic sections below: Changed Files, Unified Diff, Dependency Deltas, Code Graph\n"
         ));
         assert!(!lean_a.contains("Blank Plugin"));
         assert!(lean_a.contains("- [modified] src/service.py (+3/-2) [hunks: L42-44, L211]\n"));
@@ -436,7 +470,11 @@ diff --git a/src/removed.py b/src/removed.py
         let full = extend_prefix(&lean_a, &full_sections);
         assert!(full.starts_with(&lean_a));
         assert_eq!(full.as_bytes().get(..lean_a.len()), Some(lean_a.as_bytes()));
-        assert!(full.contains("## Linked Context Documents\n### ADR-014: Service timeouts"));
+        assert!(full.contains("## Linked Context Documents\n# Update timeout\n"));
+        assert!(!full.contains("### pr-description: Update timeout"));
+        assert!(full.contains(
+            "### ADR-014: Service timeouts (source: linear)\nTimeouts must remain bounded."
+        ));
 
         let empty_full = extend_prefix(
             &lean_a,
@@ -448,7 +486,7 @@ diff --git a/src/removed.py b/src/removed.py
 
     #[test]
     fn small_diff_renders_verbatim_without_omission_banner() {
-        let (diff, _, _, _) = sample_artifacts();
+        let (diff, _, _) = sample_artifacts();
         let rendered = render_diff_body(&diff);
         let expected = "\
 ### File: a/src/service.py (modified, +3/-2)

@@ -24,7 +24,9 @@ pub use response::{
     StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, decode_analyzer_response,
     encode_analyzer_response,
 };
-pub use sections::{render_full_sections, render_lean_sections};
+pub use sections::{
+    build_full_system_prompt, build_lean_system_prompt, render_full_sections, render_lean_sections,
+};
 pub use specs::{
     AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC,
     PLUGIN_ID_SECURITY, default_analyzer_specs, has_security_sensitive_paths,
@@ -263,7 +265,7 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
 
         let (brief_effort, _) = self
             .reasoning
-            .resolve((ReasoningEffort::Medium, None), (None, None));
+            .resolve((ReasoningEffort::Medium, None), explicit);
         let brief_model = self
             .brief_model
             .unwrap_or_else(|| self.agent_config.model.clone());
