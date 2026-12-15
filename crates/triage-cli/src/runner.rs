@@ -40,8 +40,11 @@ use triage_proto::hooks::StageError;
 use triage_proto::isolation::{
     IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
 };
-use triage_proto::keys::{KeyError, RevisionKey, RunId};
-use triage_proto::stages::{ActionVisibility, Brief, VerificationStatus};
+use triage_proto::keys::{KeyError, PolicyHash, RevisionKey, RunId};
+use triage_proto::stages::{
+    ActionGateOutput, ActionVisibility, AnalyzeStageOutput, Brief, GatherStageOutput,
+    SuppressedAction, VerificationStatus,
+};
 
 use crate::container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
 use crate::mock::{MOCK_MODEL_NAME, ScriptedMockClient};
@@ -178,6 +181,17 @@ pub struct ReviewConfig {
     /// Run offline smoke mode with scripted responses and mock isolation.
     #[arg(long)]
     pub mock: bool,
+    /// Pull-request review round number (`>= 1`).
+    #[arg(
+        long = "review-round",
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = parse_review_round,
+    )]
+    pub review_round: u32,
+    /// Maximum automatic review rounds before human handoff (`0` = unlimited).
+    #[arg(long = "max-review-rounds", value_name = "N", default_value = "2")]
+    pub max_review_rounds: Option<u32>,
     /// Emit structured JSON report instead of Markdown.
     #[arg(
         long = "json",
@@ -208,6 +222,8 @@ impl Default for ReviewConfig {
             sandbox: SandboxBackend::Seatbelt,
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
             mock: false,
+            review_round: 1,
+            max_review_rounds: Some(2),
             output_format: OutputFormat::Markdown,
         }
     }
@@ -410,6 +426,16 @@ fn parse_sandbox_backend(raw: &str) -> Result<SandboxBackend, String> {
     }
 }
 
+fn parse_review_round(raw: &str) -> Result<u32, String> {
+    let parsed = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --review-round '{raw}'; expected integer >= 1"))?;
+    if parsed == 0 {
+        return Err("invalid --review-round '0'; expected integer >= 1".to_owned());
+    }
+    Ok(parsed)
+}
+
 /// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
 ///
 /// # Errors
@@ -425,8 +451,13 @@ where
         .chain(args.into_iter().map(|s| s.as_ref().to_owned()));
     match Cli::try_parse_from(tokens) {
         Ok(Cli {
-            command: Some(CliSubcommand::Review(config)),
-        }) => Ok(CliCommand::Review(*config)),
+            command: Some(CliSubcommand::Review(mut config)),
+        }) => {
+            if config.max_review_rounds == Some(0) {
+                config.max_review_rounds = None;
+            }
+            Ok(CliCommand::Review(*config))
+        }
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
             if matches!(
@@ -508,6 +539,16 @@ pub fn run_from_env() -> ExitCode {
 /// Returns [`CliError`] if repository paths, git refs, docs files, environment
 /// variables, OS isolation setup, or pipeline execution fail.
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
+    if config.review_round == 0 {
+        return Err(CliError::Config(
+            "invalid review_round '0'; expected >= 1".to_owned(),
+        ));
+    }
+    if config.max_review_rounds == Some(0) {
+        return Err(CliError::Config(
+            "invalid max_review_rounds 'Some(0)'; use None or >= 1".to_owned(),
+        ));
+    }
     let started = Instant::now();
     let repo_root = fs::canonicalize(&config.repo_root).map_err(|err| {
         CliError::Runtime(format!(
@@ -523,10 +564,11 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
         delivery_mode: config.delivery,
         blocking_policy: config.blocking_policy,
         auto_merge_on_clean: config.auto_merge_on_clean,
+        max_review_rounds: config.max_review_rounds,
         ..PrPolicyExt::default()
     });
 
-    let dispatch = engine.handle_trigger(trigger, &policy).map_err(|err| {
+    let dispatch = engine.handle_trigger(&trigger, &policy).map_err(|err| {
         let metrics = runtime.llm.snapshot();
         let executed_commands = runtime.executed_commands();
         CliError::Runtime(format!(
@@ -534,11 +576,15 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
             metrics.calls
         ))
     })?;
-    let report = dispatch
-        .reviews
-        .into_iter()
-        .next()
-        .ok_or_else(|| CliError::Runtime("engine produced no review report".to_owned()))?;
+    let report = match dispatch.reviews.into_iter().next() {
+        Some(report) => report,
+        None => build_handoff_report(
+            &trigger,
+            policy.hash(),
+            dispatch.direct_outbound,
+            dispatch.direct_shadowed,
+        )?,
+    };
 
     let duration = started.elapsed();
     let metrics = runtime.llm.snapshot();
@@ -712,6 +758,61 @@ fn build_engine(
     Ok(engine.with_pack(review_pack)?.with_pack(github_pack)?)
 }
 
+fn build_handoff_report(
+    trigger: &PrTrigger,
+    policy_hash: PolicyHash,
+    direct_outbound: Vec<PrOutboundAction>,
+    direct_shadowed: Vec<SuppressedAction<CodePrDomain>>,
+) -> Result<ReviewRunReport<CodePrDomain>, CliError> {
+    let Some((outcome, summary)) = direct_outbound.iter().find_map(|action| match action {
+        PrOutboundAction::SummaryComment {
+            outcome: outcome @ PrOutcome::RouteToPerson { .. },
+            body,
+            ..
+        } => Some((outcome.clone(), body.clone())),
+        _ => None,
+    }) else {
+        return Err(CliError::Runtime(
+            "engine produced no review report".to_owned(),
+        ));
+    };
+    let (PrTrigger::PrOpened(ev) | PrTrigger::PrSynchronized(ev)) = trigger else {
+        return Err(CliError::Runtime(
+            "engine produced no review report".to_owned(),
+        ));
+    };
+    Ok(ReviewRunReport {
+        run_id: ev.run_id.clone(),
+        subject: plugin_github::format_pr_subject(&ev.repo, ev.pr_number)?,
+        revision: ev.head_sha.clone(),
+        policy_hash,
+        gather: GatherStageOutput { calls: Vec::new() },
+        analyze: AnalyzeStageOutput {
+            per_analyzer: Vec::new(),
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            verification: VerificationStatus::NotRun,
+        },
+        brief: Some(Brief {
+            blocking: false,
+            outcome,
+            summary,
+            findings: Vec::new(),
+            open_questions: Vec::new(),
+            renderable_keys: Vec::new(),
+        }),
+        action_gate: Some(ActionGateOutput {
+            emitted: direct_outbound,
+            pending_approval: Vec::new(),
+            shadowed: direct_shadowed,
+            dropped: Vec::new(),
+            shadow_findings: Vec::new(),
+            disabled_findings: Vec::new(),
+        }),
+        artifacts: Vec::new(),
+    })
+}
+
 fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger, CliError> {
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --head ref: {err}")))?;
@@ -734,6 +835,7 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
             pr_body,
             linked_docs,
             changed_paths_override: None,
+            review_round: config.review_round,
         },
     })))
 }
@@ -1172,6 +1274,14 @@ mod tests {
             parse_args(["review", "--sandbox", "docker"]),
             Err(CliError::Args(_))
         ));
+        assert!(matches!(
+            parse_args(["review", "--review-round", "2", "--max-review-rounds", "0"])?,
+            CliCommand::Review(cfg) if cfg.review_round == 2 && cfg.max_review_rounds.is_none()
+        ));
+        assert!(matches!(
+            parse_args(["review", "--review-round", "0"]),
+            Err(CliError::Args(_))
+        ));
         Ok(())
     }
 
@@ -1186,8 +1296,8 @@ mod tests {
             subject: triage_proto::keys::SubjectKey::parse("github:acme/repo#1")?,
             revision: RevisionKey::parse("deadbeef")?,
             policy_hash,
-            gather: triage_proto::stages::GatherStageOutput { calls: Vec::new() },
-            analyze: triage_proto::stages::AnalyzeStageOutput {
+            gather: GatherStageOutput { calls: Vec::new() },
+            analyze: AnalyzeStageOutput {
                 per_analyzer: Vec::new(),
                 findings: Vec::new(),
                 ruled_out: Vec::new(),

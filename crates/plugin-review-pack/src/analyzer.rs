@@ -1,5 +1,6 @@
 //! Data-driven Stage 3 [`Analyzer`] executing a KV-cache-preserving shell agent loop.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
@@ -129,7 +130,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
 
     fn analyze(
         &self,
-        _meta: &RunMeta<CodePrDomain>,
+        meta: &RunMeta<CodePrDomain>,
         artifacts: ArtifactReader<'_>,
     ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
         let diff = artifacts.get_required::<DiffArtifact>()?;
@@ -148,16 +149,24 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         }
         let system_prompt = self.build_system_prompt(&diff.payload, artifacts)?;
 
-        let user_prompt = if self.spec.instructions.trim().is_empty() {
+        let base_prompt = if self.spec.instructions.trim().is_empty() {
             FALLBACK_USER_PROMPT
         } else {
             self.spec.instructions
+        };
+        let round = meta.review.review_round;
+        let user_prompt = if round > 1 {
+            Cow::Owned(format!(
+                "{base_prompt}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Place speculative edge cases on newly added defensive code into ruled_out instead of findings."
+            ))
+        } else {
+            Cow::Borrowed(base_prompt)
         };
         let agent_result = run_shell_agent_loop(
             self.client.as_ref(),
             self.isolation.as_ref(),
             &system_prompt,
-            user_prompt,
+            &user_prompt,
             &self.config,
         )
         .map_err(|err| {

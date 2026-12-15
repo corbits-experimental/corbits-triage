@@ -1111,8 +1111,8 @@ LP0ZSu7s4eJwhQA=
                 "https://api.openai.com/v1/chat/completions",
             ),
             (
-                "https://qwen.internal:8443/v1/chat/completions",
-                "https://qwen.internal:8443/v1/chat/completions",
+                "https://llm.example.test:8443/v1/chat/completions",
+                "https://llm.example.test:8443/v1/chat/completions",
             ),
             (
                 "http://127.0.0.1:8000/v1",
@@ -1271,7 +1271,7 @@ LP0ZSu7s4eJwhQA=
         let cert_path = valid_pem.0.as_path();
         let cert_str = cert_path.to_str().ok_or("non-utf8 temp cert path")?;
 
-        let client = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?
+        let client = OpenAiCompatClient::new("https://cluster.example.test:8443/v1", None)?
             .with_ca_cert(cert_path)?;
         assert_eq!(client.ca_cert(), Some(cert_path));
 
@@ -1294,7 +1294,7 @@ LP0ZSu7s4eJwhQA=
             truncated_pem.0.clone(),
             empty_pem.0.clone(),
         ] {
-            let tls_client = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?;
+            let tls_client = OpenAiCompatClient::new("https://cluster.example.test:8443/v1", None)?;
             assert!(
                 matches!(
                     tls_client.with_ca_cert(&bad),

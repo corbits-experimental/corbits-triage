@@ -305,6 +305,7 @@ fn sample_pr_event(run: &str) -> Result<PrEvent, Box<dyn std::error::Error>> {
             pr_body: "Implements handler".to_owned(),
             linked_docs: Vec::new(),
             changed_paths_override: None,
+            review_round: 1,
         },
     })
 }
@@ -1415,5 +1416,42 @@ fn subject_validation_rejects_malformed_slugs_and_signed_pr_numbers() -> TestRes
     let (repo, pr_number) = parse_pr_subject(&valid)?;
     assert_eq!(repo, "acme-org/app_1.0");
     assert_eq!(pr_number, 7);
+    Ok(())
+}
+
+#[test]
+fn router_caps_reviews_above_max_review_rounds_with_human_handoff() -> TestResult {
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        max_review_rounds: Some(2),
+        ..PrPolicyExt::default()
+    });
+    let engine = TriageEngine::minimal(GitHubPluginPack::router());
+
+    let mut round2_event = sample_pr_event("run-round-2")?;
+    round2_event.context.review_round = 2;
+    let round2 =
+        engine.handle_trigger(PrTrigger::PrSynchronized(Box::new(round2_event)), &policy)?;
+    assert_eq!(round2.reviews.len(), 1);
+    assert_eq!(round2.direct_outbound.len(), 0);
+
+    let mut round3_event = sample_pr_event("run-round-3")?;
+    round3_event.context.review_round = 3;
+    let round3 =
+        engine.handle_trigger(PrTrigger::PrSynchronized(Box::new(round3_event)), &policy)?;
+    assert_eq!(round3.reviews.len(), 0);
+    assert_eq!(round3.direct_outbound.len(), 1);
+    assert!(matches!(
+        round3.direct_outbound.first(),
+        Some(PrOutboundAction::SummaryComment {
+            repo,
+            pr_number: 42,
+            outcome: PrOutcome::RouteToPerson { owner, reason },
+            body,
+            include_flowchart: false,
+        }) if repo == "acme/app"
+            && owner == "pr-reviewer"
+            && reason.contains("limit (2) reached on round 3")
+            && body.contains("after 2 rounds")
+    ));
     Ok(())
 }

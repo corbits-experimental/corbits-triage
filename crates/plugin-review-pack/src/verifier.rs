@@ -31,8 +31,8 @@ pub const VERIFIER_STEER_EVERY_TURNS: usize = 6;
 const VERIFIER_SYSTEM_PROMPT_NO_TOOLS: &str = "\
 You are the Triage Skeptic Verifier.
 Verify every candidate finding against the pre-loaded source code excerpts.
-Keep a finding when the source code proves a concrete defect exists.
-Dismiss a finding when surrounding guards, types, or control flow disprove the claim, or when the claim is unreachable or speculative noise.
+Keep a finding only when concrete source code evidence proves a realistic defect whose real-world impact justifies the fix complexity.
+Dismiss a finding when surrounding guards, types, or control flow disprove the claim, prove it is unreachable or speculative noise, identify it as a duplicate of another kept finding, or show it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
 When multiple findings report the same root defect or code location across lenses, keep the single strongest finding (highest severity, most precise anchor and evidence) and dismiss the other copies with reason \"Duplicate of #<kept-id>: <same defect>\".
 Return strict JSON covering every candidate id exactly once:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
@@ -40,9 +40,9 @@ Return strict JSON covering every candidate id exactly once:
 const VERIFIER_SYSTEM_PROMPT_WITH_SHELL: &str = "\
 You are the Triage Skeptic Verifier.
 Verify every candidate finding against the pre-loaded source excerpts and the full read-only repository checkout in your workspace.
-Keep a finding when concrete source code evidence or observed execution output proves a real defect exists.
+Keep a finding only when concrete code or runtime evidence proves a realistic defect whose real-world impact justifies the fix complexity.
 When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
-Dismiss a finding when concrete code or runtime evidence disproves the claim, proves it is unreachable or speculative noise, or identifies it as a duplicate of another kept finding.
+Dismiss a finding when concrete code or runtime evidence disproves the claim, proves it is unreachable or speculative noise, identifies it as a duplicate of another kept finding, or shows it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
 When multiple findings report the same root defect or code location across lenses, keep the single strongest finding (highest severity, most precise anchor and evidence) and dismiss the other copies with reason \"Duplicate of #<kept-id>: <same defect>\".
 Batch related checks and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";

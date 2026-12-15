@@ -193,6 +193,7 @@ fn sample_review_context(ticket_content: &str) -> PrReviewContext {
             },
         ],
         changed_paths_override: None,
+        review_round: 1,
     }
 }
 
@@ -443,6 +444,7 @@ fn configurable_max_doc_bytes_is_unlimited_by_default_and_utf8_safe() -> TestRes
             content: "🦀".repeat(40),
         }],
         changed_paths_override: None,
+        review_round: 1,
     };
 
     for limit in [0_usize, 1, 4, 11, 12, 24, 48] {
@@ -498,6 +500,7 @@ fn empty_pr_metadata_omits_synthetic_pr_description_doc() -> TestResult {
             content: "Steering guidance.".to_owned(),
         }],
         changed_paths_override: None,
+        review_round: 1,
     };
 
     let bundle = build_docs_bundle(&review, None);

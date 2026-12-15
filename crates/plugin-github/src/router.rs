@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use triage_git::CodePrDomain;
-use triage_git::domain::{PrOutboundAction, PrReviewContext, PrTrigger, PrWorkflowRequest};
+use triage_git::domain::{
+    PrEvent, PrOutboundAction, PrOutcome, PrReviewContext, PrTrigger, PrWorkflowRequest,
+};
 use triage_proto::domain::PolicySnapshot;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{RevisionKey, RunId, SubjectKey};
@@ -119,20 +121,54 @@ impl GitHubEventRouter {
     }
 }
 
+fn route_pr_event(
+    ev: &PrEvent,
+    policy: &PolicySnapshot<CodePrDomain>,
+) -> Result<RouteCommand<CodePrDomain>, StageError> {
+    let run_id = RunId::parse(ev.run_id.as_str())?;
+    let subject = format_pr_subject(&ev.repo, ev.pr_number)?;
+    let revision = RevisionKey::parse(ev.head_sha.as_str())?;
+    if let Some(max) = policy
+        .policy
+        .ext
+        .max_review_rounds
+        .filter(|&max| ev.context.review_round > max)
+    {
+        return Ok(RouteCommand::EmitOutbound(
+            PrOutboundAction::SummaryComment {
+                repo: ev.repo.clone(),
+                pr_number: ev.pr_number,
+                outcome: PrOutcome::RouteToPerson {
+                    owner: "pr-reviewer".to_owned(),
+                    reason: format!(
+                        "Automatic review round limit ({max}) reached on round {}; hand off to a human reviewer.",
+                        ev.context.review_round
+                    ),
+                },
+                body: format!(
+                    "Stopped automatic AI review after {max} rounds to avoid review churn. Hand off this pull request to a human reviewer."
+                ),
+                include_flowchart: false,
+            },
+        ));
+    }
+    Ok(RouteCommand::RunReview(ReviewPlan {
+        run_id,
+        subject,
+        revision,
+        review: ev.context.clone(),
+    }))
+}
+
 impl EventRouter<CodePrDomain> for GitHubEventRouter {
     fn route(
         &self,
         trigger: &PrTrigger,
-        _policy: &PolicySnapshot<CodePrDomain>,
+        policy: &PolicySnapshot<CodePrDomain>,
     ) -> Result<RouteOutput<CodePrDomain>, StageError> {
         let commands = match trigger {
             PrTrigger::PrOpened(ev) | PrTrigger::PrSynchronized(ev) => {
-                vec![RouteCommand::RunReview(ReviewPlan {
-                    run_id: RunId::parse(ev.run_id.as_str())?,
-                    subject: format_pr_subject(&ev.repo, ev.pr_number)?,
-                    revision: RevisionKey::parse(ev.head_sha.as_str())?,
-                    review: ev.context.clone(),
-                })]
+                vec![route_pr_event(ev, policy)?]
             }
             PrTrigger::ReviewComment(c) => {
                 let is_rerun = c
@@ -156,6 +192,7 @@ impl EventRouter<CodePrDomain> for GitHubEventRouter {
                             pr_body: c.body.clone(),
                             linked_docs: Vec::new(),
                             changed_paths_override: None,
+                            review_round: 1,
                         },
                     })]
                 } else {

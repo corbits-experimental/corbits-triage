@@ -358,7 +358,7 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
     // Invalid enum variant rejected cleanly.
     assert!(serde_json::from_str::<PrSeverity>("\"Unknown\"").is_err());
 
-    // All 6 PrPolicyPatch variants apply cleanly; Some(0) is rejected.
+    // All 7 PrPolicyPatch variants apply cleanly; Some(0) is rejected.
     let base_policy = Policy::<CodePrDomain>::new(GateMode::Active);
     let proposal = PolicyProposal::<CodePrDomain> {
         base_policy_hash: base_policy.hash(),
@@ -367,6 +367,7 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
         ext_patches: vec![
             PrPolicyPatch::DeliveryMode(PrDeliveryMode::InlineOnly),
             PrPolicyPatch::MaxInlineComments(Some(5)),
+            PrPolicyPatch::MaxReviewRounds(Some(3)),
             PrPolicyPatch::EmitCiCheck(false),
             PrPolicyPatch::BlockingPolicy(PrBlockingPolicy::EscalateCritical),
             PrPolicyPatch::AutoMergeOnClean(true),
@@ -375,11 +376,13 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
         evidence: None,
     };
     let updated = base_policy.apply_proposal(&proposal, apply_pr_policy_patch)?;
+    assert_ne!(updated.hash(), base_policy.hash());
     assert_eq!(
         updated.ext,
         PrPolicyExt {
             delivery_mode: PrDeliveryMode::InlineOnly,
             max_inline_comments: Some(5),
+            max_review_rounds: Some(3),
             emit_ci_check: false,
             blocking_policy: PrBlockingPolicy::EscalateCritical,
             auto_merge_on_clean: true,
@@ -394,6 +397,10 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
     let mut bad_ext = PrPolicyExt::default();
     assert!(matches!(
         apply_pr_policy_patch(&mut bad_ext, &PrPolicyPatch::MaxInlineComments(Some(0))),
+        Err(PolicyError::ExtPatchRejected { .. })
+    ));
+    assert!(matches!(
+        apply_pr_policy_patch(&mut bad_ext, &PrPolicyPatch::MaxReviewRounds(Some(0))),
         Err(PolicyError::ExtPatchRejected { .. })
     ));
 

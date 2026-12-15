@@ -182,6 +182,7 @@ fn make_trigger(
             pr_body: String::new(),
             linked_docs: Vec::new(),
             changed_paths_override: None,
+            review_round: 1,
         },
     })))
 }

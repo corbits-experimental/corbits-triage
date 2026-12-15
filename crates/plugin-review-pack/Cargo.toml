@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 readme.workspace = true
+repository.workspace = true
 description = "L2 multi-lens code review analyzers, skeptic verifier, and brief synthesizer for Triage"
 
 [features]

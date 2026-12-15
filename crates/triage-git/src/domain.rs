@@ -41,6 +41,7 @@ pub struct PrReviewContext {
     pub pr_body: String,
     pub linked_docs: Vec<LinkedDoc>,
     pub changed_paths_override: Option<Vec<String>>,
+    pub review_round: u32,
 }
 
 /// Payload for PR opened and synchronized events.
@@ -238,6 +239,7 @@ impl PrBlockingPolicy {
 pub struct PrPolicyExt {
     pub delivery_mode: PrDeliveryMode,
     pub max_inline_comments: Option<u32>,
+    pub max_review_rounds: Option<u32>,
     pub emit_ci_check: bool,
     pub blocking_policy: PrBlockingPolicy,
     pub auto_merge_on_clean: bool,
@@ -249,6 +251,7 @@ impl Default for PrPolicyExt {
         Self {
             delivery_mode: PrDeliveryMode::Both,
             max_inline_comments: None,
+            max_review_rounds: Some(2),
             emit_ci_check: true,
             blocking_policy: PrBlockingPolicy::BlockRulesOnly,
             auto_merge_on_clean: false,
@@ -262,6 +265,7 @@ impl Default for PrPolicyExt {
 pub enum PrPolicyPatch {
     DeliveryMode(PrDeliveryMode),
     MaxInlineComments(Option<u32>),
+    MaxReviewRounds(Option<u32>),
     EmitCiCheck(bool),
     BlockingPolicy(PrBlockingPolicy),
     AutoMergeOnClean(bool),
@@ -272,7 +276,8 @@ pub enum PrPolicyPatch {
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ExtPatchRejected`] if `patch` sets `max_inline_comments` to `Some(0)`.
+/// Returns [`PolicyError::ExtPatchRejected`] if `patch` sets `max_inline_comments` or
+/// `max_review_rounds` to `Some(0)`.
 pub fn apply_pr_policy_patch(
     ext: &mut PrPolicyExt,
     patch: &PrPolicyPatch,
@@ -285,6 +290,12 @@ pub fn apply_pr_policy_patch(
             });
         }
         PrPolicyPatch::MaxInlineComments(limit) => ext.max_inline_comments = *limit,
+        PrPolicyPatch::MaxReviewRounds(Some(0)) => {
+            return Err(PolicyError::ExtPatchRejected {
+                reason: "max_review_rounds cannot be Some(0); use None or >= 1".to_owned(),
+            });
+        }
+        PrPolicyPatch::MaxReviewRounds(limit) => ext.max_review_rounds = *limit,
         PrPolicyPatch::EmitCiCheck(enabled) => ext.emit_ci_check = *enabled,
         PrPolicyPatch::BlockingPolicy(policy) => ext.blocking_policy = *policy,
         PrPolicyPatch::AutoMergeOnClean(enabled) => ext.auto_merge_on_clean = *enabled,

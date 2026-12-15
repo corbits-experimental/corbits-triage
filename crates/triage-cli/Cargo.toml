@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 readme.workspace = true
-description = "L3 CLI composition root and macOS Seatbelt sandbox adapter for Triage"
+repository.workspace = true
+description = "L3 CLI composition root with macOS Seatbelt and Apple container microVM sandbox adapters for Triage"
 
 [lints]
 workspace = true

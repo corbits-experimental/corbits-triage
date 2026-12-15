@@ -154,6 +154,7 @@ fn build_pr_trigger(
             pr_body: "Hardens token handling and preserves API behavior.".to_owned(),
             linked_docs,
             changed_paths_override: None,
+            review_round: 1,
         },
     })))
 }
@@ -1005,6 +1006,7 @@ fn brief_synthesizer_has_zero_caps_sorts_deterministically_and_honors_blocking_p
             pr_body: String::new(),
             linked_docs: Vec::new(),
             changed_paths_override: None,
+            review_round: 1,
         },
     };
     let base_policy = Policy::<CodePrDomain>::new(GateMode::Active)
@@ -1232,6 +1234,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
             pr_body: String::new(),
             linked_docs: Vec::new(),
             changed_paths_override: None,
+            review_round: 1,
         },
     };
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1733,5 +1736,88 @@ fn review_plugin_pack_enforces_network_isolation_policy_by_default() -> TestResu
         TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router()).with_pack(
             ReviewPluginPack::new(client, offline_isolation, "qwen4-35b-a3b"),
         )?;
+    Ok(())
+}
+
+#[test]
+fn followup_review_round_appends_user_prompt_focus_without_mutating_system_prefix() -> TestResult {
+    let fixture = build_verifier_fixture_repo("followup-round")?;
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(empty_analyzer_json()),
+        ok_response("{\"summary\":\"Round 1 clean.\"}"),
+        ok_response(empty_analyzer_json()),
+        ok_response("{\"summary\":\"Round 2 clean.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![find_spec(PLUGIN_ID_LOGIC)?])
+            .without_verifier(),
+        )?;
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    let round1_trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+    let _ = engine.handle_trigger(round1_trigger.clone(), &policy)?;
+
+    let PrTrigger::PrOpened(mut round2_ev) = round1_trigger else {
+        return Err("expected PrTrigger::PrOpened".into());
+    };
+    round2_ev.run_id = RunId::parse("run-review-pack-2")?;
+    round2_ev.context.review_round = 2;
+    let _ = engine.handle_trigger(PrTrigger::PrSynchronized(round2_ev), &policy)?;
+
+    let analyzer_reqs: Vec<ChatRequest> = client
+        .recorded_requests()
+        .into_iter()
+        .filter(|req| req.enable_shell_tool)
+        .collect();
+    assert_eq!(analyzer_reqs.len(), 2);
+
+    let r1 = analyzer_reqs.first().ok_or("missing round 1 request")?;
+    let r2 = analyzer_reqs.get(1).ok_or("missing round 2 request")?;
+    let r1_sys = r1
+        .messages
+        .first()
+        .ok_or("missing r1 system")?
+        .content
+        .as_str();
+    let r2_sys = r2
+        .messages
+        .first()
+        .ok_or("missing r2 system")?
+        .content
+        .as_str();
+    let r1_user = r1
+        .messages
+        .get(1)
+        .ok_or("missing r1 user")?
+        .content
+        .as_str();
+    let r2_user = r2
+        .messages
+        .get(1)
+        .ok_or("missing r2 user")?
+        .content
+        .as_str();
+
+    assert_eq!(r1_sys.as_bytes(), r2_sys.as_bytes());
+    assert!(!r1_user.contains("Follow-up review round"));
+    assert!(r2_user.starts_with(r1_user));
+    assert!(r2_user.contains(
+        "Follow-up review round 2: verify fixes for prior findings and report only concrete regressions introduced in this revision."
+    ));
     Ok(())
 }

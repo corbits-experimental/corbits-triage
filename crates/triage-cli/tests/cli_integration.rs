@@ -220,7 +220,7 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
             dep_delta: false,
             code_graph: false,
         },
-        ..config
+        ..config.clone()
     })?;
     let disabled_keys: Vec<&str> = disabled_output
         .report
@@ -230,6 +230,37 @@ fn mock_review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> T
         .collect();
     assert!(!disabled_keys.contains(&"triage.dep_delta/git.dep_delta"));
     assert!(!disabled_keys.contains(&"triage.code_graph/git.code_graph"));
+
+    assert_capped_round_handoff(config)
+}
+
+fn assert_capped_round_handoff(config: ReviewConfig) -> TestResult {
+    let capped_output = run_review(&ReviewConfig {
+        review_round: 3,
+        max_review_rounds: Some(2),
+        output_format: OutputFormat::Json,
+        ..config
+    })?;
+    assert_eq!(capped_output.metrics.calls, 0);
+    let capped_json: serde_json::Value = serde_json::from_str(&capped_output.rendered)?;
+    assert_eq!(
+        capped_json
+            .pointer("/outcome")
+            .and_then(serde_json::Value::as_str),
+        Some("RouteToPerson")
+    );
+    assert_eq!(
+        capped_json
+            .pointer("/route_to_person/owner")
+            .and_then(serde_json::Value::as_str),
+        Some("pr-reviewer")
+    );
+    assert_eq!(
+        capped_json
+            .pointer("/actions/summary_comments")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
     Ok(())
 }
 

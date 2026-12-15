@@ -234,6 +234,7 @@ fn make_pr_trigger(
                 content: "Expose /v1/ready.".to_owned(),
             }],
             changed_paths_override: None,
+            review_round: 1,
         },
     })))
 }
@@ -381,6 +382,7 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
                 content: "Totally different linked doc content.".to_owned(),
             }],
             changed_paths_override: Some(vec!["ignored.rs".to_owned()]),
+            review_round: 1,
         },
     }));
     let report2 = engine.handle_trigger(trigger2, &policy)?;

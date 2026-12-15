@@ -46,7 +46,8 @@ Use the read-only `shell` tool freely to read full changed files beyond diff hun
 Batch independent read-only checks into parallel shell calls, stop exploring once your evidence converges to confirm or rule out defects, and return your final JSON immediately.
 Return one valid JSON object matching this exact schema:
 {\"findings\":[{\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code or diff quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":null,\"reason\":\"<why dismissed>\"}],\"notes\":[]}
-Cite concrete code or runtime evidence for every finding, and return an empty `findings` array when every checked path is sound.";
+Cite concrete code or runtime evidence for every finding, and return an empty `findings` array when every checked path is sound.
+Reserve findings for realistic defects whose real-world impact justifies the fix complexity. Record vanishingly narrow millisecond timing races between rare user actions, unavoidable cross-service transaction boundaries, and defensive-boilerplate suggestions in ruled_out instead of findings.";
 
 /// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
