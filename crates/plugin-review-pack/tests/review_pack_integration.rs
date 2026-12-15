@@ -2040,6 +2040,7 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     }
     let brief = report.brief.as_ref().ok_or("missing brief")?;
     assert!(!brief.blocking);
+    assert_eq!(brief.outcome, PrOutcome::Pass);
 
     // Also verify brief prompt surfaces explicit verification fallback notice.
     let brief_req = client

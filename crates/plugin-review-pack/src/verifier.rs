@@ -11,6 +11,8 @@ use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::CodeAnchor;
 #[cfg(feature = "native")]
+use triage_git::extract_line_window;
+#[cfg(feature = "native")]
 use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, git_show_bounded, read_line_window_bounded};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
@@ -74,7 +76,7 @@ impl LlmSkepticVerifierBackend {
     /// Creates an [`LlmSkepticVerifierBackend`] using `client` and `model`.
     #[must_use]
     pub fn new(client: Arc<dyn LlmClient>, model: impl Into<String>) -> Self {
-        let mut agent_config = AgentLoopConfig::new(model);
+        let mut agent_config = AgentLoopConfig::new(model).with_progressive_steering(false);
         agent_config.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
         Self::from_agent_config(client, agent_config)
     }
@@ -159,32 +161,6 @@ fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding
 }
 
 #[cfg(feature = "native")]
-fn extract_line_window(content: &str, anchor: &CodeAnchor, radius: u32) -> Result<String, String> {
-    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
-        return Err(format!(
-            "invalid line range {}..={} (must be 1-based with start <= end)",
-            anchor.start_line, anchor.end_line
-        ));
-    }
-    let win_start = anchor.start_line.saturating_sub(radius).max(1);
-    let win_end = anchor.end_line.saturating_add(radius);
-    let excerpt: Vec<String> = content
-        .lines()
-        .enumerate()
-        .map(|(idx, line)| {
-            (
-                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
-                line,
-            )
-        })
-        .take_while(|(line_no, _)| *line_no <= win_end)
-        .filter(|(line_no, _)| *line_no >= win_start)
-        .map(|(line_no, line)| format!("{line_no}: {line}"))
-        .collect();
-    Ok(excerpt.join("\n"))
-}
-
-#[cfg(feature = "native")]
 fn read_verifier_excerpt(
     repo_root: &Path,
     head_ref: Option<&str>,
@@ -192,12 +168,11 @@ fn read_verifier_excerpt(
     radius: u32,
     max_file_bytes: usize,
 ) -> Result<String, String> {
-    // Prefer git object at head_ref so detached or historical reviews never read stale working-tree lines.
-    if let Some(rev) = head_ref
-        && !rev.trim().is_empty()
-        && let Ok(blob) = git_show_bounded(repo_root, rev, &anchor.path, max_file_bytes)
-    {
-        return extract_line_window(&blob, anchor, radius);
+    // Read git object at head_ref without falling back to disk so historical reviews never leak stale working-tree lines.
+    if let Some(rev) = head_ref.map(str::trim).filter(|rev| !rev.is_empty()) {
+        return git_show_bounded(repo_root, rev, &anchor.path, max_file_bytes)
+            .and_then(|blob| extract_line_window(&blob, anchor, radius))
+            .map_err(|err| err.to_string());
     }
     read_line_window_bounded(repo_root, anchor, radius, max_file_bytes)
         .map_err(|err| err.to_string())
@@ -476,5 +451,75 @@ fn validate_verdict_coverage(
         Ok(())
     } else {
         Err(problems.join("; "))
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn read_verifier_excerpt_errors_instead_of_reading_working_tree_when_missing_at_head_ref()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "triage-verifier-head-ref-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("src"))?;
+
+        let run_git = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .into());
+            }
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            run_git(&["init"])?;
+            run_git(&["config", "user.name", "Triage Test"])?;
+            run_git(&["config", "user.email", "triage@example.com"])?;
+            fs::write(root.join("src/tracked.rs"), "pub fn tracked() {}\n")?;
+            run_git(&["add", "-A"])?;
+            run_git(&["commit", "-m", "initial"])?;
+            let head_sha = run_git(&["rev-parse", "HEAD"])?;
+
+            // Exists on disk in working tree, but NOT in the committed head_ref tree.
+            fs::write(root.join("src/untracked.rs"), "pub fn stale_disk() {}\n")?;
+            let anchor = CodeAnchor::single_line("src/untracked.rs", 1);
+
+            let with_head_ref =
+                read_verifier_excerpt(&root, Some(&head_sha), &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES);
+            assert!(
+                with_head_ref.is_err(),
+                "expected error when file is absent at head_ref, got {with_head_ref:?}"
+            );
+
+            let without_head_ref =
+                read_verifier_excerpt(&root, None, &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES)?;
+            assert_eq!(without_head_ref, "1: pub fn stale_disk() {}");
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&root);
+        result
     }
 }

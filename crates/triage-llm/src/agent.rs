@@ -18,7 +18,7 @@ use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
 
 /// Trailing user budget notice appended once when two tool turns remain.
 pub const BUDGET_COUNTDOWN_PROMPT: &str = "Budget update: 2 tool turns remain. Run any final targeted check now, then prepare your final JSON response.";
-/// Trailing user convergence steer appended three-quarters through a bounded run (`limit >= 12`).
+/// Trailing user convergence steer appended three-quarters through a bounded run (`limit >= 16`).
 pub const CONVERGENCE_STEER_PROMPT: &str = "Convergence check: finish verifying open hypotheses and prepare your final structured JSON response.";
 /// Tool feedback returned when the model repeats a previously executed shell command.
 pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
@@ -26,14 +26,14 @@ pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you alr
 pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
-/// Trailing user mid-run steer appended halfway through a bounded run (`limit >= 12`).
+/// Trailing user mid-run steer appended halfway through a bounded run (`limit >= 16`).
 pub const PROGRESS_STEER_PROMPT: &str = "Progress check: cover remaining unexamined changed files and clusters, follow cross-file callers, and move on rather than looping on one file.";
 /// Trailing user wrap-up nudge appended when [`AgentLoopConfig::steer_every_turns`] fires.
 pub const STEER_WRAP_UP_PROMPT: &str =
     "Wrap up your investigation and return the final structured JSON now.";
 
 const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
-const PROGRESSIVE_STEER_MIN_TURNS: usize = 12;
+const PROGRESSIVE_STEER_MIN_TURNS: usize = 16;
 
 /// Configuration for [`run_shell_agent_loop`] and [`decode_or_repair_json`].
 #[derive(Debug, Clone)]
@@ -41,6 +41,7 @@ pub struct AgentLoopConfig {
     pub model: String,
     pub max_turns: Option<usize>,
     pub max_tool_calls_per_turn: Option<usize>,
+    pub progressive_steering: bool,
     pub steer_every_turns: Option<usize>,
     pub temperature_milli: u16,
     pub max_output_tokens: Option<u32>,
@@ -59,6 +60,7 @@ impl AgentLoopConfig {
             model: model.into(),
             max_turns: None,
             max_tool_calls_per_turn: None,
+            progressive_steering: true,
             steer_every_turns: Some(25),
             temperature_milli: 0,
             max_output_tokens: None,
@@ -84,6 +86,13 @@ impl AgentLoopConfig {
         max_tool_calls_per_turn: Option<usize>,
     ) -> Self {
         self.max_tool_calls_per_turn = max_tool_calls_per_turn;
+        self
+    }
+
+    /// Enables or disables progressive analyzer steering prompts on long bounded runs.
+    #[must_use]
+    pub const fn with_progressive_steering(mut self, enabled: bool) -> Self {
+        self.progressive_steering = enabled;
         self
     }
 
@@ -626,7 +635,7 @@ fn append_next_turn_nudge(
             *countdown_sent = true;
             return true;
         }
-        if limit >= PROGRESSIVE_STEER_MIN_TURNS {
+        if config.progressive_steering && limit >= PROGRESSIVE_STEER_MIN_TURNS {
             let prompt = if completed_turn == limit / 2 {
                 Some(PROGRESS_STEER_PROMPT)
             } else if completed_turn == limit.saturating_mul(3) / 4 {
@@ -919,6 +928,7 @@ mod tests {
             model: "qwen2.5-coder-32b".to_owned(),
             max_turns: Some(6),
             max_tool_calls_per_turn: None,
+            progressive_steering: true,
             steer_every_turns: Some(2),
             temperature_milli: 0,
             max_output_tokens: Some(1024),
@@ -2180,6 +2190,77 @@ mod tests {
                 .iter()
                 .all(|m| m.content != STEER_WRAP_UP_PROMPT)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_progressive_steering_on_12_turn_cap_emits_wrap_up_steer_after_turn_6() -> TestResult
+    {
+        let mut responses: Vec<ChatResponse> = (1..=11)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("v{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(
+            "{\"verdicts\":[]}",
+            Vec::new(),
+            (120, 20, 100),
+        ));
+        let outputs: Vec<IsolatedOutput> = (1..=11)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+
+        let client = MockLlmClient::new(responses);
+        let isolation = MockIsolation::new(outputs);
+        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_progressive_steering(false)
+            .with_reasoning_effort(Some(ReasoningEffort::High))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Medium));
+        config.max_turns = Some(12);
+        config.steer_every_turns = Some(6);
+
+        let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "verify", &config)?;
+        assert_eq!(result.turns, 12);
+
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 12);
+
+        // Turn 7 (index 6, after completed_turn 6) emits STEER_WRAP_UP_PROMPT, never analyzer steering.
+        let req7 = recorded.get(6).ok_or("missing turn 7")?;
+        assert_eq!(
+            req7.messages.last().map(|m| m.content.as_str()),
+            Some(STEER_WRAP_UP_PROMPT)
+        );
+        assert_eq!(req7.reasoning_effort, Some(ReasoningEffort::High));
+
+        let req10 = recorded.get(9).ok_or("missing turn 10")?;
+        assert_eq!(
+            req10.messages.last().map(|m| m.content.as_str()),
+            Some(BUDGET_COUNTDOWN_PROMPT)
+        );
+
+        let req12 = recorded.get(11).ok_or("missing turn 12")?;
+        assert_eq!(
+            req12.messages.last().map(|m| m.content.as_str()),
+            Some(FINAL_TURN_WRAP_UP_PROMPT)
+        );
+        assert!(req12.messages.iter().all(|m| {
+            m.content != PROGRESS_STEER_PROMPT && m.content != CONVERGENCE_STEER_PROMPT
+        }));
         Ok(())
     }
 }

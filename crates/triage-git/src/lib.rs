@@ -12,4 +12,4 @@ pub mod git;
 
 pub use domain::CodePrDomain;
 #[cfg(feature = "native")]
-pub use git::git_resolve_diff_base;
+pub use git::{extract_line_window, git_resolve_diff_base};

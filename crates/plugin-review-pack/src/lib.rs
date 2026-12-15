@@ -249,6 +249,7 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
                 VerifierMaxTurns::Bounded(limit) => vcfg.max_turns = Some(limit),
                 VerifierMaxTurns::Unlimited => vcfg.max_turns = None,
             }
+            vcfg.progressive_steering = false;
             vcfg.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
             vcfg.reasoning_effort = effort;
             vcfg.routine_reasoning_effort = routine;

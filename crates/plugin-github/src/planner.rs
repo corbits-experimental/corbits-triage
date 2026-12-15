@@ -280,6 +280,46 @@ fn plan_comment_delivery(
     }
 }
 
+fn count_visible_and_actionable(
+    visibility: ActionVisibility,
+    findings: &[BriefFinding<CodePrDomain>],
+) -> (usize, usize) {
+    match visibility {
+        ActionVisibility::AllFindings => {
+            let actionable = findings
+                .iter()
+                .filter(|bf| {
+                    let mode = match bf.effective_mode {
+                        RuleMode::Block => RuleMode::Block,
+                        RuleMode::Comment | RuleMode::Shadow | RuleMode::Disabled => {
+                            RuleMode::Comment
+                        }
+                    };
+                    bf.finding.ext.severity.requires_author_fix(mode)
+                })
+                .count();
+            (findings.len(), actionable)
+        }
+        ActionVisibility::VisibleOnly => {
+            let (mut visible, mut actionable) = (0_usize, 0_usize);
+            for bf in findings {
+                if matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block) {
+                    visible += 1;
+                }
+                if bf
+                    .finding
+                    .ext
+                    .severity
+                    .requires_author_fix(bf.effective_mode)
+                {
+                    actionable += 1;
+                }
+            }
+            (visible, actionable)
+        }
+    }
+}
+
 impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
     fn finding_visibility(&self) -> ActionVisibility {
         self.visibility
@@ -316,14 +356,8 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             &mut plan,
         );
 
-        let visible_count = match self.visibility {
-            ActionVisibility::AllFindings => brief.findings.len(),
-            ActionVisibility::VisibleOnly => brief
-                .findings
-                .iter()
-                .filter(|bf| matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block))
-                .count(),
-        };
+        let (visible_count, actionable_count) =
+            count_visible_and_actionable(self.visibility, &brief.findings);
 
         if ext.emit_ci_check {
             let conclusion = if brief.blocking {
@@ -354,7 +388,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
         if ext.auto_merge_on_clean
             && brief.outcome == PrOutcome::Pass
             && !brief.blocking
-            && visible_count == 0
+            && actionable_count == 0
         {
             push_candidate(
                 &mut plan,
@@ -362,7 +396,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
                     repo,
                     pr_number,
                     reason: format!(
-                        "clean review run {} passed with zero visible findings",
+                        "clean review run {} passed with zero actionable findings",
                         ctx.run_id()
                     ),
                 },

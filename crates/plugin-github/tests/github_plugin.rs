@@ -1002,36 +1002,131 @@ fn auto_merge_emits_on_zero_visible_findings_pass() -> TestResult {
 }
 
 #[test]
-fn auto_merge_blocked_by_visible_findings_or_route_to_person() -> TestResult {
-    let auto_merge_policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
-        delivery_mode: PrDeliveryMode::None,
+fn low_comment_advisory_findings_pass_succeed_and_allow_auto_merge() -> TestResult {
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        delivery_mode: PrDeliveryMode::Both,
         emit_ci_check: true,
         auto_merge_on_clean: true,
         ..PrPolicyExt::default()
     });
 
-    let dirty_engine = build_engine(
+    let advisory_engine = build_engine(
+        vec![
+            make_finding(
+                "triage.lint/advisory-low",
+                "Advisory Low",
+                PrSeverity::Low,
+                Some(CodeAnchor::single_line("src/lib.rs", 3)),
+            )?,
+            make_finding(
+                "triage.lint/advisory-info",
+                "Advisory Info",
+                PrSeverity::Info,
+                Some(CodeAnchor::single_line("src/lib.rs", 4)),
+            )?,
+        ],
+        false,
+        StubSynthesizer::pass(),
+        GitHubPluginPack::new(),
+    )?;
+    let rep = advisory_engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("run-low-advisory")?)),
+        &policy,
+    )?;
+    let review = rep.reviews.first().ok_or("missing review")?;
+    let brief = review.brief.as_ref().ok_or("missing brief")?;
+    assert_eq!(brief.outcome, PrOutcome::Pass);
+    assert!(!brief.blocking);
+
+    let gate = review.action_gate.as_ref().ok_or("missing gate")?;
+    assert_eq!(
+        gate.emitted
+            .iter()
+            .filter(|a| matches!(a, PrOutboundAction::InlineComment { .. }))
+            .count(),
+        2
+    );
+    assert!(gate.emitted.iter().any(|a| matches!(
+        a,
+        PrOutboundAction::CheckRun {
+            conclusion: CiConclusion::Success,
+            ..
+        }
+    )));
+    assert!(gate.emitted.iter().any(|a| matches!(
+        a,
+        PrOutboundAction::AutoMerge {
+            repo,
+            pr_number: 42,
+            ..
+        } if repo == "acme/app"
+    )));
+    Ok(())
+}
+
+#[test]
+fn auto_merge_blocked_by_actionable_findings_or_route_to_person() -> TestResult {
+    let block_rule = RuleId::parse("triage.lint/low-block")?;
+    let auto_merge_policy = Policy::<CodePrDomain>::new(GateMode::Active)
+        .with_exact_rule(block_rule.clone(), RulePolicy::new(RuleMode::Block, 10_000))
+        .with_ext(PrPolicyExt {
+            delivery_mode: PrDeliveryMode::None,
+            emit_ci_check: true,
+            auto_merge_on_clean: true,
+            ..PrPolicyExt::default()
+        });
+
+    let medium_comment_engine = build_engine(
         vec![make_finding(
             "triage.lint/visible",
-            "Visible Issue",
-            PrSeverity::Low,
+            "Medium Comment Issue",
+            PrSeverity::Medium,
             Some(CodeAnchor::single_line("src/lib.rs", 3)),
         )?],
         false,
         StubSynthesizer::pass(),
         GitHubPluginPack::new(),
     )?;
-    let dirty_rep = dirty_engine.handle_trigger(
-        PrTrigger::PrOpened(Box::new(sample_pr_event("run-automerge-dirty")?)),
+    let medium_rep = medium_comment_engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("run-automerge-medium")?)),
         &auto_merge_policy,
     )?;
-    let dirty_gate = dirty_rep
-        .reviews
-        .first()
-        .and_then(|r| r.action_gate.as_ref())
+    let medium_review = medium_rep.reviews.first().ok_or("missing review")?;
+    let medium_brief = medium_review.brief.as_ref().ok_or("missing brief")?;
+    assert_eq!(medium_brief.outcome, PrOutcome::AuthorFix);
+    let medium_gate = medium_review.action_gate.as_ref().ok_or("missing gate")?;
+    assert!(
+        !medium_gate
+            .emitted
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
+    );
+
+    let low_block_engine = build_engine(
+        vec![make_finding(
+            block_rule.as_str(),
+            "Low Block Issue",
+            PrSeverity::Low,
+            Some(CodeAnchor::single_line("src/lib.rs", 4)),
+        )?],
+        false,
+        StubSynthesizer::pass(),
+        GitHubPluginPack::new(),
+    )?;
+    let low_block_rep = low_block_engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("run-automerge-low-block")?)),
+        &auto_merge_policy,
+    )?;
+    let low_block_review = low_block_rep.reviews.first().ok_or("missing review")?;
+    let low_block_brief = low_block_review.brief.as_ref().ok_or("missing brief")?;
+    assert_eq!(low_block_brief.outcome, PrOutcome::AuthorFix);
+    assert!(low_block_brief.blocking);
+    let low_block_gate = low_block_review
+        .action_gate
+        .as_ref()
         .ok_or("missing gate")?;
     assert!(
-        !dirty_gate
+        !low_block_gate
             .emitted
             .iter()
             .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))

@@ -132,6 +132,15 @@ impl PrSeverity {
             Self::Critical => "critical",
         }
     }
+
+    /// Reports whether a finding at `mode` and this severity requires author action
+    /// (`PrOutcome::AuthorFix`) rather than remaining a non-gating advisory comment.
+    #[must_use]
+    pub const fn requires_author_fix(self, mode: RuleMode) -> bool {
+        matches!(mode, RuleMode::Block)
+            || (matches!(mode, RuleMode::Comment)
+                && matches!(self, Self::Medium | Self::High | Self::Critical))
+    }
 }
 
 /// Suggested code replacement attached to a finding.

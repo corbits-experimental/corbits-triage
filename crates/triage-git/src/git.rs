@@ -615,6 +615,42 @@ pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+/// Formats a 1-based line-numbered excerpt covering `anchor.start_line - radius` through
+/// `anchor.end_line + radius` from `content`.
+///
+/// # Errors
+///
+/// Returns [`GitError::InvalidLineRange`] if `anchor.start_line == 0` or
+/// `anchor.end_line < anchor.start_line`.
+pub fn extract_line_window(
+    content: &str,
+    anchor: &CodeAnchor,
+    radius: u32,
+) -> Result<String, GitError> {
+    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
+        return Err(GitError::InvalidLineRange {
+            start_line: anchor.start_line,
+            end_line: anchor.end_line,
+        });
+    }
+    let win_start = anchor.start_line.saturating_sub(radius).max(1);
+    let win_end = anchor.end_line.saturating_add(radius);
+    let excerpt: Vec<String> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            (
+                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
+                line,
+            )
+        })
+        .take_while(|(line_no, _)| *line_no <= win_end)
+        .filter(|(line_no, _)| *line_no >= win_start)
+        .map(|(line_no, line)| format!("{line_no}: {line}"))
+        .collect();
+    Ok(excerpt.join("\n"))
+}
+
 /// Reads a 1-based line-numbered excerpt covering `anchor.start_line - radius` through
 /// `anchor.end_line + radius` from `repo_root`.
 ///
@@ -693,20 +729,5 @@ pub fn read_line_window_bounded(
     }
 
     let content = String::from_utf8(bytes).map_err(|_| GitError::InvalidUtf8)?;
-    let win_start = anchor.start_line.saturating_sub(radius).max(1);
-    let win_end = anchor.end_line.saturating_add(radius);
-    let excerpt: Vec<String> = content
-        .lines()
-        .enumerate()
-        .map(|(idx, line)| {
-            (
-                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
-                line,
-            )
-        })
-        .take_while(|(line_no, _)| *line_no <= win_end)
-        .filter(|(line_no, _)| *line_no >= win_start)
-        .map(|(line_no, line)| format!("{line_no}: {line}"))
-        .collect();
-    Ok(excerpt.join("\n"))
+    extract_line_window(&content, anchor, radius)
 }

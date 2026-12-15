@@ -5,10 +5,18 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
-use triage_git::diff::{DiffFile, DiffLineKind, FileStatus};
+use triage_git::diff::{DiffFile, DiffHunk, DiffLineKind, FileStatus};
 use triage_llm::prefix::{build_shared_prefix, extend_prefix};
 use triage_proto::artifact::{ArtifactReader, Audience};
 use triage_proto::hooks::StageError;
+
+struct RankedDiffFile<'a> {
+    tier: u8,
+    churn: u32,
+    idx: usize,
+    est_bytes: usize,
+    file: &'a DiffFile,
+}
 
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
@@ -205,14 +213,6 @@ fn render_diff_body(diff: &DiffArtifact) -> String {
     render_budgeted_diff_body(diff)
 }
 
-struct RankedDiffFile<'a> {
-    tier: u8,
-    churn: u32,
-    idx: usize,
-    est_bytes: usize,
-    file: &'a DiffFile,
-}
-
 fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
     let mut ranked: Vec<RankedDiffFile<'_>> = diff
         .diff
@@ -341,6 +341,32 @@ fn write_omitted_diffs_footer(
     }
 }
 
+const fn diff_line_marker(kind: DiffLineKind) -> char {
+    match kind {
+        DiffLineKind::Context => ' ',
+        DiffLineKind::Added => '+',
+        DiffLineKind::Deleted => '-',
+    }
+}
+
+fn write_diff_file_header(out: &mut String, file: &DiffFile) {
+    let _ = writeln!(
+        out,
+        "### File: {} ({}, +{}/-{})",
+        file.display_path().unwrap_or("<unknown>"),
+        file_status_label(file.status),
+        file.additions,
+        file.deletions
+    );
+}
+
+fn format_hunk_header(hunk: &DiffHunk) -> String {
+    format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+    )
+}
+
 fn render_diff_file_capped(
     file: &DiffFile,
     max_bytes: usize,
@@ -349,13 +375,7 @@ fn render_diff_file_capped(
 ) -> Option<String> {
     let path = file.display_path().unwrap_or("<unknown>");
     let mut block = String::new();
-    let _ = writeln!(
-        block,
-        "### File: {path} ({}, +{}/-{})",
-        file_status_label(file.status),
-        file.additions,
-        file.deletions
-    );
+    write_diff_file_header(&mut block, file);
     let header_len = block.len();
     if header_len > max_bytes {
         return None;
@@ -363,21 +383,14 @@ fn render_diff_file_capped(
 
     let mut truncated = false;
     'hunks: for h in &file.hunks {
-        let hunk_header = format!(
-            "@@ -{},{} +{},{} @@\n",
-            h.old_start, h.old_count, h.new_start, h.new_count
-        );
+        let hunk_header = format_hunk_header(h);
         if block.len().saturating_add(hunk_header.len()) > max_bytes {
             truncated = true;
             break;
         }
         block.push_str(&hunk_header);
         for line in &h.lines {
-            let marker = match line.kind {
-                DiffLineKind::Context => ' ',
-                DiffLineKind::Added => '+',
-                DiffLineKind::Deleted => '-',
-            };
+            let marker = diff_line_marker(line.kind);
             let line_bytes = 1usize.saturating_add(line.content.len()).saturating_add(1);
             if block.len().saturating_add(line_bytes) > max_bytes {
                 truncated = true;
@@ -405,36 +418,32 @@ fn render_diff_file_capped(
     if cut <= header_len {
         return None;
     }
-    let body = block.get(header_len..cut)?;
-    if body.lines().all(|line| line.starts_with("@@ ")) {
+    block.truncate(cut);
+    while let Some(trimmed) = block.get(header_len..).and_then(|body| {
+        let without_nl = body.strip_suffix('\n')?;
+        let last_line_start = without_nl
+            .rfind('\n')
+            .map_or(0, |idx| idx.saturating_add(1));
+        let last_line = without_nl.get(last_line_start..)?;
+        last_line
+            .starts_with("@@ ")
+            .then_some(header_len.saturating_add(last_line_start))
+    }) {
+        block.truncate(trimmed);
+    }
+    if block.len() <= header_len {
         return None;
     }
-    block.truncate(cut);
     block.push_str(&trailer);
     Some(block)
 }
 
 fn write_diff_file(out: &mut String, file: &DiffFile) {
-    let _ = writeln!(
-        out,
-        "### File: {} ({}, +{}/-{})",
-        file.display_path().unwrap_or("<unknown>"),
-        file_status_label(file.status),
-        file.additions,
-        file.deletions
-    );
+    write_diff_file_header(out, file);
     for h in &file.hunks {
-        let _ = writeln!(
-            out,
-            "@@ -{},{} +{},{} @@",
-            h.old_start, h.old_count, h.new_start, h.new_count
-        );
+        out.push_str(&format_hunk_header(h));
         for line in &h.lines {
-            let marker = match line.kind {
-                DiffLineKind::Context => ' ',
-                DiffLineKind::Added => '+',
-                DiffLineKind::Deleted => '-',
-            };
+            let marker = diff_line_marker(line.kind);
             let _ = writeln!(out, "{marker}{}", line.content);
         }
     }
@@ -893,5 +902,41 @@ diff --git a/src/app.rs b/src/app.rs
         assert_eq!(tier("dist/bundle.js", FileStatus::Added), 3);
         assert_eq!(tier("assets/logo.svg", FileStatus::Added), 3);
         assert_eq!(tier("data/export.csv", FileStatus::Added), 3);
+    }
+
+    #[test]
+    fn render_diff_file_capped_strips_trailing_bare_hunk_header_before_trailer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = parse_unified_diff(
+            "\
+diff --git a/src/service.rs b/src/service.rs
+--- a/src/service.rs
++++ b/src/service.rs
+@@ -1,1 +1,1 @@
+-let a = 1;
++let a = 2;
+@@ -50,1 +50,1 @@
+-let very_long_removed_symbol_name_that_forces_truncation = 1000;
++let very_long_added_symbol_name_that_forces_truncation = 2000;
+",
+        );
+        let file = parsed.files.first().ok_or("missing parsed diff file")?;
+        let trailer =
+            "... [truncated; inspect full file diff via git diff main...head -- src/service.rs]\n";
+        let prefix_with_bare_hunk = "\
+### File: src/service.rs (modified, +2/-2)
+@@ -1,1 +1,1 @@
+-let a = 1;
++let a = 2;
+@@ -50,1 +50,1 @@
+";
+        let max_bytes = prefix_with_bare_hunk.len() + trailer.len() + 5;
+        let rendered = render_diff_file_capped(file, max_bytes, "main", "head")
+            .ok_or("capped diff should render first hunk")?;
+
+        assert!(rendered.contains("+let a = 2;\n"));
+        assert!(!rendered.contains("@@ -50,1 +50,1 @@"));
+        assert!(rendered.ends_with(trailer));
+        Ok(())
     }
 }

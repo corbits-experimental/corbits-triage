@@ -110,17 +110,21 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
                 .then_with(|| a.finding.fingerprint.cmp(&b.finding.fingerprint))
         });
 
-        let (mut has_visible, mut blocking) = (false, false);
+        let (mut has_actionable, mut blocking) = (false, false);
         for bf in &brief_findings {
+            has_actionable |= bf
+                .finding
+                .ext
+                .severity
+                .requires_author_fix(bf.effective_mode);
             if matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block) {
-                has_visible = true;
                 blocking |= policy
                     .ext
                     .blocking_policy
                     .is_blocking(bf.effective_mode, bf.finding.ext.severity);
             }
         }
-        let default_outcome = if has_visible {
+        let default_outcome = if has_actionable {
             PrOutcome::AuthorFix
         } else {
             PrOutcome::Pass

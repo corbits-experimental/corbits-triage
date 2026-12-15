@@ -73,7 +73,7 @@ Both isolation plugins enforce the same defaults:
 - Read-only repository access with zero writes to the workspace.
 - Zero network egress from sandboxed commands.
 - Zero host secrets or API keys exposed inside the sandbox environment.
-- Bounded per-command execution (30-second default timeout and 9,400-byte combined stdout/stderr capture limit).
+- Bounded per-command execution (30-second default timeout and 64 KiB combined stdout/stderr capture limit).
 - Fail-closed startup: unsupported operating systems or missing sandbox binaries return `IsolationError::Unavailable` instead of running commands unsandboxed.
 
 ## Review round caps, context inputs, and output formats
@@ -98,7 +98,7 @@ Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `
 | `TRIAGE_API_KEY` | `OPENAI_API_KEY` | None | Optional bearer token sent in the `Authorization` header. |
 | `TRIAGE_CA_CERT` | None | None | Optional PEM CA certificate file path (up to 1 MiB) for private `https://` endpoints. |
 | `TRIAGE_TIMEOUT_SECS` | None | `300` | Per-request HTTP timeout in seconds. |
-| `TRIAGE_MAX_TURNS` | None | `12` analyzers / `8` verifier | Maximum shell tool turns per analyzer and verifier run (`0` disables the turn cap). |
+| `TRIAGE_MAX_TURNS` | None | `25` core analyzers / `12` verifier | Maximum shell tool turns per analyzer and verifier run (`simplicity` caps at `12`, `busywork` caps at `10`; `0` disables the turn cap). |
 | `TRIAGE_REASONING_EFFORT` | None | `adaptive` | Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Overridden by `--reasoning-effort`. |
 
 ## Verification

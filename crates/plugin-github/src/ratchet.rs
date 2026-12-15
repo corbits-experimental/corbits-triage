@@ -41,7 +41,7 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
             .map_err(|e| HookError::new(self.name(), e.to_string()))?;
         let parsed_diff = diff_rec.as_ref().map(|r| &r.payload.diff);
         let policy = &ctx.policy().policy;
-        let (mut has_visible, mut should_block) = (false, false);
+        let (mut has_actionable, mut should_block) = (false, false);
 
         for bf in &mut brief.findings {
             let eff = policy.effective_rule(&bf.finding.rule_id);
@@ -65,8 +65,8 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
                     ),
                 },
             };
+            has_actionable |= bf.finding.ext.severity.requires_author_fix(eff.mode);
             if matches!(eff.mode, RuleMode::Comment | RuleMode::Block) {
-                has_visible = true;
                 should_block |= policy
                     .ext
                     .blocking_policy
@@ -75,9 +75,9 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
         }
 
         brief.blocking = should_block;
-        if has_visible && brief.outcome == PrOutcome::Pass {
+        if has_actionable && brief.outcome == PrOutcome::Pass {
             brief.outcome = PrOutcome::AuthorFix;
-        } else if !has_visible && brief.outcome == PrOutcome::AuthorFix {
+        } else if !has_actionable && brief.outcome == PrOutcome::AuthorFix {
             brief.outcome = PrOutcome::Pass;
         }
         Ok(brief)
