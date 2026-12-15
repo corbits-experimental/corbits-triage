@@ -7,7 +7,7 @@ readme.workspace = true
 description = "L2 GitHub event router, verdict ratchet, and action planner plugin for Triage"
 
 [dependencies]
-triage-git = { path = "../triage-git" }
+triage-git = { path = "../triage-git", default-features = false }
 triage-proto = { path = "../triage-proto" }
 
 [dev-dependencies]

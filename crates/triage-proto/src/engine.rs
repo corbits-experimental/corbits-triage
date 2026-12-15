@@ -10,7 +10,7 @@ use crate::artifact::{
 use crate::domain::{
     AnalyzerOutput, Finding, GateMode, OutcomeEvent, Policy, PolicySnapshot, RuleMode, TriageDomain,
 };
-use crate::hooks::{StageError, StageHooks};
+use crate::hooks::{PreHookControl, StageError, StageHooks};
 use crate::keys::{
     ArtifactKey, CacheKey, Fingerprint, PluginId, PluginVersion, PolicyHash, RevisionKey, RunId,
     SubjectKey,
@@ -23,6 +23,7 @@ use crate::stages::{
     VerificationStatus,
 };
 
+#[derive(Debug)]
 enum GatherSlot {
     Cached(GatherCallOutput),
     Pending {
@@ -34,8 +35,420 @@ enum GatherSlot {
     },
 }
 
+/// Cache-missed Stage 2 Gather plugin task awaiting host execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatherTask {
+    pub plugin_idx: usize,
+    pub plugin_id: PluginId,
+}
+
+/// Host execution result for one [`GatherTask`] passed to [`ReviewSession::apply_gather_outputs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatherTaskOutput {
+    pub plugin_idx: usize,
+    pub batch: ArtifactBatch,
+}
+
+/// Stage 3 Analyzer task awaiting host execution against [`ReviewSession::context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeTask {
+    pub analyzer_idx: usize,
+    pub plugin_id: PluginId,
+}
+
+/// Host execution result for one [`AnalyzeTask`] passed to [`ReviewSession::apply_analyze_outputs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeTaskOutput<D: TriageDomain> {
+    pub analyzer_idx: usize,
+    pub output: AnalyzerOutput<D>,
+}
+
+/// Next host action required to advance a [`ReviewSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewStep<D: TriageDomain> {
+    /// Execute each cache-missed [`GatherTask`] and pass the batches to
+    /// [`ReviewSession::apply_gather_outputs`].
+    RunGather(Vec<GatherTask>),
+    /// Execute each [`AnalyzeTask`] against [`ReviewSession::context`] and pass the outputs to
+    /// [`ReviewSession::apply_analyze_outputs`].
+    RunAnalyze(Vec<AnalyzeTask>),
+    /// Stages 2 through 5 completed cleanly with the final [`ReviewRunReport`].
+    Done(Box<ReviewRunReport<D>>),
+}
+
+#[derive(Debug)]
+enum SessionPhase<D: TriageDomain> {
+    Gathering {
+        store: TypedBlobStore,
+        slots: Vec<GatherSlot>,
+    },
+    Analyzing {
+        gather: GatherStageOutput,
+        context: ReadOnlyContext<D>,
+    },
+    Done {
+        context: ReadOnlyContext<D>,
+    },
+    Failed,
+}
+
+/// Pure Sans-I/O step machine driving Stages 2 through 5 for a single review run.
+///
+/// Hosts (synchronous `std::thread::scope`, `tokio`, Cloudflare `workerd`, or Corbits Core)
+/// inspect [`ReviewSession::next_step`], execute Gather or Analyze batches using their own
+/// concurrency runtime, and feed outputs back through [`ReviewSession::apply_gather_outputs`]
+/// and [`ReviewSession::apply_analyze_outputs`].
+#[derive(Debug)]
+pub struct ReviewSession<'a, D: TriageDomain> {
+    engine: &'a TriageEngine<D>,
+    meta: RunMeta<D>,
+    phase: SessionPhase<D>,
+    step: ReviewStep<D>,
+}
+
+impl<D: TriageDomain> ReviewSession<'_, D> {
+    /// Returns immutable metadata for this review run.
+    #[must_use]
+    pub const fn meta(&self) -> &RunMeta<D> {
+        &self.meta
+    }
+
+    /// Returns the frozen [`ReadOnlyContext`] once Stage 2 Gather has finished.
+    #[must_use]
+    pub const fn context(&self) -> Option<&ReadOnlyContext<D>> {
+        match &self.phase {
+            SessionPhase::Analyzing { context, .. } | SessionPhase::Done { context } => {
+                Some(context)
+            }
+            SessionPhase::Gathering { .. } | SessionPhase::Failed => None,
+        }
+    }
+
+    /// Returns the next host action required to advance this session.
+    #[must_use]
+    pub const fn next_step(&self) -> &ReviewStep<D> {
+        &self.step
+    }
+
+    /// Executes one pending Gather plugin by index against [`Self::meta`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session is not awaiting Gather, `plugin_idx` is not
+    /// pending, or the plugin fails.
+    pub fn execute_gather_task(&self, plugin_idx: usize) -> Result<GatherTaskOutput, StageError> {
+        if !matches!(self.phase, SessionPhase::Gathering { .. }) {
+            return Err(StageError::execution(
+                "gather",
+                "cannot execute gather task while session is not in gathering phase",
+            ));
+        }
+        let ReviewStep::RunGather(tasks) = &self.step else {
+            return Err(StageError::execution(
+                "gather",
+                "cannot execute gather task while session is not awaiting gather",
+            ));
+        };
+        if !tasks.iter().any(|task| task.plugin_idx == plugin_idx) {
+            return Err(StageError::execution(
+                "gather",
+                format!("gather plugin index {plugin_idx} is not pending in this session"),
+            ));
+        }
+        let plugin = self.engine.gather_plugins.get(plugin_idx).ok_or_else(|| {
+            StageError::execution(
+                "gather",
+                format!("invalid gather plugin index {plugin_idx}"),
+            )
+        })?;
+        let batch = plugin.gather(&self.meta)?;
+        Ok(GatherTaskOutput { plugin_idx, batch })
+    }
+
+    /// Executes one active Analyzer by index against the scope-enforced [`Self::context`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session is not awaiting Analyze, `analyzer_idx` is not
+    /// active, or the analyzer fails.
+    pub fn execute_analyze_task(
+        &self,
+        analyzer_idx: usize,
+    ) -> Result<AnalyzeTaskOutput<D>, StageError> {
+        let SessionPhase::Analyzing { context, .. } = &self.phase else {
+            return Err(StageError::execution(
+                "analyze",
+                "cannot execute analyze task while session is not in analyzing phase",
+            ));
+        };
+        let ReviewStep::RunAnalyze(tasks) = &self.step else {
+            return Err(StageError::execution(
+                "analyze",
+                "cannot execute analyze task while session is not awaiting analyze",
+            ));
+        };
+        if !tasks.iter().any(|task| task.analyzer_idx == analyzer_idx) {
+            return Err(StageError::execution(
+                "analyze",
+                format!("analyzer index {analyzer_idx} is not active in this session"),
+            ));
+        }
+        let analyzer = self.engine.analyzers.get(analyzer_idx).ok_or_else(|| {
+            StageError::execution("analyze", format!("invalid analyzer index {analyzer_idx}"))
+        })?;
+        let artifacts = context.view(analyzer.context_scope());
+        let output = analyzer.analyze(context.meta(), artifacts)?;
+        Ok(AnalyzeTaskOutput {
+            analyzer_idx,
+            output,
+        })
+    }
+
+    /// Commits host-computed [`GatherTaskOutput`] batches, updates [`GatherCache`], freezes
+    /// [`ReadOnlyContext`], and advances into Stage 3 Analyze (or straight to [`ReviewStep::Done`]
+    /// on pre-hook short-circuit or zero analyzers).
+    ///
+    /// Outputs may arrive in any order; artifacts and call metadata are committed in plugin
+    /// registration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session is not awaiting Gather, any pending plugin index is
+    /// missing, duplicated, or unexpected, artifact contract validation or caching fails, or a
+    /// downstream hook/stage fails.
+    pub fn apply_gather_outputs(
+        &mut self,
+        outputs: Vec<GatherTaskOutput>,
+    ) -> Result<(), StageError> {
+        if !matches!(self.phase, SessionPhase::Gathering { .. }) {
+            return Err(StageError::execution(
+                "gather",
+                "cannot apply gather outputs while session is not in gathering phase",
+            ));
+        }
+        let ReviewStep::RunGather(tasks) = &self.step else {
+            return Err(StageError::execution(
+                "gather",
+                "cannot apply gather outputs while session is not awaiting gather",
+            ));
+        };
+        let expected: BTreeSet<usize> = tasks.iter().map(|t| t.plugin_idx).collect();
+        let mut results: BTreeMap<usize, ArtifactBatch> = BTreeMap::new();
+        for out in outputs {
+            if !expected.contains(&out.plugin_idx) {
+                return Err(StageError::execution(
+                    "gather",
+                    format!(
+                        "unexpected gather output for plugin index {}",
+                        out.plugin_idx
+                    ),
+                ));
+            }
+            if results.insert(out.plugin_idx, out.batch).is_some() {
+                return Err(StageError::execution(
+                    "gather",
+                    format!(
+                        "duplicate gather output for plugin index {}",
+                        out.plugin_idx
+                    ),
+                ));
+            }
+        }
+        for idx in &expected {
+            if !results.contains_key(idx) {
+                return Err(StageError::execution(
+                    "gather",
+                    format!("missing gather output for plugin index {idx}"),
+                ));
+            }
+        }
+
+        let SessionPhase::Gathering { mut store, slots } =
+            std::mem::replace(&mut self.phase, SessionPhase::Failed)
+        else {
+            return Err(StageError::execution(
+                "gather",
+                "review session is not in gathering phase",
+            ));
+        };
+
+        let mut calls = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                GatherSlot::Cached(out) => calls.push(out),
+                GatherSlot::Pending {
+                    idx,
+                    plugin_id,
+                    plugin_version,
+                    declared,
+                    cache_key,
+                } => {
+                    let batch = results.remove(&idx).ok_or_else(|| {
+                        StageError::execution("gather", "missing gather output for pending slot")
+                    })?;
+                    let produced = store.commit_batch(batch, &plugin_id)?;
+                    validate_gather_contract(&plugin_id, &declared, &produced)?;
+                    if let (Some(cache), Some(key)) = (&self.engine.gather_cache, cache_key) {
+                        let keys: Vec<_> = produced.iter().map(|m| m.key.clone()).collect();
+                        cache.put(key, store.export_bundle(&keys)?)?;
+                    }
+                    calls.push(GatherCallOutput {
+                        plugin_id,
+                        plugin_version,
+                        produced,
+                        from_cache: false,
+                    });
+                }
+            }
+        }
+
+        let context = ReadOnlyContext::new(self.meta.clone(), store);
+        self.enter_analyze(GatherStageOutput { calls }, context)
+    }
+
+    /// Merges host-computed [`AnalyzeTaskOutput`] results, runs Stage 3 post-hooks, Stage 4
+    /// Brief, and Stage 5 Action Gate, and advances to [`ReviewStep::Done`].
+    ///
+    /// Outputs may arrive in any order; findings and analyzer results are merged in analyzer
+    /// registration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session is not awaiting Analyze, any analyzer index is
+    /// missing, duplicated, or unexpected, namespace validation fails, or any post-hook or
+    /// downstream stage fails.
+    pub fn apply_analyze_outputs(
+        &mut self,
+        outputs: Vec<AnalyzeTaskOutput<D>>,
+    ) -> Result<(), StageError> {
+        if !matches!(self.phase, SessionPhase::Analyzing { .. }) {
+            return Err(StageError::execution(
+                "analyze",
+                "cannot apply analyze outputs while session is not in analyzing phase",
+            ));
+        }
+        let ReviewStep::RunAnalyze(tasks) = &self.step else {
+            return Err(StageError::execution(
+                "analyze",
+                "cannot apply analyze outputs while session is not awaiting analyze",
+            ));
+        };
+        let expected: BTreeSet<usize> = tasks.iter().map(|t| t.analyzer_idx).collect();
+        let mut results: BTreeMap<usize, AnalyzerOutput<D>> = BTreeMap::new();
+        for out in outputs {
+            if !expected.contains(&out.analyzer_idx) {
+                return Err(StageError::execution(
+                    "analyze",
+                    format!(
+                        "unexpected analyze output for analyzer index {}",
+                        out.analyzer_idx
+                    ),
+                ));
+            }
+            if results.insert(out.analyzer_idx, out.output).is_some() {
+                return Err(StageError::execution(
+                    "analyze",
+                    format!(
+                        "duplicate analyze output for analyzer index {}",
+                        out.analyzer_idx
+                    ),
+                ));
+            }
+        }
+        for idx in &expected {
+            if !results.contains_key(idx) {
+                return Err(StageError::execution(
+                    "analyze",
+                    format!("missing analyze output for analyzer index {idx}"),
+                ));
+            }
+        }
+
+        let merged = self.engine.merge_analyze_outputs(results)?;
+        let SessionPhase::Analyzing { gather, context } =
+            std::mem::replace(&mut self.phase, SessionPhase::Failed)
+        else {
+            return Err(StageError::execution(
+                "analyze",
+                "review session is not in analyzing phase",
+            ));
+        };
+
+        let analyze = self.engine.analyze_hooks.run_post(&(), merged, &context)?;
+        self.finish_into_done(gather, analyze, context)
+    }
+
+    /// Consumes a completed session and returns its [`ReviewRunReport`] without cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session has not yet reached [`ReviewStep::Done`].
+    pub fn into_report(self) -> Result<ReviewRunReport<D>, StageError> {
+        match self.step {
+            ReviewStep::Done(report) => Ok(*report),
+            ReviewStep::RunGather(_) | ReviewStep::RunAnalyze(_) => Err(StageError::execution(
+                "review",
+                "cannot take report before review session reaches Done",
+            )),
+        }
+    }
+
+    fn enter_analyze(
+        &mut self,
+        gather: GatherStageOutput,
+        context: ReadOnlyContext<D>,
+    ) -> Result<(), StageError> {
+        match self.engine.analyze_hooks.run_pre(&mut (), &context)? {
+            PreHookControl::ShortCircuitSkipPost(analyze) => {
+                self.finish_into_done(gather, analyze, context)
+            }
+            PreHookControl::ShortCircuit(out) => {
+                let analyze = self.engine.analyze_hooks.run_post(&(), out, &context)?;
+                self.finish_into_done(gather, analyze, context)
+            }
+            PreHookControl::Continue => {
+                if self.engine.analyzers.is_empty() {
+                    let empty = AnalyzeStageOutput {
+                        per_analyzer: Vec::new(),
+                        findings: Vec::new(),
+                        ruled_out: Vec::new(),
+                        verification: VerificationStatus::NotRun,
+                    };
+                    let analyze = self.engine.analyze_hooks.run_post(&(), empty, &context)?;
+                    return self.finish_into_done(gather, analyze, context);
+                }
+                let tasks = self
+                    .engine
+                    .analyzers
+                    .iter()
+                    .enumerate()
+                    .map(|(analyzer_idx, analyzer)| AnalyzeTask {
+                        analyzer_idx,
+                        plugin_id: analyzer.id(),
+                    })
+                    .collect();
+                self.phase = SessionPhase::Analyzing { gather, context };
+                self.step = ReviewStep::RunAnalyze(tasks);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_into_done(
+        &mut self,
+        gather: GatherStageOutput,
+        analyze: AnalyzeStageOutput<D>,
+        context: ReadOnlyContext<D>,
+    ) -> Result<(), StageError> {
+        let report = self.engine.finish_review(gather, analyze, &context)?;
+        self.phase = SessionPhase::Done { context };
+        self.step = ReviewStep::Done(Box::new(report));
+        Ok(())
+    }
+}
+
 /// Complete report for one review pipeline execution (Stages 2 through 5).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewRunReport<D: TriageDomain> {
     pub run_id: RunId,
     pub subject: SubjectKey,
@@ -301,7 +714,7 @@ impl<D: TriageDomain> TriageEngine<D> {
         for cmd in &route.commands {
             match cmd {
                 RouteCommand::RunReview(plan) => {
-                    reviews.push(self.run_review_pipeline(plan.clone(), snapshot.clone())?);
+                    reviews.push(self.run_review_with_snapshot(plan.clone(), snapshot.clone())?);
                 }
                 RouteCommand::EmitOutbound(action) => match policy.gate_mode {
                     GateMode::Active => direct_outbound.push(action.clone()),
@@ -330,77 +743,36 @@ impl<D: TriageDomain> TriageEngine<D> {
         })
     }
 
-    fn run_review_pipeline(
+    /// Starts a pure Sans-I/O [`ReviewSession`] for `plan` under `policy`.
+    ///
+    /// Runs pre-flight configuration validation, checks [`GatherCache`] hits, and returns a
+    /// session ready for the caller to drive step-by-step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if configuration validation, cache import, contract validation, or
+    /// any immediate hook/stage fails.
+    pub fn start_review(
+        &self,
+        plan: ReviewPlan<D>,
+        policy: &Policy<D>,
+    ) -> Result<ReviewSession<'_, D>, StageError> {
+        self.start_review_with_snapshot(plan, policy.snapshot())
+    }
+
+    /// Starts a pure Sans-I/O [`ReviewSession`] using a precomputed [`PolicySnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if configuration validation, cache import, contract validation, or
+    /// any immediate hook/stage fails.
+    pub fn start_review_with_snapshot(
         &self,
         plan: ReviewPlan<D>,
         policy_snapshot: PolicySnapshot<D>,
-    ) -> Result<ReviewRunReport<D>, StageError> {
+    ) -> Result<ReviewSession<'_, D>, StageError> {
         self.validate_configuration()?;
-        let (run_id, subject, revision) = (
-            plan.run_id.clone(),
-            plan.subject.clone(),
-            plan.revision.clone(),
-        );
-        let policy_hash = policy_snapshot.hash.clone();
         let meta = RunMeta::from_plan(plan, policy_snapshot);
-
-        let (gather, store) = self.execute_gather_plugins(&meta)?;
-        let ro_ctx = ReadOnlyContext::new(meta, store);
-        let analyze = self
-            .analyze_hooks
-            .run((), &ro_ctx, |(), ctx| self.execute_analyzers(ctx))?;
-
-        let brief = if let Some(synth) = &self.brief_synthesizer {
-            let input = BriefStageInput {
-                findings: analyze.findings.clone(),
-                ruled_out: analyze.ruled_out.clone(),
-                verification: analyze.verification.clone(),
-            };
-            Some(
-                self.brief_hooks
-                    .run(input, &ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?,
-            )
-        } else {
-            None
-        };
-
-        let action_gate = if let (Some(brief_val), Some(planner)) = (&brief, &self.action_planner) {
-            let (visible_brief, shadow_findings, disabled_findings) =
-                partition_brief_findings(brief_val, &ro_ctx.policy().policy);
-            let visibility = planner.finding_visibility();
-            let planner_brief = match visibility {
-                ActionVisibility::VisibleOnly => &visible_brief,
-                ActionVisibility::AllFindings => brief_val,
-            };
-            let plan = planner.plan_actions(planner_brief, &ro_ctx)?;
-            Some(apply_policy_gate(
-                plan,
-                visibility,
-                shadow_findings,
-                disabled_findings,
-                &ro_ctx.policy().policy,
-            ))
-        } else {
-            None
-        };
-
-        Ok(ReviewRunReport {
-            run_id,
-            subject,
-            revision,
-            policy_hash,
-            gather,
-            analyze,
-            brief,
-            action_gate,
-            artifacts: ro_ctx.view(ContextScope::Full).list_meta(),
-        })
-    }
-
-    fn execute_gather_plugins(
-        &self,
-        meta: &RunMeta<D>,
-    ) -> Result<(GatherStageOutput, TypedBlobStore), StageError> {
         let mut store = TypedBlobStore::new();
         let mut slots = Vec::with_capacity(self.gather_plugins.len());
         let mut pending = Vec::new();
@@ -409,7 +781,7 @@ impl<D: TriageDomain> TriageEngine<D> {
             let plugin_id = plugin.id();
             let plugin_version = plugin.version();
             let declared = plugin.declares()?;
-            let cache_key = plugin.cache_input_hash(meta).map(|input_hash| {
+            let cache_key = plugin.cache_input_hash(&meta).map(|input_hash| {
                 CacheKey::derive_gather(
                     &meta.subject,
                     &meta.revision,
@@ -434,7 +806,10 @@ impl<D: TriageDomain> TriageEngine<D> {
                 continue;
             }
 
-            pending.push(idx);
+            pending.push(GatherTask {
+                plugin_idx: idx,
+                plugin_id: plugin_id.clone(),
+            });
             slots.push(GatherSlot::Pending {
                 idx,
                 plugin_id,
@@ -444,79 +819,78 @@ impl<D: TriageDomain> TriageEngine<D> {
             });
         }
 
-        let tasks: Vec<_> = pending
-            .iter()
-            .map(|&idx| {
-                let plugin = self.gather_plugins.get(idx).map(Box::as_ref);
-                move || -> Result<ArtifactBatch, StageError> {
-                    let p = plugin.ok_or_else(|| {
-                        StageError::execution("gather", "invalid pending gather plugin index")
-                    })?;
-                    p.gather(meta)
-                }
-            })
-            .collect();
-        let mut results: BTreeMap<usize, Result<ArtifactBatch, StageError>> = pending
-            .into_iter()
-            .zip(run_parallel("gather", tasks)?)
-            .collect();
+        if !pending.is_empty() {
+            return Ok(ReviewSession {
+                engine: self,
+                meta,
+                phase: SessionPhase::Gathering { store, slots },
+                step: ReviewStep::RunGather(pending),
+            });
+        }
 
         let mut calls = Vec::with_capacity(slots.len());
         for slot in slots {
-            match slot {
-                GatherSlot::Cached(out) => calls.push(out),
-                GatherSlot::Pending {
-                    idx,
-                    plugin_id,
-                    plugin_version,
-                    declared,
-                    cache_key,
-                } => {
-                    let batch = results.remove(&idx).ok_or_else(|| {
-                        StageError::execution("gather", "missing parallel gather result")
-                    })??;
-                    let produced = store.commit_batch(batch, &plugin_id)?;
-                    validate_gather_contract(&plugin_id, &declared, &produced)?;
-                    if let (Some(cache), Some(key)) = (&self.gather_cache, cache_key) {
-                        let keys: Vec<_> = produced.iter().map(|m| m.key.clone()).collect();
-                        cache.put(key, store.export_bundle(&keys)?)?;
-                    }
-                    calls.push(GatherCallOutput {
-                        plugin_id,
-                        plugin_version,
-                        produced,
-                        from_cache: false,
-                    });
-                }
+            if let GatherSlot::Cached(out) = slot {
+                calls.push(out);
             }
         }
-        Ok((GatherStageOutput { calls }, store))
+        let context = ReadOnlyContext::new(meta.clone(), store);
+        let mut session = ReviewSession {
+            engine: self,
+            meta,
+            phase: SessionPhase::Failed,
+            step: ReviewStep::RunGather(Vec::new()),
+        };
+        session.enter_analyze(GatherStageOutput { calls }, context)?;
+        Ok(session)
     }
 
-    fn execute_analyzers(
+    fn run_review_with_snapshot(
         &self,
-        ctx: &ReadOnlyContext<D>,
-    ) -> Result<AnalyzeStageOutput<D>, StageError> {
-        let meta = ctx.meta();
-        let tasks: Vec<_> = self
-            .analyzers
-            .iter()
-            .map(|a| {
-                let analyzer = &**a;
-                let artifacts = ctx.view(analyzer.context_scope());
-                move || analyzer.analyze(meta, artifacts)
-            })
-            .collect();
-        let raw_outputs: Vec<Result<AnalyzerOutput<D>, StageError>> =
-            run_parallel("analyze", tasks)?;
+        plan: ReviewPlan<D>,
+        policy_snapshot: PolicySnapshot<D>,
+    ) -> Result<ReviewRunReport<D>, StageError> {
+        let mut session = self.start_review_with_snapshot(plan, policy_snapshot)?;
+        loop {
+            match session.next_step() {
+                ReviewStep::RunGather(tasks) => {
+                    let indices: Vec<usize> = tasks.iter().map(|t| t.plugin_idx).collect();
+                    let session_ref = &session;
+                    let jobs = indices
+                        .into_iter()
+                        .map(|idx| move || session_ref.execute_gather_task(idx))
+                        .collect();
+                    let outputs = run_parallel_indexed("gather", jobs)?;
+                    session.apply_gather_outputs(outputs)?;
+                }
+                ReviewStep::RunAnalyze(tasks) => {
+                    let indices: Vec<usize> = tasks.iter().map(|t| t.analyzer_idx).collect();
+                    let session_ref = &session;
+                    let jobs = indices
+                        .into_iter()
+                        .map(|idx| move || session_ref.execute_analyze_task(idx))
+                        .collect();
+                    let outputs = run_parallel_indexed("analyze", jobs)?;
+                    session.apply_analyze_outputs(outputs)?;
+                }
+                ReviewStep::Done(_) => return session.into_report(),
+            }
+        }
+    }
 
+    fn merge_analyze_outputs(
+        &self,
+        mut outputs: BTreeMap<usize, AnalyzerOutput<D>>,
+    ) -> Result<AnalyzeStageOutput<D>, StageError> {
         let mut per_analyzer = Vec::with_capacity(self.analyzers.len());
         let mut merged: BTreeMap<Fingerprint, Finding<D>> = BTreeMap::new();
         let mut order: Vec<Fingerprint> = Vec::new();
         let mut ruled_out = Vec::new();
 
-        for (analyzer, out_res) in self.analyzers.iter().zip(raw_outputs) {
-            let out = out_res?;
+        for (idx, analyzer) in self.analyzers.iter().enumerate() {
+            let out = outputs.remove(&idx).ok_or_else(|| {
+                StageError::execution("analyze", format!("missing analyze output for index {idx}"))
+            })?;
             let expected_id = analyzer.id();
             if out.plugin_id != expected_id {
                 return Err(StageError::AnalyzerPluginIdMismatch {
@@ -563,6 +937,59 @@ impl<D: TriageDomain> TriageEngine<D> {
         })
     }
 
+    fn finish_review(
+        &self,
+        gather: GatherStageOutput,
+        analyze: AnalyzeStageOutput<D>,
+        ro_ctx: &ReadOnlyContext<D>,
+    ) -> Result<ReviewRunReport<D>, StageError> {
+        let brief = if let Some(synth) = &self.brief_synthesizer {
+            let input = BriefStageInput {
+                findings: analyze.findings.clone(),
+                ruled_out: analyze.ruled_out.clone(),
+                verification: analyze.verification.clone(),
+            };
+            Some(
+                self.brief_hooks
+                    .run(input, ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?,
+            )
+        } else {
+            None
+        };
+
+        let action_gate = if let (Some(brief_val), Some(planner)) = (&brief, &self.action_planner) {
+            let (visible_brief, shadow_findings, disabled_findings) =
+                partition_brief_findings(brief_val, &ro_ctx.policy().policy);
+            let visibility = planner.finding_visibility();
+            let planner_brief = match visibility {
+                ActionVisibility::VisibleOnly => &visible_brief,
+                ActionVisibility::AllFindings => brief_val,
+            };
+            let plan = planner.plan_actions(planner_brief, ro_ctx)?;
+            Some(apply_policy_gate(
+                plan,
+                visibility,
+                shadow_findings,
+                disabled_findings,
+                &ro_ctx.policy().policy,
+            ))
+        } else {
+            None
+        };
+
+        Ok(ReviewRunReport {
+            run_id: ro_ctx.run_id().clone(),
+            subject: ro_ctx.subject().clone(),
+            revision: ro_ctx.revision().clone(),
+            policy_hash: ro_ctx.policy().hash.clone(),
+            gather,
+            analyze,
+            brief,
+            action_gate,
+            artifacts: ro_ctx.view(ContextScope::Full).list_meta(),
+        })
+    }
+
     /// Runs Stage 6 Improve over historical `outcomes` against `policy`.
     ///
     /// # Errors
@@ -583,16 +1010,14 @@ impl<D: TriageDomain> TriageEngine<D> {
     }
 }
 
-fn run_parallel<R, F>(
-    stage: &'static str,
-    tasks: Vec<F>,
-) -> Result<Vec<Result<R, StageError>>, StageError>
+#[cfg(not(target_arch = "wasm32"))]
+fn run_parallel_indexed<R, F>(stage: &'static str, tasks: Vec<F>) -> Result<Vec<R>, StageError>
 where
     R: Send,
     F: FnOnce() -> Result<R, StageError> + Send,
 {
     if tasks.len() <= 1 {
-        return Ok(tasks.into_iter().map(|t| t()).collect());
+        return tasks.into_iter().map(|t| t()).collect();
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(tasks.len());
@@ -604,14 +1029,24 @@ where
                 })?;
             handles.push(handle);
         }
-        Ok(handles
+        let joined: Vec<Result<R, StageError>> = handles
             .into_iter()
             .map(|h| {
                 h.join()
                     .unwrap_or_else(|_| Err(StageError::execution(stage, "worker thread panicked")))
             })
-            .collect())
+            .collect();
+        joined.into_iter().collect()
     })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_parallel_indexed<R, F>(_stage: &'static str, tasks: Vec<F>) -> Result<Vec<R>, StageError>
+where
+    R: Send,
+    F: FnOnce() -> Result<R, StageError> + Send,
+{
+    tasks.into_iter().map(|t| t()).collect()
 }
 
 fn validate_gather_contract(

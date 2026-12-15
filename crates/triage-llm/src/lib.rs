@@ -8,13 +8,16 @@ pub mod prefix;
 pub mod shell;
 
 pub use agent::{
-    AgentLoopConfig, AgentRunResult, BUDGET_COUNTDOWN_PROMPT, DUPLICATE_COMMAND_FEEDBACK,
-    DUPLICATE_LOOP_WRAP_UP_PROMPT, ExecutedCommand, FINAL_TURN_WRAP_UP_PROMPT,
-    STEER_WRAP_UP_PROMPT, decode_or_repair_json, run_shell_agent_loop,
+    AgentLoopConfig, AgentRunResult, AgentStep, AgentToolCall, AgentToolResult,
+    BUDGET_COUNTDOWN_PROMPT, DUPLICATE_COMMAND_FEEDBACK, DUPLICATE_LOOP_WRAP_UP_PROMPT,
+    ExecutedCommand, FINAL_TURN_WRAP_UP_PROMPT, STEER_WRAP_UP_PROMPT, ShellAgentSession,
+    decode_or_repair_json, run_shell_agent_loop,
 };
+#[cfg(feature = "native")]
+pub use client::OpenAiCompatClient;
 pub use client::{
-    ChatMessage, ChatRequest, ChatResponse, ChatRole, LlmClient, MockLlmClient, OpenAiCompatClient,
-    ReasoningEffort, TokenUsage, ToolCall,
+    ChatMessage, ChatRequest, ChatResponse, ChatRole, LlmClient, MockLlmClient, ReasoningEffort,
+    TokenUsage, ToolCall,
 };
 pub use error::LlmError;
 pub use json::{

@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use triage_git::CodePrDomain;
+use triage_git::domain::CodeAnchor;
+#[cfg(feature = "native")]
 use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, read_line_window_bounded};
+#[cfg(not(feature = "native"))]
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
 use triage_proto::builtin::verifier::{
@@ -134,6 +138,27 @@ fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding
     out
 }
 
+#[cfg(feature = "native")]
+fn read_verifier_excerpt(
+    repo_root: &Path,
+    anchor: &CodeAnchor,
+    radius: u32,
+    max_file_bytes: usize,
+) -> Result<String, String> {
+    read_line_window_bounded(repo_root, anchor, radius, max_file_bytes)
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(not(feature = "native"))]
+fn read_verifier_excerpt(
+    _repo_root: &Path,
+    _anchor: &CodeAnchor,
+    _radius: u32,
+    _max_file_bytes: usize,
+) -> Result<String, String> {
+    Err("local source excerpts require the 'native' feature".to_owned())
+}
+
 /// Pre-loads deterministic line-numbered source excerpts for every unique candidate finding,
 /// labeled with 1-based numeric IDs (`Candidate #1`, `Candidate #2`, ...).
 #[must_use]
@@ -163,7 +188,7 @@ pub fn build_verifier_evidence_pack(
                     "- anchor: {}:{}..={}",
                     anchor.path, anchor.start_line, anchor.end_line
                 );
-                match read_line_window_bounded(repo_root, anchor, radius, max_file_bytes) {
+                match read_verifier_excerpt(repo_root, anchor, radius, max_file_bytes) {
                     Ok(excerpt) => {
                         let nl = if excerpt.ends_with('\n') { "" } else { "\n" };
                         let _ = write!(out, "```text\n{excerpt}{nl}```\n");

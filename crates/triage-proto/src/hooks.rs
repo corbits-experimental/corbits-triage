@@ -179,27 +179,37 @@ impl<In, Out, Ctx> StageHooks<In, Out, Ctx> {
         ctx: &Ctx,
         execute: impl FnOnce(&In, &Ctx) -> Result<Out, StageError>,
     ) -> Result<Out, StageError> {
-        let mut short_circuit = None;
+        let output = match self.run_pre(&mut input, ctx)? {
+            PreHookControl::ShortCircuitSkipPost(out) => return Ok(out),
+            PreHookControl::ShortCircuit(out) => out,
+            PreHookControl::Continue => execute(&input, ctx)?,
+        };
+        self.run_post(&input, output, ctx)
+    }
+
+    pub(crate) fn run_pre(
+        &self,
+        input: &mut In,
+        ctx: &Ctx,
+    ) -> Result<PreHookControl<Out>, StageError> {
         for hook in &self.pre {
-            match hook.before(&mut input, ctx)? {
+            match hook.before(input, ctx)? {
                 PreHookControl::Continue => {}
-                PreHookControl::ShortCircuit(out) => {
-                    short_circuit = Some((out, false));
-                    break;
-                }
-                PreHookControl::ShortCircuitSkipPost(out) => {
-                    short_circuit = Some((out, true));
-                    break;
-                }
+                control @ (PreHookControl::ShortCircuit(_)
+                | PreHookControl::ShortCircuitSkipPost(_)) => return Ok(control),
             }
         }
-        let mut output = match short_circuit {
-            Some((out, true)) => return Ok(out),
-            Some((out, false)) => out,
-            None => execute(&input, ctx)?,
-        };
+        Ok(PreHookControl::Continue)
+    }
+
+    pub(crate) fn run_post(
+        &self,
+        input: &In,
+        mut output: Out,
+        ctx: &Ctx,
+    ) -> Result<Out, StageError> {
         for hook in &self.post {
-            output = hook.after(&input, output, ctx)?;
+            output = hook.after(input, output, ctx)?;
         }
         Ok(output)
     }

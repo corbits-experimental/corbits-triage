@@ -6,12 +6,16 @@ rust-version.workspace = true
 readme.workspace = true
 description = "L1 synchronous OpenAI-compatible LLM client and shell agent loop for Triage"
 
+[features]
+default = ["native"]
+native = ["dep:ureq"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 triage-proto = { path = "../triage-proto" }
-ureq = { workspace = true }
+ureq = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -6,6 +6,10 @@ rust-version.workspace = true
 readme.workspace = true
 description = "L1 code-PR domain, git/diff utilities, and shared artifacts for Triage"
 
+[features]
+default = ["native"]
+native = []
+
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }

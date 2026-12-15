@@ -51,6 +51,7 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    #[cfg(feature = "native")]
     pub(crate) fn invalid_endpoint(url: &str, reason: &'static str) -> Self {
         Self::InvalidEndpoint {
             url: url.to_owned(),

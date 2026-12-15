@@ -334,6 +334,7 @@ impl SseStreamDecoder {
         }
     }
 
+    #[cfg(any(feature = "native", test))]
     pub(crate) fn is_reasoning_only(&self) -> bool {
         self.reasoning_bytes > 0 && !self.saw_content && self.tool_call_builders.is_empty()
     }

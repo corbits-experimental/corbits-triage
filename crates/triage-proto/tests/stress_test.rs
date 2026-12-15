@@ -40,9 +40,10 @@ use triage_proto::keys::{
 };
 use triage_proto::stages::{
     ActionPlan, ActionPlanner, ActionVisibility, Analyzer, AnchorPlacement, Brief, BriefFinding,
-    BriefStageInput, BriefSynthesizer, CandidateAction, GatherCache, GatherPlugin, ReadOnlyContext,
-    RunMeta, SuppressionReason, VerificationStatus,
+    BriefStageInput, BriefSynthesizer, CandidateAction, EventRouter, GatherCache, GatherPlugin,
+    ReadOnlyContext, RouteCommand, RunMeta, SuppressionReason, VerificationStatus,
 };
+use triage_proto::{AnalyzeTaskOutput, GatherTaskOutput, ReviewStep};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -729,7 +730,7 @@ fn test_05_slack_interactive_trigger_bypasses_pr_pipeline() -> TestResult {
     let policy = Policy::<PrDomain>::new(GateMode::Active);
     let report = engine.handle_trigger(trigger, &policy)?;
 
-    assert!(report.reviews.is_empty());
+    assert_eq!(report.reviews.len(), 0);
     assert_eq!(diff_runs.load(Ordering::SeqCst), 0);
     assert_eq!(pure_runs.load(Ordering::SeqCst), 0);
     assert_eq!(report.direct_outbound.len(), 1);
@@ -2650,5 +2651,123 @@ fn test_16_hardening_short_circuit_dup_keys_ratchet_and_packs() -> TestResult {
     verify_short_circuit_and_duplicate_key_hardening(&v1, &policy)?;
     verify_ratchet_hardening(&v1, &policy)?;
     verify_plugin_packs(&v1, &policy)?;
+    Ok(())
+}
+
+#[test]
+fn test_17_review_session_step_machine_parity_and_out_of_order_determinism() -> TestResult {
+    let v1 = PluginVersion::parse("1.0.0")?;
+    let dismiss_rule = RuleId::parse("triage.static-lint/no-unwrap")?;
+    let policy = Policy::<PrDomain>::new(GateMode::Active).with_exact_rule(
+        RuleId::parse("triage.static-lint/no-hardcoded-secret")?,
+        RulePolicy::new(RuleMode::Block, 15_000),
+    );
+
+    let build_engine = |cache: InMemoryGatherCache| -> Result<TriageEngine<PrDomain>, KeyError> {
+        let mut engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+            .with_gather_cache(cache)
+            .with_gather_plugin(GitDiffGatherPlugin::new(
+                v1.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            )?)
+            .with_gather_plugin(TicketsGatherPlugin::new(
+                v1.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            )?)
+            .with_analyzer(PureStaticAnalyzer::new(
+                v1.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            )?)
+            .with_analyzer(
+                SimulatedAgenticAnalyzer::new(v1.clone(), Arc::new(AtomicUsize::new(0)))?
+                    .with_out_of_hunk_finding(true),
+            );
+        engine
+            .analyze_hooks
+            .add_post(SkepticVerifierPostHook::new(SelectiveSkepticVerifier {
+                dismiss_rule: dismiss_rule.clone(),
+            }));
+        engine.brief_hooks.add_post(AnchorAndVerdictRatchetHook);
+        Ok(engine)
+    };
+
+    let trigger = sample_pr_trigger("run-17", "sha17")?;
+    let reference_engine = build_engine(InMemoryGatherCache::new())?;
+    let expected_report = at(
+        &reference_engine.handle_trigger(&trigger, &policy)?.reviews,
+        0,
+    )?
+    .clone();
+
+    let route = PrEventRouter.route(&trigger, &policy.snapshot())?;
+    let plan = match at(&route.commands, 0)? {
+        RouteCommand::RunReview(plan) => plan.clone(),
+        other => return Err(format!("expected RunReview, got {other:?}").into()),
+    };
+
+    // Cold cache: drive ReviewSession manually with reversed Gather and Analyze output order.
+    let session_cache = InMemoryGatherCache::new();
+    let session_engine = build_engine(session_cache.clone())?;
+    let mut session = session_engine.start_review(plan.clone(), &policy)?;
+    assert_eq!(session.meta().run_id, expected_report.run_id);
+    assert!(session.context().is_none());
+
+    let gather_indices: Vec<usize> = match session.next_step() {
+        ReviewStep::RunGather(tasks) => {
+            assert_eq!(tasks.len(), 2);
+            tasks.iter().map(|t| t.plugin_idx).collect()
+        }
+        other => return Err(format!("expected RunGather step, got {other:?}").into()),
+    };
+
+    // Guard rails: wrong-stage apply and missing outputs fail without corrupting session state.
+    assert!(session.apply_analyze_outputs(Vec::new()).is_err());
+    assert!(session.apply_gather_outputs(Vec::new()).is_err());
+
+    let reversed_gather: Vec<GatherTaskOutput> = gather_indices
+        .iter()
+        .rev()
+        .map(|&idx| session.execute_gather_task(idx))
+        .collect::<Result<Vec<_>, _>>()?;
+    session.apply_gather_outputs(reversed_gather)?;
+
+    assert!(session.context().is_some());
+    let analyze_indices: Vec<usize> = match session.next_step() {
+        ReviewStep::RunAnalyze(tasks) => {
+            assert_eq!(tasks.len(), 2);
+            tasks.iter().map(|t| t.analyzer_idx).collect()
+        }
+        other => return Err(format!("expected RunAnalyze step, got {other:?}").into()),
+    };
+
+    let reversed_analyze: Vec<AnalyzeTaskOutput<PrDomain>> = analyze_indices
+        .iter()
+        .rev()
+        .map(|&idx| session.execute_analyze_task(idx))
+        .collect::<Result<Vec<_>, _>>()?;
+    session.apply_analyze_outputs(reversed_analyze)?;
+
+    assert!(matches!(session.next_step(), ReviewStep::Done(_)));
+    let session_report = session.into_report()?;
+    assert_eq!(session_report, expected_report);
+
+    // Warm cache: second ReviewSession skips RunGather and starts directly at RunAnalyze.
+    let mut cached_session = session_engine.start_review(plan, &policy)?;
+    assert!(cached_session.context().is_some());
+    let cached_analyze_indices: Vec<usize> = match cached_session.next_step() {
+        ReviewStep::RunAnalyze(tasks) => tasks.iter().map(|t| t.analyzer_idx).collect(),
+        other => return Err(format!("expected cached RunAnalyze step, got {other:?}").into()),
+    };
+    let cached_analyze = cached_analyze_indices
+        .into_iter()
+        .map(|idx| cached_session.execute_analyze_task(idx))
+        .collect::<Result<Vec<_>, _>>()?;
+    cached_session.apply_analyze_outputs(cached_analyze)?;
+    let cached_report = cached_session.into_report()?;
+    assert!(cached_report.gather.calls.iter().all(|c| c.from_cache));
+    assert_eq!(cached_report.analyze, expected_report.analyze);
+    assert_eq!(cached_report.brief, expected_report.brief);
+    assert_eq!(cached_report.action_gate, expected_report.action_gate);
+    assert_eq!(session_cache.hits(), 2);
     Ok(())
 }

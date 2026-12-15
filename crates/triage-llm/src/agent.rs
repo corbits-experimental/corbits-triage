@@ -1,7 +1,7 @@
 //! KV-cache-preserving multi-turn agent loop using native `OpenAI` `shell` tool calls,
 //! plus shared JSON-repair synthesis helper.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -10,7 +10,8 @@ use triage_proto::isolation::{
 };
 
 use crate::client::{
-    ChatMessage, ChatRequest, LlmClient, ReasoningEffort, SHELL_TOOL_NAME, TokenUsage, ToolCall,
+    ChatMessage, ChatRequest, ChatResponse, LlmClient, ReasoningEffort, SHELL_TOOL_NAME,
+    TokenUsage, ToolCall,
 };
 use crate::error::LlmError;
 use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
@@ -133,7 +134,8 @@ pub struct ExecutedCommand {
     pub output: IsolatedOutput,
 }
 
-/// Final completion result and observability trace returned by [`run_shell_agent_loop`].
+/// Final completion result and observability trace returned by [`run_shell_agent_loop`]
+/// and [`ShellAgentSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRunResult {
     pub content: String,
@@ -141,6 +143,326 @@ pub struct AgentRunResult {
     pub total_usage: TokenUsage,
     pub commands: Vec<ExecutedCommand>,
     pub messages: Vec<ChatMessage>,
+}
+
+/// Validated, authorization-checked shell tool call ready for host [`Isolation`] execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentToolCall {
+    pub id: String,
+    pub command: IsolatedCommand,
+}
+
+/// Result of executing one [`AgentToolCall`] on the host [`Isolation`] backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentToolResult {
+    pub tool_call_id: String,
+    pub output: Result<IsolatedOutput, IsolationError>,
+}
+
+/// Next host action required to advance a [`ShellAgentSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStep {
+    /// Send this validated [`ChatRequest`] to an LLM provider, then call
+    /// [`ShellAgentSession::apply_llm_response`].
+    CallLlm(ChatRequest),
+    /// Execute each validated, authorization-checked [`AgentToolCall`] inside [`Isolation`],
+    /// then call [`ShellAgentSession::apply_tool_results`].
+    RunTools(Vec<AgentToolCall>),
+    /// Loop finished cleanly with the final response, turn count, usage, commands, and transcript.
+    Done(AgentRunResult),
+}
+
+#[derive(Debug)]
+enum PendingToolSlot {
+    Immediate(ChatMessage),
+    Pending { id: String, command: String },
+}
+
+#[derive(Debug)]
+struct PendingToolTurn {
+    slots: Vec<PendingToolSlot>,
+    had_error: bool,
+    all_dup: bool,
+}
+
+struct PlannedToolTurn {
+    slots: Vec<PendingToolSlot>,
+    run_calls: Vec<AgentToolCall>,
+    had_error: bool,
+    all_dup: bool,
+}
+
+/// Pure Sans-I/O state machine driving a KV-cache-preserving multi-turn shell agent loop.
+///
+/// Hosts (synchronous `ureq`/Seatbelt, async `tokio`, or `wasm32`) inspect
+/// [`ShellAgentSession::next_step`], perform the requested LLM or [`Isolation`] I/O, and feed
+/// results back via [`ShellAgentSession::apply_llm_response`] or
+/// [`ShellAgentSession::apply_tool_results`].
+#[derive(Debug)]
+pub struct ShellAgentSession {
+    config: AgentLoopConfig,
+    messages: Vec<ChatMessage>,
+    total_usage: TokenUsage,
+    commands: Vec<ExecutedCommand>,
+    seen_commands: HashSet<String>,
+    turn: usize,
+    consecutive_dups: usize,
+    prev_had_error: bool,
+    steered: bool,
+    countdown_sent: bool,
+    pending_turn: Option<PendingToolTurn>,
+    step: AgentStep,
+}
+
+impl ShellAgentSession {
+    /// Starts a new Sans-I/O shell agent session after validating `config` and `messages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::InvalidRequest`] if `config` or `messages` violate request invariants.
+    pub fn start(config: AgentLoopConfig, messages: Vec<ChatMessage>) -> Result<Self, LlmError> {
+        config.validate()?;
+        let is_max_final = matches!(config.max_turns, Some(limit) if 1 >= limit);
+        let first_request = build_turn_request(&config, &messages, is_max_final, true);
+        first_request.validate()?;
+        Ok(Self {
+            config,
+            messages,
+            total_usage: TokenUsage::default(),
+            commands: Vec::new(),
+            seen_commands: HashSet::new(),
+            turn: 1,
+            consecutive_dups: 0,
+            prev_had_error: false,
+            steered: false,
+            countdown_sent: false,
+            pending_turn: None,
+            step: AgentStep::CallLlm(first_request),
+        })
+    }
+
+    /// Returns the next host action required to advance this session.
+    #[must_use]
+    pub const fn next_step(&self) -> &AgentStep {
+        &self.step
+    }
+
+    /// Advances the session with the [`ChatResponse`] produced for [`AgentStep::CallLlm`].
+    ///
+    /// Non-shell tool calls, per-turn cap overflows, duplicate commands, and syntactically invalid
+    /// shell commands receive immediate tool feedback without entering [`AgentStep::RunTools`].
+    /// Any configured [`Access`] policy is evaluated before returning [`AgentStep::RunTools`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::InvalidRequest`] if the session is not awaiting an LLM response,
+    /// [`LlmError::MaxTurnsExceeded`] if the final turn emitted tool calls,
+    /// [`LlmError::ApiError`] if the duplicate-loop wrap-up turn emitted tool calls, or
+    /// [`LlmError::SandboxViolation`] / [`LlmError::ApprovalRequired`] if [`Access`] rejects a
+    /// shell command.
+    pub fn apply_llm_response(&mut self, response: ChatResponse) -> Result<(), LlmError> {
+        if !matches!(self.step, AgentStep::CallLlm(_)) {
+            return Err(LlmError::invalid_request(
+                "cannot apply LLM response while session is not awaiting an LLM turn",
+            ));
+        }
+
+        let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
+        let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+
+        add_usage(&mut self.total_usage, response.usage);
+
+        if response.tool_calls.is_empty() {
+            let outcome = AgentRunResult {
+                content: response.content,
+                turns: self.turn,
+                total_usage: self.total_usage,
+                commands: std::mem::take(&mut self.commands),
+                messages: std::mem::take(&mut self.messages),
+            };
+            self.step = AgentStep::Done(outcome);
+            return Ok(());
+        }
+        if is_max_final {
+            return Err(LlmError::MaxTurnsExceeded {
+                max_turns: self.config.max_turns.unwrap_or(self.turn),
+            });
+        }
+        if is_dup_wrap_up {
+            return Err(LlmError::ApiError {
+                status_code: None,
+                body:
+                    "model emitted tool calls after duplicate-command loop breaker disabled tools"
+                        .to_owned(),
+            });
+        }
+
+        let planned =
+            plan_turn_tool_calls(&self.config, &self.seen_commands, &response.tool_calls)?;
+
+        let assistant_text = (!response.content.is_empty()).then_some(response.content);
+        self.messages.push(ChatMessage::assistant_tool_calls(
+            assistant_text,
+            response.tool_calls,
+        ));
+
+        if planned.run_calls.is_empty() {
+            for slot in planned.slots {
+                if let PendingToolSlot::Immediate(msg) = slot {
+                    self.messages.push(msg);
+                }
+            }
+            return self.finish_turn(planned.had_error, planned.all_dup, false);
+        }
+
+        self.pending_turn = Some(PendingToolTurn {
+            slots: planned.slots,
+            had_error: planned.had_error,
+            all_dup: planned.all_dup,
+        });
+        self.step = AgentStep::RunTools(planned.run_calls);
+        Ok(())
+    }
+
+    /// Advances the session with the [`AgentToolResult`] batch produced for [`AgentStep::RunTools`].
+    ///
+    /// Results are matched by `tool_call_id` and recorded in the original tool-call order so
+    /// hosts may execute commands sequentially or concurrently without disturbing KV-cache order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::InvalidRequest`] if the session is not awaiting tool results or if any
+    /// `tool_call_id` is unknown, duplicated, or missing, or maps any non-recoverable
+    /// [`IsolationError`] into [`LlmError`].
+    pub fn apply_tool_results(&mut self, results: Vec<AgentToolResult>) -> Result<(), LlmError> {
+        if !matches!(self.step, AgentStep::RunTools(_)) {
+            return Err(LlmError::invalid_request(
+                "cannot apply tool results while session is not awaiting tool execution",
+            ));
+        }
+        let Some(pending) = self.pending_turn.as_ref() else {
+            return Err(LlmError::invalid_request(
+                "cannot apply tool results without a pending tool batch",
+            ));
+        };
+
+        let mut by_id = index_and_validate_tool_results(&pending.slots, results)?;
+
+        let Some(pending) = self.pending_turn.take() else {
+            return Err(LlmError::invalid_request(
+                "cannot apply tool results without a pending tool batch",
+            ));
+        };
+        let (mut had_error, mut all_dup, mut ran_new) = (pending.had_error, pending.all_dup, false);
+
+        for slot in pending.slots {
+            match slot {
+                PendingToolSlot::Immediate(msg) => self.messages.push(msg),
+                PendingToolSlot::Pending { id, command } => {
+                    let Some(outcome) = by_id.get_mut(&id).and_then(VecDeque::pop_front) else {
+                        return Err(LlmError::invalid_request(format!(
+                            "missing tool result for tool_call_id '{id}'"
+                        )));
+                    };
+                    match outcome {
+                        Ok(output) => {
+                            let normalized = command.trim();
+                            if !normalized.is_empty() {
+                                self.seen_commands.insert(normalized.to_owned());
+                            }
+                            all_dup = false;
+                            ran_new = true;
+                            had_error |= output.exit_code != 0 || output.timed_out;
+                            self.messages.push(ChatMessage::tool_result(
+                                id.clone(),
+                                format_shell_tool_result(&output),
+                            ));
+                            self.commands.push(ExecutedCommand {
+                                turn: self.turn,
+                                tool_call_id: id,
+                                command,
+                                output,
+                            });
+                        }
+                        Err(IsolationError::InvalidCommand(reason)) => {
+                            had_error = true;
+                            all_dup = false;
+                            self.messages.push(ChatMessage::tool_result(
+                                id,
+                                format!(
+                                    "Error: invalid shell command ({reason}). Provide a non-empty valid command."
+                                ),
+                            ));
+                        }
+                        Err(err) => return Err(LlmError::from(err)),
+                    }
+                }
+            }
+        }
+
+        self.finish_turn(had_error, all_dup, ran_new)
+    }
+
+    /// Consumes a completed session and returns its [`AgentRunResult`] without cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::InvalidRequest`] if the session has not yet reached [`AgentStep::Done`].
+    pub fn into_result(self) -> Result<AgentRunResult, LlmError> {
+        match self.step {
+            AgentStep::Done(result) => Ok(result),
+            AgentStep::CallLlm(_) | AgentStep::RunTools(_) => Err(LlmError::invalid_request(
+                "cannot take result before agent session reaches Done",
+            )),
+        }
+    }
+
+    fn finish_turn(
+        &mut self,
+        had_error: bool,
+        all_dup: bool,
+        ran_new: bool,
+    ) -> Result<(), LlmError> {
+        if all_dup {
+            self.consecutive_dups = self.consecutive_dups.saturating_add(1);
+        } else if ran_new {
+            self.consecutive_dups = 0;
+        }
+
+        let next_turn = self.turn.checked_add(1).ok_or(LlmError::MaxTurnsExceeded {
+            max_turns: usize::MAX,
+        })?;
+        self.steered = if self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS {
+            false
+        } else {
+            append_next_turn_nudge(
+                &self.config,
+                self.turn,
+                &mut self.countdown_sent,
+                &mut self.messages,
+            )
+        };
+        self.prev_had_error = had_error;
+        self.turn = next_turn;
+        self.prepare_next_llm_turn();
+        Ok(())
+    }
+
+    fn prepare_next_llm_turn(&mut self) {
+        let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+        let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
+        if is_dup_wrap_up {
+            self.messages
+                .push(ChatMessage::user(DUPLICATE_LOOP_WRAP_UP_PROMPT));
+        } else if is_max_final && self.turn > 1 {
+            self.messages
+                .push(ChatMessage::user(FINAL_TURN_WRAP_UP_PROMPT));
+        }
+        let is_final = is_dup_wrap_up || is_max_final;
+        let is_elevated = self.turn == 1 || self.prev_had_error || self.steered || is_final;
+        let request = build_turn_request(&self.config, &self.messages, is_final, is_elevated);
+        self.step = AgentStep::CallLlm(request);
+    }
 }
 
 /// Executes a multi-turn tool-calling agent loop while keeping `messages[0]` byte-identical.
@@ -156,98 +478,50 @@ pub fn run_shell_agent_loop(
     user_prompt: &str,
     config: &AgentLoopConfig,
 ) -> Result<AgentRunResult, LlmError> {
-    config.validate()?;
-    let mut messages = vec![
-        ChatMessage::system(system_prompt),
-        ChatMessage::user(user_prompt),
-    ];
-    let mut total_usage = TokenUsage::default();
-    let mut commands = Vec::new();
-    let mut seen_commands = HashSet::new();
-    let (mut turn, mut consecutive_dups) = (1usize, 0usize);
-    let (mut prev_had_error, mut steered, mut countdown_sent) = (false, false, false);
+    let mut session = ShellAgentSession::start(
+        config.clone(),
+        vec![
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
+        ],
+    )?;
 
     loop {
-        let is_dup_wrap_up = consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
-        let is_max_final = matches!(config.max_turns, Some(limit) if turn >= limit);
-        if is_dup_wrap_up {
-            messages.push(ChatMessage::user(DUPLICATE_LOOP_WRAP_UP_PROMPT));
-        } else if is_max_final && turn > 1 {
-            messages.push(ChatMessage::user(FINAL_TURN_WRAP_UP_PROMPT));
-        }
-
-        let is_final = is_dup_wrap_up || is_max_final;
-        let is_elevated = turn == 1 || prev_had_error || steered || is_final;
-        let request = build_turn_request(config, &messages, is_final, is_elevated);
-        let response = match client.complete(&request) {
-            Ok(resp) => resp,
-            Err(err) if is_empty_sse_stream_error(&err) => {
-                return Ok(AgentRunResult {
-                    content: String::new(),
-                    turns: turn,
-                    total_usage,
-                    commands,
-                    messages,
-                });
+        match session.next_step() {
+            AgentStep::CallLlm(request) => {
+                let response = match client.complete(request) {
+                    Ok(resp) => resp,
+                    Err(err) if is_empty_sse_stream_error(&err) => ChatResponse {
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    },
+                    Err(err) => return Err(err),
+                };
+                session.apply_llm_response(response)?;
             }
-            Err(err) => return Err(err),
-        };
-        add_usage(&mut total_usage, response.usage);
-
-        if response.tool_calls.is_empty() {
-            return Ok(AgentRunResult {
-                content: response.content,
-                turns: turn,
-                total_usage,
-                commands,
-                messages,
-            });
+            AgentStep::RunTools(calls) => {
+                let mut results = Vec::with_capacity(calls.len());
+                for call in calls {
+                    let output = isolation.exec(&call.command);
+                    let is_fatal = matches!(
+                        output,
+                        Err(IsolationError::Denied(_)
+                            | IsolationError::Unavailable(_)
+                            | IsolationError::Io(_))
+                    );
+                    results.push(AgentToolResult {
+                        tool_call_id: call.id.clone(),
+                        output,
+                    });
+                    if is_fatal {
+                        break;
+                    }
+                }
+                session.apply_tool_results(results)?;
+            }
+            AgentStep::Done(_) => return session.into_result(),
         }
-        if is_max_final {
-            return Err(LlmError::MaxTurnsExceeded {
-                max_turns: config.max_turns.unwrap_or(turn),
-            });
-        }
-        if is_dup_wrap_up {
-            return Err(LlmError::ApiError {
-                status_code: None,
-                body:
-                    "model emitted tool calls after duplicate-command loop breaker disabled tools"
-                        .to_owned(),
-            });
-        }
-
-        let assistant_text = (!response.content.is_empty()).then_some(response.content);
-        messages.push(ChatMessage::assistant_tool_calls(
-            assistant_text,
-            response.tool_calls.clone(),
-        ));
-
-        let (had_error, all_dup, ran_new) = run_turn_tool_calls(
-            isolation,
-            config,
-            turn,
-            response.tool_calls,
-            &mut seen_commands,
-            &mut commands,
-            &mut messages,
-        )?;
-        if all_dup {
-            consecutive_dups = consecutive_dups.saturating_add(1);
-        } else if ran_new {
-            consecutive_dups = 0;
-        }
-
-        let next_turn = turn.checked_add(1).ok_or(LlmError::MaxTurnsExceeded {
-            max_turns: usize::MAX,
-        })?;
-        steered = if consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS {
-            false
-        } else {
-            append_next_turn_nudge(config, turn, &mut countdown_sent, &mut messages)
-        };
-        prev_had_error = had_error;
-        turn = next_turn;
     }
 }
 
@@ -359,49 +633,51 @@ fn append_next_turn_nudge(
     false
 }
 
-fn run_turn_tool_calls(
-    isolation: &dyn Isolation,
+fn plan_turn_tool_calls(
     config: &AgentLoopConfig,
-    turn: usize,
-    tool_calls: Vec<ToolCall>,
-    seen_commands: &mut HashSet<String>,
-    commands: &mut Vec<ExecutedCommand>,
-    messages: &mut Vec<ChatMessage>,
-) -> Result<(bool, bool, bool), LlmError> {
-    let (mut had_error, mut all_dup, mut ran_new) = (false, true, false);
-    for (idx, call) in tool_calls.into_iter().enumerate() {
+    seen_commands: &HashSet<String>,
+    tool_calls: &[ToolCall],
+) -> Result<PlannedToolTurn, LlmError> {
+    let mut slots = Vec::with_capacity(tool_calls.len());
+    let mut run_calls = Vec::new();
+    let mut planned_in_turn = HashSet::new();
+    let (mut had_error, mut all_dup) = (false, true);
+
+    for (idx, call) in tool_calls.iter().enumerate() {
         if let Some(limit) = config.max_tool_calls_per_turn
             && idx >= limit
         {
             had_error = true;
             all_dup = false;
-            messages.push(ChatMessage::tool_result(
-                call.id,
+            slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                call.id.clone(),
                 format!(
                     "Error: exceeded maximum of {limit} tool calls per turn; retry remaining commands on the next turn."
                 ),
-            ));
+            )));
             continue;
         }
         if call.name != SHELL_TOOL_NAME {
             had_error = true;
             all_dup = false;
-            messages.push(ChatMessage::tool_result(
-                call.id,
+            slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                call.id.clone(),
                 format!(
                     "Error: unsupported tool '{}'; only '{SHELL_TOOL_NAME}' is available.",
                     call.name
                 ),
-            ));
+            )));
             continue;
         }
         let normalized = call.command.trim();
-        if !normalized.is_empty() && seen_commands.contains(normalized) {
+        if !normalized.is_empty()
+            && (seen_commands.contains(normalized) || planned_in_turn.contains(normalized))
+        {
             had_error = true;
-            messages.push(ChatMessage::tool_result(
-                call.id,
+            slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                call.id.clone(),
                 DUPLICATE_COMMAND_FEEDBACK,
-            ));
+            )));
             continue;
         }
         let mut isolated_cmd = IsolatedCommand::new(&call.command);
@@ -425,39 +701,87 @@ fn run_turn_tool_calls(
                 }
             }
         }
-        let output = match isolation.exec(&isolated_cmd) {
-            Ok(out) => out,
-            Err(IsolationError::InvalidCommand(reason)) => {
-                had_error = true;
-                all_dup = false;
-                messages.push(ChatMessage::tool_result(
-                    call.id,
-                    format!(
-                        "Error: invalid shell command ({reason}). Provide a non-empty valid command."
-                    ),
-                ));
-                continue;
-            }
-            Err(err) => return Err(LlmError::from(err)),
-        };
-        if !normalized.is_empty() {
-            seen_commands.insert(normalized.to_owned());
+        if let Err(IsolationError::InvalidCommand(reason)) = isolated_cmd.validate() {
+            had_error = true;
+            all_dup = false;
+            slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                call.id.clone(),
+                format!(
+                    "Error: invalid shell command ({reason}). Provide a non-empty valid command."
+                ),
+            )));
+            continue;
         }
-        all_dup = false;
-        ran_new = true;
-        had_error |= output.exit_code != 0 || output.timed_out;
-        messages.push(ChatMessage::tool_result(
-            call.id.clone(),
-            format_shell_tool_result(&output),
-        ));
-        commands.push(ExecutedCommand {
-            turn,
-            tool_call_id: call.id,
-            command: call.command,
-            output,
+        if !normalized.is_empty() {
+            planned_in_turn.insert(normalized.to_owned());
+        }
+        slots.push(PendingToolSlot::Pending {
+            id: call.id.clone(),
+            command: call.command.clone(),
+        });
+        run_calls.push(AgentToolCall {
+            id: call.id.clone(),
+            command: isolated_cmd,
         });
     }
-    Ok((had_error, all_dup, ran_new))
+
+    Ok(PlannedToolTurn {
+        slots,
+        run_calls,
+        had_error,
+        all_dup,
+    })
+}
+
+fn index_and_validate_tool_results(
+    slots: &[PendingToolSlot],
+    results: Vec<AgentToolResult>,
+) -> Result<HashMap<String, VecDeque<Result<IsolatedOutput, IsolationError>>>, LlmError> {
+    let mut expected_counts: HashMap<&str, usize> = HashMap::new();
+    for slot in slots {
+        if let PendingToolSlot::Pending { id, .. } = slot {
+            *expected_counts.entry(id.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut by_id: HashMap<String, VecDeque<Result<IsolatedOutput, IsolationError>>> =
+        HashMap::with_capacity(expected_counts.len());
+    for result in results {
+        let Some(&expected) = expected_counts.get(result.tool_call_id.as_str()) else {
+            return Err(LlmError::invalid_request(format!(
+                "unexpected tool result for unknown tool_call_id '{}'",
+                result.tool_call_id
+            )));
+        };
+        let queue = by_id.entry(result.tool_call_id.clone()).or_default();
+        if queue.len() >= expected {
+            return Err(LlmError::invalid_request(format!(
+                "duplicate tool result for tool_call_id '{}'",
+                result.tool_call_id
+            )));
+        }
+        queue.push_back(result.output);
+    }
+
+    let mut seen_offsets: HashMap<&str, usize> = HashMap::with_capacity(expected_counts.len());
+    for slot in slots {
+        if let PendingToolSlot::Pending { id, .. } = slot {
+            let offset = seen_offsets.entry(id.as_str()).or_insert(0);
+            let Some(outcome) = by_id.get(id.as_str()).and_then(|q| q.get(*offset)) else {
+                return Err(LlmError::invalid_request(format!(
+                    "missing tool result for tool_call_id '{id}'"
+                )));
+            };
+            if let Err(err) = outcome
+                && !matches!(err, IsolationError::InvalidCommand(_))
+            {
+                return Err(LlmError::from(err.clone()));
+            }
+            *offset += 1;
+        }
+    }
+
+    Ok(by_id)
 }
 
 fn format_shell_tool_result(output: &IsolatedOutput) -> String {
@@ -1608,6 +1932,143 @@ mod tests {
             ),
             Err(LlmError::JsonParse { .. })
         ));
+        Ok(())
+    }
+
+    fn test_tool_call(id: &str, name: &str, cmd: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            command: cmd.to_owned(),
+            raw_arguments: None,
+        }
+    }
+
+    fn test_chat_response(
+        content: &str,
+        tool_calls: Vec<ToolCall>,
+        tokens: (u64, u64, u64),
+    ) -> ChatResponse {
+        ChatResponse {
+            content: content.to_owned(),
+            tool_calls,
+            usage: TokenUsage {
+                input_tokens: tokens.0,
+                output_tokens: tokens.1,
+                cached_input_tokens: tokens.2,
+            },
+        }
+    }
+
+    #[test]
+    fn sans_io_session_drives_multi_turn_loop_without_client_or_isolation_traits() -> TestResult {
+        assert!(matches!(
+            ShellAgentSession::start(AgentLoopConfig::new("qwen3-coder"), Vec::new()),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+
+        let mut config = AgentLoopConfig::new("qwen3-coder");
+        config.max_turns = Some(4);
+        config.steer_every_turns = None;
+        config.command_timeout_ms = Some(10_000);
+        config.max_command_output_bytes = Some(4_096);
+
+        let mut session = ShellAgentSession::start(
+            config,
+            vec![
+                ChatMessage::system("STATIC_SANS_IO_PREFIX"),
+                ChatMessage::user("Audit src/lib.rs."),
+            ],
+        )?;
+        assert!(matches!(
+            session.apply_tool_results(Vec::new()),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+        let AgentStep::CallLlm(req1) = session.next_step() else {
+            return Err("expected turn 1 CallLlm".into());
+        };
+        assert!(req1.enable_shell_tool);
+
+        session.apply_llm_response(test_chat_response(
+            "",
+            vec![
+                test_tool_call("call_1", "shell", "ls src"),
+                test_tool_call("call_2", "read_file", ""),
+            ],
+            (1000, 20, 800),
+        ))?;
+        let AgentStep::RunTools(calls) = session.next_step() else {
+            return Err("expected RunTools after turn 1".into());
+        };
+        assert_eq!(calls.len(), 1);
+        let first = calls.first().ok_or("missing validated tool call")?;
+        assert_eq!(first.id, "call_1");
+        assert_eq!(first.command.command, "ls src");
+        assert_eq!(first.command.timeout_ms, Some(10_000));
+        assert_eq!(first.command.max_output_bytes, Some(4_096));
+
+        session.apply_tool_results(vec![AgentToolResult {
+            tool_call_id: "call_1".to_owned(),
+            output: Ok(IsolatedOutput {
+                exit_code: 0,
+                stdout: "lib.rs\n".to_owned(),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            }),
+        }])?;
+        let AgentStep::CallLlm(req2) = session.next_step() else {
+            return Err("expected turn 2 CallLlm".into());
+        };
+        assert_eq!(
+            req2.messages.get(3).and_then(|m| m.tool_call_id.as_deref()),
+            Some("call_1")
+        );
+        assert_eq!(
+            req2.messages.get(4).and_then(|m| m.tool_call_id.as_deref()),
+            Some("call_2")
+        );
+        assert_eq!(
+            req2.messages.last().map(|m| m.content.as_str()),
+            Some(BUDGET_COUNTDOWN_PROMPT)
+        );
+
+        // Duplicate command resolves internally without emitting RunTools.
+        session.apply_llm_response(test_chat_response(
+            "",
+            vec![test_tool_call("call_dup", "shell", "ls src")],
+            (1100, 10, 950),
+        ))?;
+        let AgentStep::CallLlm(req3) = session.next_step() else {
+            return Err("expected turn 3 CallLlm after internal duplicate feedback".into());
+        };
+        assert_eq!(
+            req3.messages.last().map(|m| m.content.as_str()),
+            Some(DUPLICATE_COMMAND_FEEDBACK)
+        );
+
+        session.apply_llm_response(test_chat_response(
+            "{\"findings\":[]}",
+            Vec::new(),
+            (1200, 15, 1050),
+        ))?;
+        assert!(matches!(session.next_step(), AgentStep::Done(_)));
+        assert!(matches!(
+            session.apply_llm_response(test_chat_response("", Vec::new(), (0, 0, 0))),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+
+        let outcome = session.into_result()?;
+        assert_eq!(outcome.content, "{\"findings\":[]}");
+        assert_eq!(outcome.turns, 3);
+        assert_eq!(outcome.commands.len(), 1);
+        assert_eq!(outcome.total_usage.input_tokens, 3300);
+        assert_eq!(outcome.total_usage.output_tokens, 45);
+        assert_eq!(outcome.total_usage.cached_input_tokens, 2800);
+        assert_eq!(
+            outcome.messages.first().map(|m| m.content.as_str()),
+            Some("STATIC_SANS_IO_PREFIX")
+        );
         Ok(())
     }
 }

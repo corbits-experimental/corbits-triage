@@ -7,7 +7,10 @@ use std::path::Path;
 use semver::VersionReq;
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
-use triage_git::diff::{DiffFile, DiffLineKind, ParsedDiff, parse_unified_diff};
+#[cfg(feature = "native")]
+use triage_git::diff::parse_unified_diff;
+use triage_git::diff::{DiffFile, DiffLineKind, ParsedDiff};
+#[cfg(feature = "native")]
 use triage_git::git::{git_diff_bounded_paths, git_rev_parse};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
@@ -21,7 +24,9 @@ use triage_proto::stages::{GatherPlugin, RunMeta};
 pub const PLUGIN_ID: &str = "triage.dep_delta";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(feature = "native")]
 const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v1";
+#[cfg(feature = "native")]
 const MANIFEST_PATHSPECS: &[&str] = &[
     "*package.json",
     "*Cargo.toml",
@@ -143,43 +148,14 @@ impl DepDeltaGatherer {
     pub const fn max_changes(&self) -> Option<usize> {
         self.max_changes
     }
-}
 
-impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
-    fn id(&self) -> PluginId {
-        self.plugin_id.clone()
-    }
-    fn version(&self) -> PluginVersion {
-        self.version.clone()
-    }
-    fn declares(&self) -> Result<Vec<ArtifactDescriptor>, KeyError> {
-        Ok(vec![DepDeltaArtifact::descriptor()?])
-    }
-
-    fn cache_input_hash(&self, meta: &RunMeta<CodePrDomain>) -> Option<ContentHash> {
-        let base = git_rev_parse(&meta.review.repo_root, &meta.review.base_ref).ok()?;
-        let head = git_rev_parse(&meta.review.repo_root, &meta.review.head_ref).ok()?;
-        let lim = self
-            .max_changes
-            .map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
-        Some(ContentHash::from_parts(&[
-            CACHE_INPUT_DOMAIN,
-            base.as_bytes(),
-            head.as_bytes(),
-            lim.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice),
-        ]))
-    }
-
-    fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
-        let raw = git_diff_bounded_paths(
-            &meta.review.repo_root,
-            &meta.review.base_ref,
-            &meta.review.head_ref,
-            MANIFEST_PATHSPECS,
-            usize::MAX,
-        )
-        .map_err(|e| StageError::execution("gather", e.to_string()))?;
-        let mut changes = extract_dep_deltas(&parse_unified_diff(&raw));
+    /// Builds the [`ArtifactBatch`] for `diff` without invoking a local `git` subprocess.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if serializing [`DepDeltaArtifact`] fails.
+    pub fn gather_from_diff(&self, diff: &ParsedDiff) -> Result<ArtifactBatch, StageError> {
+        let mut changes = extract_dep_deltas(diff);
         if let Some(limit) = self.max_changes {
             changes.truncate(limit);
         }
@@ -194,6 +170,63 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
             )?;
         }
         Ok(builder.finish())
+    }
+}
+
+impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
+    fn id(&self) -> PluginId {
+        self.plugin_id.clone()
+    }
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+    fn declares(&self) -> Result<Vec<ArtifactDescriptor>, KeyError> {
+        Ok(vec![DepDeltaArtifact::descriptor()?])
+    }
+
+    fn cache_input_hash(&self, meta: &RunMeta<CodePrDomain>) -> Option<ContentHash> {
+        #[cfg(feature = "native")]
+        {
+            let base = git_rev_parse(&meta.review.repo_root, &meta.review.base_ref).ok()?;
+            let head = git_rev_parse(&meta.review.repo_root, &meta.review.head_ref).ok()?;
+            let lim = self
+                .max_changes
+                .map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
+            Some(ContentHash::from_parts(&[
+                CACHE_INPUT_DOMAIN,
+                base.as_bytes(),
+                head.as_bytes(),
+                lim.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice),
+            ]))
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+
+    fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
+        #[cfg(feature = "native")]
+        {
+            let raw = git_diff_bounded_paths(
+                &meta.review.repo_root,
+                &meta.review.base_ref,
+                &meta.review.head_ref,
+                MANIFEST_PATHSPECS,
+                usize::MAX,
+            )
+            .map_err(|e| StageError::execution("gather", e.to_string()))?;
+            self.gather_from_diff(&parse_unified_diff(&raw))
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = meta;
+            Err(StageError::execution(
+                "gather",
+                "DepDeltaGatherer::gather requires the 'native' feature; use gather_from_diff on wasm32",
+            ))
+        }
     }
 }
 

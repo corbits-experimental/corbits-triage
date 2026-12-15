@@ -13,7 +13,10 @@ pub mod keys;
 pub mod stages;
 
 pub use artifact::ContextSection;
-pub use engine::PluginPack;
+pub use engine::{
+    AnalyzeTask, AnalyzeTaskOutput, GatherTask, GatherTaskOutput, PluginPack, ReviewSession,
+    ReviewStep,
+};
 pub use isolation::{
     Access, AccessDecision, AllowAllAccess, Isolation, IsolationPolicy, NetworkPolicy,
 };

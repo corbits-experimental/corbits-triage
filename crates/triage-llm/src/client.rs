@@ -3,33 +3,48 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::io::{self, BufRead as _, Read as _};
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "native")]
 use std::thread;
+#[cfg(feature = "native")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "native")]
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem};
 
 use crate::error::LlmError;
+#[cfg(feature = "native")]
 use crate::json::{
     EMPTY_SSE_STREAM_ERROR, SseStreamDecoder, decode_chat_response, encode_chat_request,
     is_empty_sse_stream_error,
 };
 
 /// Default TCP/TLS connect timeout in seconds for [`OpenAiCompatClient`].
+#[cfg(feature = "native")]
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 /// Default maximum response payload size in bytes (4 MiB) for [`OpenAiCompatClient`].
+#[cfg(feature = "native")]
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum number of bounded retries on transient transport or HTTP errors.
+#[cfg(feature = "native")]
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
 /// Default request timeout in seconds for [`OpenAiCompatClient`].
+#[cfg(feature = "native")]
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
+#[cfg(feature = "native")]
 const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "native")]
 const MAX_EMPTY_SSE_RETRIES: u32 = 1;
+#[cfg(feature = "native")]
 const MAX_ERROR_PREVIEW_BYTES: usize = 16 * 1024;
+#[cfg(feature = "native")]
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TEMPERATURE_MILLI: u16 = 2_000;
 pub(crate) const SHELL_TOOL_NAME: &str = "shell";
@@ -306,6 +321,7 @@ impl LlmClient for MockLlmClient {
 }
 
 /// Live synchronous OpenAI-compatible `/v1/chat/completions` client backed by `ureq`.
+#[cfg(feature = "native")]
 pub struct OpenAiCompatClient {
     endpoint_url: String,
     api_key: Option<String>,
@@ -318,6 +334,7 @@ pub struct OpenAiCompatClient {
     agent: ureq::Agent,
 }
 
+#[cfg(feature = "native")]
 impl fmt::Debug for OpenAiCompatClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiCompatClient")
@@ -332,6 +349,7 @@ impl fmt::Debug for OpenAiCompatClient {
     }
 }
 
+#[cfg(feature = "native")]
 impl OpenAiCompatClient {
     /// Creates an [`OpenAiCompatClient`] after validating `base_url` and `api_key`.
     ///
@@ -541,6 +559,7 @@ impl OpenAiCompatClient {
     }
 }
 
+#[cfg(feature = "native")]
 impl LlmClient for OpenAiCompatClient {
     fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
         request.validate()?;
@@ -549,6 +568,7 @@ impl LlmClient for OpenAiCompatClient {
     }
 }
 
+#[cfg(feature = "native")]
 fn build_agent(
     endpoint_url: &str,
     timeout_secs: u64,
@@ -574,14 +594,17 @@ fn build_agent(
     builder.build().into()
 }
 
+#[cfg(feature = "native")]
 struct AttemptError(LlmError, Option<u32>);
 
+#[cfg(feature = "native")]
 impl AttemptError {
     const fn fatal(error: LlmError) -> Self {
         Self(error, Some(0))
     }
 }
 
+#[cfg(feature = "native")]
 fn classify_sse_decode_error(err: LlmError) -> AttemptError {
     let limit = if is_empty_sse_stream_error(&err) {
         MAX_EMPTY_SSE_RETRIES
@@ -591,10 +614,12 @@ fn classify_sse_decode_error(err: LlmError) -> AttemptError {
     AttemptError(err, Some(limit))
 }
 
+#[cfg(feature = "native")]
 fn finish_sse_decoder(decoder: SseStreamDecoder) -> Result<ChatResponse, AttemptError> {
     decoder.finish().map_err(classify_sse_decode_error)
 }
 
+#[cfg(feature = "native")]
 fn retry_with_backoff<F, S>(
     max_retries: u32,
     mut attempt_fn: F,
@@ -621,10 +646,12 @@ where
     }
 }
 
+#[cfg(feature = "native")]
 const fn is_retryable_http_status(status: u16) -> bool {
     matches!(status, 429 | 500..=599)
 }
 
+#[cfg(feature = "native")]
 fn is_retryable_transport_error(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::Timeout(_) | ureq::Error::BodyStalled => true,
@@ -642,10 +669,12 @@ fn is_retryable_transport_error(err: &ureq::Error) -> bool {
     }
 }
 
+#[cfg(feature = "native")]
 const fn retry_backoff_duration(retry_attempt: u32) -> Duration {
     Duration::from_secs(if retry_attempt == 0 { 1 } else { 3 })
 }
 
+#[cfg(feature = "native")]
 fn invalid_endpoint(raw: &str, reason: &'static str) -> LlmError {
     let (scheme, rest) = raw
         .split_once("://")
@@ -664,6 +693,7 @@ fn invalid_endpoint(raw: &str, reason: &'static str) -> LlmError {
     LlmError::invalid_endpoint(&redacted, reason)
 }
 
+#[cfg(feature = "native")]
 fn validate_and_normalize_base_url(raw: &str) -> Result<String, LlmError> {
     let err = |reason: &'static str| Err(invalid_endpoint(raw, reason));
     if raw.is_empty() {
@@ -738,6 +768,7 @@ fn validate_and_normalize_base_url(raw: &str) -> Result<String, LlmError> {
     }
 }
 
+#[cfg(feature = "native")]
 fn validate_ca_cert_path(path: &Path) -> Result<(), LlmError> {
     let bad = |msg: String| Err(LlmError::invalid_request(msg));
     let Some(raw) = path.to_str() else {
@@ -761,6 +792,7 @@ fn validate_ca_cert_path(path: &Path) -> Result<(), LlmError> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, LlmError> {
     validate_ca_cert_path(path)?;
     let file = fs::File::open(path).map_err(|e| {
@@ -797,12 +829,14 @@ fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, LlmError> {
     Ok(certs)
 }
 
+#[cfg(feature = "native")]
 enum SseReadOutcome {
     Completed(SseStreamDecoder),
     DecoderError(LlmError),
     DeadlineExceeded { reasoning_only: bool },
 }
 
+#[cfg(feature = "native")]
 fn read_capped<R: io::Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
     let cap = u64::try_from(limit).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
@@ -810,6 +844,7 @@ fn read_capped<R: io::Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[cfg(feature = "native")]
 fn read_bounded<R: io::Read>(reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut buf = Vec::new();
@@ -818,6 +853,7 @@ fn read_bounded<R: io::Read>(reader: R, limit: usize) -> io::Result<(Vec<u8>, bo
     Ok((buf, exceeded))
 }
 
+#[cfg(feature = "native")]
 fn read_sse_stream_bounded<R: io::Read>(
     reader: R,
     max_payload_bytes: usize,
@@ -878,17 +914,23 @@ fn read_sse_stream_bounded<R: io::Read>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native")]
     use std::io::Write as _;
+    #[cfg(feature = "native")]
     use std::net::{TcpListener, TcpStream};
+    #[cfg(feature = "native")]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "native")]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    #[cfg(feature = "native")]
     static TEST_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(feature = "native")]
     const TEST_SELF_SIGNED_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBJzCB2qADAgECAhRqKeDcVCxmEpJ7kWzNa8AX+MVnUDAFBgMrZXAwGjEYMBYG
@@ -901,8 +943,10 @@ LP0ZSu7s4eJwhQA=
 -----END CERTIFICATE-----
 ";
 
+    #[cfg(feature = "native")]
     struct TempFileGuard(PathBuf);
 
+    #[cfg(feature = "native")]
     impl TempFileGuard {
         fn write(bytes: &[u8]) -> io::Result<Self> {
             let pid = std::process::id();
@@ -917,12 +961,14 @@ LP0ZSu7s4eJwhQA=
         }
     }
 
+    #[cfg(feature = "native")]
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
     }
 
+    #[cfg(feature = "native")]
     fn read_http_request(stream: &mut TcpStream) -> io::Result<String> {
         let mut reader = io::BufReader::new(stream);
         let mut raw = Vec::new();
@@ -951,6 +997,7 @@ LP0ZSu7s4eJwhQA=
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
+    #[cfg(feature = "native")]
     fn spawn_scripted_http_server(
         responses: Vec<String>,
     ) -> io::Result<(String, thread::JoinHandle<io::Result<Vec<String>>>)> {
@@ -969,6 +1016,7 @@ LP0ZSu7s4eJwhQA=
         Ok((format!("http://{addr}/v1"), handle))
     }
 
+    #[cfg(feature = "native")]
     fn http_response(status_line: &str, content_type: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -976,6 +1024,7 @@ LP0ZSu7s4eJwhQA=
         )
     }
 
+    #[cfg(feature = "native")]
     fn sample_request() -> ChatRequest {
         ChatRequest {
             model: "qwen4-35b-a3b".to_owned(),
@@ -1049,6 +1098,7 @@ LP0ZSu7s4eJwhQA=
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn openai_compat_url_validation_accepts_https_and_explicit_loopback() -> TestResult {
         let cases = [
@@ -1080,6 +1130,7 @@ LP0ZSu7s4eJwhQA=
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn openai_compat_url_validation_rejects_unsafe_urls() {
         let rejected = [
@@ -1109,6 +1160,7 @@ LP0ZSu7s4eJwhQA=
         }
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn rejected_userinfo_url_is_redacted_in_display_and_debug() -> TestResult {
         let cases = [
@@ -1135,6 +1187,7 @@ LP0ZSu7s4eJwhQA=
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn openai_compat_debug_redacts_api_key_and_validates_request() -> TestResult {
         let secret = "sk-super-secret-key-12345";
@@ -1211,6 +1264,7 @@ LP0ZSu7s4eJwhQA=
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn ca_cert_validates_https_path_and_pem_contents() -> TestResult {
         let valid_pem = TempFileGuard::write(TEST_SELF_SIGNED_PEM.as_bytes())?;
@@ -1252,6 +1306,7 @@ LP0ZSu7s4eJwhQA=
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn retryability_classification_retries_only_transient_transport_and_http_errors() {
         for status in [429, 500, 502, 503, 504] {
@@ -1280,6 +1335,7 @@ LP0ZSu7s4eJwhQA=
         assert_eq!(retry_backoff_duration(2), Duration::from_secs(3));
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn empty_reasoning_only_sse_stream_is_retried_and_recovers() -> TestResult {
         let reasoning_only_sse = "\
@@ -1368,6 +1424,7 @@ data: [DONE]
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn loopback_streaming_sse_delivers_content_tool_calls_headers_and_usage() -> TestResult {
         let sse_body = "\
@@ -1416,6 +1473,7 @@ data: [DONE]\n";
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn loopback_non_streaming_response_and_response_limit_enforcement() -> TestResult {
         let ok_json = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"buffered-ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}";
@@ -1455,6 +1513,7 @@ data: [DONE]\n";
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn loopback_retries_on_503_and_empty_sse_and_bounds_error_body() -> TestResult {
         let valid_sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\ndata: [DONE]\n";

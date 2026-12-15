@@ -6,11 +6,15 @@ rust-version.workspace = true
 readme.workspace = true
 description = "L2 multi-lens code review analyzers, skeptic verifier, and brief synthesizer for Triage"
 
+[features]
+default = ["native"]
+native = ["triage-git/native"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-triage-git = { path = "../triage-git" }
-triage-llm = { path = "../triage-llm" }
+triage-git = { path = "../triage-git", default-features = false }
+triage-llm = { path = "../triage-llm", default-features = false }
 triage-proto = { path = "../triage-proto" }
 
 [dev-dependencies]

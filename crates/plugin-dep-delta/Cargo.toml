@@ -6,12 +6,16 @@ rust-version.workspace = true
 readme.workspace = true
 description = "L2 dependency manifest delta gather plugin for Triage"
 
+[features]
+default = ["native"]
+native = ["triage-git/native"]
+
 [dependencies]
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-triage-git = { path = "../triage-git" }
+triage-git = { path = "../triage-git", default-features = false }
 triage-proto = { path = "../triage-proto" }
 
 [lints]
