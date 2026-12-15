@@ -69,6 +69,39 @@ impl_artifact_spec!(
     Audience::Renderable
 );
 
+/// Compact commit summary inside [`LineageArtifact`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageCommit {
+    pub short_sha: String,
+    pub subject: String,
+}
+
+/// Lean git commit and stack lineage artifact (`triage.git/git.lineage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageArtifact {
+    pub default_branch: Option<String>,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub merge_base_sha: String,
+    pub behind_base_count: usize,
+    pub own_commit_count: usize,
+    pub own_commits: Vec<LineageCommit>,
+    pub is_stacked: bool,
+    pub stack_merge_base_sha: Option<String>,
+    pub stack_commit_count: usize,
+    pub stack_commits: Vec<LineageCommit>,
+    pub stack_changed_file_count: usize,
+    pub stack_changed_files: Vec<String>,
+}
+impl_artifact_spec!(
+    LineageArtifact,
+    "triage.git",
+    "git.lineage",
+    "triage.git.lineage.v1",
+    Audience::Lean
+);
+
 /// Full-audience linked-documents bundle artifact (`triage.docs/context`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocsBundleArtifact {

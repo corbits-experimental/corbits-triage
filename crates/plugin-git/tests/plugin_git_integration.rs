@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use plugin_git::{
     GitContextGatherPlugin, GitGatherConfig, GitPluginPack, build_mermaid_flowchart,
@@ -10,12 +11,14 @@ use plugin_git::{
 };
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{
-    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact,
+    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact, LineageArtifact,
 };
 use triage_git::diff::FileStatus;
 use triage_git::domain::{LinkedDoc, PrEvent, PrReviewContext, PrTrigger};
 use triage_git::git::{git_diff_parsed, git_rev_parse};
-use triage_proto::artifact::{ArtifactReader, ArtifactSpec, ContextScope, StoreError};
+use triage_proto::artifact::{
+    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection, StoreError,
+};
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
 use triage_proto::engine::TriageEngine;
@@ -325,6 +328,7 @@ fn engine_gather_emits_three_artifacts_and_enforces_audience() -> TestResult {
             "triage.git/diff",
             "triage.git/changed-files",
             "triage.git/flowchart",
+            "triage.git/git.lineage",
         ])
     );
 
@@ -455,4 +459,214 @@ fn mermaid_sanitization_strips_backslash_hash_controls_and_empty_labels() {
     assert!(chart.mermaid.contains("subgraph g0[\"unnamed\"]"));
     assert!(chart.mermaid.contains("n0[\"unnamed (+3/-1)\"]"));
     assert!(chart.mermaid.contains("dirquot;/file (+2/-0)"));
+}
+
+type CapturedLineage = Arc<Mutex<Option<(LineageArtifact, Vec<ContextSection>)>>>;
+
+struct LineageProbeAnalyzer {
+    id: PluginId,
+    version: PluginVersion,
+    captured: CapturedLineage,
+}
+
+impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::LeanOnly
+    }
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![LineageArtifact::key()?])
+    }
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let lineage = artifacts.get_required::<LineageArtifact>()?.payload;
+        let sections = artifacts.context_sections_for(Audience::Lean);
+        let mut slot = self
+            .captured
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "lineage probe lock poisoned"))?;
+        *slot = Some((lineage, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+}
+
+fn setup_stacked_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 1 }\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "chore: initial main"])?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/parent"])?;
+    fs::write(
+        repo.join("src/parent_contract.rs"),
+        "pub struct Token(pub u64);\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: add parent contract"])?;
+    fs::write(repo.join("src/shared.rs"), "pub const VERSION: u32 = 2;\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: add shared version"])?;
+    let parent_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/child"])?;
+    fs::write(
+        repo.join("src/child_feature.rs"),
+        "pub fn use_token() -> u64 { 42 }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: wire child feature"])?;
+    fs::write(
+        repo.join("src/child_feature.rs"),
+        "pub fn use_token() -> u64 { 99 }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "fix: child return value"])?;
+    let child_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Advance main after the stack branched to verify merge-base and behind-base counts.
+    run_git(repo, &["checkout", "-q", "main"])?;
+    fs::write(repo.join("README.md"), "# Main\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "docs: update main readme"])?;
+
+    Ok((parent_sha, child_sha))
+}
+
+fn gather_lineage_via_engine(
+    repo: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<(LineageArtifact, ContextSection), Box<dyn std::error::Error>> {
+    let captured: CapturedLineage = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(GitPluginPack::new())?;
+    engine.add_analyzer(LineageProbeAnalyzer {
+        id: PluginId::parse("test.lineage-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured),
+    });
+
+    let trigger = make_pr_trigger("run-lineage", repo, base_ref, head_ref, "")?;
+    let _report = engine.handle_trigger(trigger, &Policy::<CodePrDomain>::new(GateMode::Active))?;
+    let (lineage, sections) = captured
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or("probe analyzer did not capture lineage")?;
+    let section = sections
+        .into_iter()
+        .find(|s| s.heading == "Git & Stack Lineage")
+        .ok_or("missing Git & Stack Lineage section")?;
+    Ok((lineage, section))
+}
+
+#[test]
+fn stacked_pr_detects_foundation_commits_files_and_emits_lean_lineage_section() -> TestResult {
+    let tmp = TempDir::new("plugin-git-stacked")?;
+    let (parent_sha, child_sha) = setup_stacked_repo(tmp.path())?;
+
+    for (base, head) in [
+        ("feat/parent", "feat/child"),
+        (parent_sha.as_str(), child_sha.as_str()),
+    ] {
+        let (lineage, section) = gather_lineage_via_engine(tmp.path(), base, head)?;
+        assert!(lineage.is_stacked);
+        assert_eq!(lineage.default_branch.as_deref(), Some("main"));
+        assert_eq!(lineage.own_commit_count, 2);
+        assert_eq!(lineage.stack_commit_count, 2);
+        assert_eq!(lineage.stack_changed_file_count, 2);
+        assert_eq!(
+            lineage.stack_changed_files,
+            vec!["src/parent_contract.rs", "src/shared.rs"]
+        );
+        let own_subjects: Vec<&str> = lineage
+            .own_commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect();
+        assert_eq!(
+            own_subjects,
+            vec!["fix: child return value", "feat: wire child feature"]
+        );
+        let stack_subjects: Vec<&str> = lineage
+            .stack_commits
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect();
+        assert_eq!(
+            stack_subjects,
+            vec!["feat: add shared version", "feat: add parent contract"]
+        );
+
+        assert!(section.body.contains("Judge this PR only on"));
+        assert!(section.body.contains("(2 commits)"));
+        assert!(section.body.contains(
+            "The 2 foundation commits and files below belong to parent PRs in the stack"
+        ));
+        assert!(
+            section
+                .body
+                .contains("never report foundation changes as this PR's bugs")
+        );
+        assert!(section.body.contains("feat: wire child feature"));
+        assert!(section.body.contains("feat: add parent contract"));
+        assert!(
+            section
+                .body
+                .contains("Foundation files (2): src/parent_contract.rs, src/shared.rs")
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn non_stacked_pr_emits_own_commits_without_foundation_stack() -> TestResult {
+    let tmp = TempDir::new("plugin-git-non-stacked")?;
+    let (_parent_sha, _child_sha) = setup_stacked_repo(tmp.path())?;
+
+    let (lineage, section) = gather_lineage_via_engine(tmp.path(), "main", "feat/parent")?;
+    assert!(!lineage.is_stacked);
+    assert_eq!(lineage.default_branch.as_deref(), Some("main"));
+    assert_eq!(lineage.behind_base_count, 1);
+    assert_eq!(lineage.own_commit_count, 2);
+    assert_eq!(lineage.stack_commit_count, 0);
+    assert_eq!(lineage.stack_commits, Vec::new());
+    assert_eq!(lineage.stack_changed_files, Vec::<String>::new());
+
+    assert!(section.body.contains("Judge this PR only on"));
+    assert!(
+        section
+            .body
+            .contains("1 commit landed on `main` after the split")
+    );
+    assert!(section.body.contains("feat: add parent contract"));
+    assert!(section.body.contains("feat: add shared version"));
+    assert!(!section.body.contains("foundation"));
+    assert!(!section.body.contains("parent PRs in the stack"));
+
+    Ok(())
 }

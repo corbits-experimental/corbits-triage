@@ -446,10 +446,162 @@ pub fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, GitError> {
     validate_git_ref(rev)?;
     let out = run_git_bounded(
         repo_root,
-        &["rev-parse", "--verify", rev],
+        &["rev-parse", "--verify", "--end-of-options", rev],
         GitRunOptions::strict(4096),
     )?;
     Ok(out.trim().to_owned())
+}
+
+/// Resolves the common ancestor of `rev_a` and `rev_b` via `git merge-base`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if either ref fails validation or no merge base exists.
+pub fn git_merge_base(repo_root: &Path, rev_a: &str, rev_b: &str) -> Result<String, GitError> {
+    validate_git_ref(rev_a)?;
+    validate_git_ref(rev_b)?;
+    let out = run_git_bounded(
+        repo_root,
+        &["merge-base", "--end-of-options", rev_a, rev_b],
+        GitRunOptions::strict(4096),
+    )?;
+    Ok(out.trim().to_owned())
+}
+
+/// Counts commits reachable from `to_ref` and not from `from_ref`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if either ref fails validation, git fails, or output is not a count.
+pub fn git_rev_list_count(
+    repo_root: &Path,
+    from_ref: &str,
+    to_ref: &str,
+) -> Result<usize, GitError> {
+    validate_git_ref(from_ref)?;
+    validate_git_ref(to_ref)?;
+    let range = format!("{from_ref}..{to_ref}");
+    let out = run_git_bounded(
+        repo_root,
+        &["rev-list", "--count", "--end-of-options", &range, "--"],
+        GitRunOptions::strict(4096),
+    )?;
+    out.trim()
+        .parse::<usize>()
+        .map_err(|_| GitError::CommandFailed {
+            command: format!("rev-list --count {range}"),
+            exit_code: Some(0),
+            stderr: format!("invalid commit count '{}'", out.trim()),
+        })
+}
+
+/// Lists up to `max_count` commits in `from_ref..to_ref` as `(short_sha, subject)` pairs.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if either ref fails validation or `git log` fails.
+pub fn git_log_oneline(
+    repo_root: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    max_count: usize,
+) -> Result<Vec<(String, String)>, GitError> {
+    validate_git_ref(from_ref)?;
+    validate_git_ref(to_ref)?;
+    if max_count == 0 {
+        return Ok(Vec::new());
+    }
+    let max_arg = format!("--max-count={max_count}");
+    let range = format!("{from_ref}..{to_ref}");
+    let out = run_git_bounded(
+        repo_root,
+        &[
+            "log",
+            "--format=%h%x09%s",
+            &max_arg,
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+        GitRunOptions::strict(256 * 1024),
+    )?;
+    Ok(out
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split_once('\t').map_or_else(
+                || (line.trim().to_owned(), String::new()),
+                |(sha, subject)| (sha.trim().to_owned(), subject.trim().to_owned()),
+            )
+        })
+        .collect())
+}
+
+/// Lists sorted changed file paths across `from_ref..to_ref` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if either ref fails validation, git fails, or output exceeds `max_bytes`.
+pub fn git_diff_range_name_only(
+    repo_root: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    max_bytes: usize,
+) -> Result<Vec<String>, GitError> {
+    validate_git_ref(from_ref)?;
+    validate_git_ref(to_ref)?;
+    let range = format!("{from_ref}..{to_ref}");
+    let out = run_git_bounded(
+        repo_root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+        GitRunOptions::strict(max_bytes),
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// Detects the repository's default branch locally without network calls.
+///
+/// Returns `(display_name, resolvable_ref)`, checking `refs/remotes/origin/HEAD`
+/// first (stripped of `origin/`), then falling back to local `main` and `master`.
+#[must_use]
+pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
+    if let Ok(sym) = run_git_bounded(
+        repo_root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        GitRunOptions::strict(4096),
+    ) {
+        let sym = sym.trim();
+        let short = sym.strip_prefix("origin/").unwrap_or(sym);
+        if !short.is_empty() {
+            if git_rev_parse(repo_root, short).is_ok() {
+                return Some((short.to_owned(), short.to_owned()));
+            }
+            if sym != short && git_rev_parse(repo_root, sym).is_ok() {
+                return Some((short.to_owned(), sym.to_owned()));
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        if git_rev_parse(repo_root, candidate).is_ok() {
+            return Some((candidate.to_owned(), candidate.to_owned()));
+        }
+    }
+    None
 }
 
 /// Reads a 1-based line-numbered excerpt covering `anchor.start_line - radius` through

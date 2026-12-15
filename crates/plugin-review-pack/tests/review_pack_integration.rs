@@ -1657,7 +1657,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
 
     // LeanOnly automatically gets Lean sections in sorted key order, never Full sections.
     assert!(lean.contains("## Workspace Resource Map"));
-    assert!(lean.contains("Unified Diff, Dependency Deltas, Code Graph\n"));
+    assert!(lean.contains("Unified Diff, Dependency Deltas, Code Graph, Git & Stack Lineage\n"));
     assert!(!lean.contains("Empty Section"));
     assert!(lean.contains("## Dependency Deltas\n| cargo | serde | 1.0 |"));
     assert!(lean.contains("## Code Graph\nLanguages loaded: rust"));
