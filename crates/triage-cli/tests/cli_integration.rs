@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plugin_review_pack::response::{
-    StructuredAnalyzerResponse, StructuredFinding, encode_analyzer_response,
+    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, encode_analyzer_response,
 };
 use serde_json::json;
 use triage_cli::{
@@ -17,7 +17,7 @@ use triage_cli::{
 };
 use triage_git::diff::{DiffLineKind, ParsedDiff};
 use triage_git::domain::{
-    CodeAnchor, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
+    CodeAnchor, CodeFix, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
 };
 use triage_git::git::git_diff_parsed;
 use triage_llm::ReasoningEffort;
@@ -68,11 +68,18 @@ impl ScriptedTestClient {
                     .to_owned(),
                 severity: PrSeverity::Medium,
                 confidence_bps: 8_500,
-                anchor,
+                anchor: anchor.clone(),
                 evidence,
-                fixes: Vec::new(),
+                fixes: vec![CodeFix {
+                    description: "Return default 30 seconds instead of 0.".to_owned(),
+                    replacement: "return 30;".to_owned(),
+                }],
             }],
-            ruled_out: Vec::new(),
+            ruled_out: vec![StructuredRuledOut {
+                rule: "checked-non-empty".to_owned(),
+                anchor,
+                reason: "Non-empty inputs parse with a bounded default.".to_owned(),
+            }],
             notes: vec!["test logic pass".to_owned()],
         };
         Self {
@@ -88,7 +95,7 @@ impl LlmClient for ScriptedTestClient {
         let system = request.messages.first().map_or("", |m| m.content.as_str());
         let user = request.messages.get(1).map_or("", |m| m.content.as_str());
 
-        if system.starts_with("You are the Triage Skeptic Verifier.") {
+        if user.contains("### Skeptic Verifier Task") {
             let verdicts: Vec<_> = user
                 .lines()
                 .filter_map(|line| line.strip_prefix("- id: "))
@@ -324,6 +331,11 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
             .contains("triage.review.logic/test-edge-case")
     );
     assert!(output.rendered.contains("src/config.rs"));
+    assert!(
+        output
+            .rendered
+            .contains("- Verification: verified (1 kept, 0 dismissed)")
+    );
     assert!(output.rendered.contains("Wall-clock duration:"));
     assert!(output.rendered.contains("Executed commands: 0"));
     assert_eq!(output.executed_commands, 0);
@@ -399,6 +411,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     for (ptr, expected) in [
         ("/outcome", "AuthorFix"),
         ("/verification_status", "verified"),
+        ("/verification/status", "verified"),
         ("/findings/0/rule", "triage.review.logic/test-edge-case"),
         ("/findings/0/plugin", "triage.review.logic"),
         ("/findings/0/severity", "medium"),
@@ -411,6 +424,18 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
             "Test logic analyzer flagged the changed hunk for verification.",
         ),
         ("/findings/0/path", "src/config.rs"),
+        (
+            "/findings/0/fixes/0/description",
+            "Return default 30 seconds instead of 0.",
+        ),
+        ("/findings/0/fixes/0/replacement", "return 30;"),
+        ("/ruled_out/0/plugin", "triage.review.logic"),
+        ("/ruled_out/0/rule", "triage.review.logic/checked-non-empty"),
+        ("/ruled_out/0/path", "src/config.rs"),
+        (
+            "/ruled_out/0/reason",
+            "Non-empty inputs parse with a bounded default.",
+        ),
     ] {
         assert_eq!(v.pointer(ptr).and_then(Value::as_str), Some(expected));
     }
@@ -418,6 +443,49 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     assert!(
         v.pointer("/verification_reason")
             .is_some_and(Value::is_null)
+    );
+    assert_eq!(
+        v.pointer("/verification/kept").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        v.pointer("/verification/dismissed").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        v.pointer("/verification/raw_count").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert!(
+        v.pointer("/verification/reason")
+            .is_some_and(Value::is_null)
+    );
+    assert_eq!(
+        v.pointer("/findings/0/confidence_bps")
+            .and_then(Value::as_u64),
+        Some(8_500)
+    );
+    assert_json_telemetry_fields(&v);
+    Ok(())
+}
+
+fn assert_json_telemetry_fields(v: &serde_json::Value) {
+    use serde_json::Value;
+
+    assert_eq!(
+        v.pointer("/per_analyzer")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(7)
+    );
+    assert!(
+        v.pointer("/per_analyzer")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|entry| {
+                entry.get("plugin").and_then(Value::as_str) == Some("triage.review.logic")
+                    && entry.get("findings_count").and_then(Value::as_u64) == Some(1)
+                    && entry.get("ruled_out_count").and_then(Value::as_u64) == Some(1)
+            }))
     );
     assert!(v.pointer("/route_to_person").is_some_and(Value::is_null));
     assert_eq!(
@@ -478,7 +546,6 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     ] {
         assert!(v.pointer(ptr).and_then(Value::as_u64).is_some());
     }
-    Ok(())
 }
 
 #[test]

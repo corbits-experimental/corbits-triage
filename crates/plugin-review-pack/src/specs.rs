@@ -1,17 +1,20 @@
-//! Declarative analyzer specifications, security path matching, and the 5 default review lenses.
+//! Declarative analyzer specifications, security path matching, and the 7 default review lenses.
 
 use std::path::Path;
 
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
+use triage_git::domain::PrSeverity;
 use triage_llm::client::ReasoningEffort;
 use triage_proto::artifact::{ArtifactSpec, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
 
-pub const PLUGIN_ID_INTENT: &str = "triage.review.intent";
 pub const PLUGIN_ID_ARCHITECTURE: &str = "triage.review.architecture";
-pub const PLUGIN_ID_LOGIC: &str = "triage.review.logic";
+pub const PLUGIN_ID_BUSYWORK: &str = "triage.review.busywork";
 pub const PLUGIN_ID_CONTRACTS: &str = "triage.review.contracts";
+pub const PLUGIN_ID_INTENT: &str = "triage.review.intent";
+pub const PLUGIN_ID_LOGIC: &str = "triage.review.logic";
 pub const PLUGIN_ID_SECURITY: &str = "triage.review.security";
+pub const PLUGIN_ID_SIMPLICITY: &str = "triage.review.simplicity";
 
 const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors credential \
     credentials crypt crypto csp csrf env iam jwt migration migrations oauth oauth2 oidc perm \
@@ -21,8 +24,8 @@ const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors c
 const INTENT_INSTRUCTIONS: &str = "\
 ### Intent, Necessity & Scope
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Verify that the implementation satisfies every stated requirement and explicit constraint in the pull request and linked specs.
-2. Inspect full changed files, callers, and `git log` history in the workspace when needed to confirm concrete intent gaps, broken user-facing behavior, or undeclared behavioral shifts.
+1. Verify that the implementation satisfies every stated requirement, explicit constraint, and negative or invariance claim in the pull request and linked specs (for example, claims that an existing deployment, API, or behavior is unchanged).
+2. Inspect full changed files, callers, configs, and `git log` history in the workspace when needed to confirm concrete intent gaps, broken user-facing behavior, undeclared behavioral shifts, or forced environment/config overrides that mutate shared state or defaults.
 3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral or requirement defects.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
@@ -53,10 +56,26 @@ Review changed code for concrete cross-file contract, state-transition, and conc
 const SECURITY_INSTRUCTIONS: &str = "\
 ### Systems & Security Audit
 Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities:
-1. Verify authentication, authorization, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
+1. Verify effective authentication, authorization, auth-mode reachability before versus after the diff, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
 2. Verify protections against SQL, command, template, and header injection, XSS, CSRF, SSRF, path traversal, and unsafe deserialization.
-3. Verify secret handling, cryptography, constant-time secret comparisons, sandbox boundaries, and CI or deployment workflow safety.
+3. Verify secret handling, cryptography, constant-time secret comparisons, sandbox boundaries, repo-wide lint or architecture boundary exemptions, and CI or deployment workflow safety.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const SIMPLICITY_INSTRUCTIONS: &str = "\
+### Simplicity & Deletion Discipline
+Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
+1. Inspect sibling modules and existing helpers to identify parallel wrappers or reimplementations duplicating existing repository primitives or upstream library APIs.
+2. Flag speculative single-caller abstractions, unnecessary indirection layers, and compatibility shims that add complexity without a real second caller or contract requirement.
+3. Flag dead code, obsolete helpers, or superseded paths left behind instead of being deleted when a replacement path is introduced.
+4. Report only concrete simplification burdens backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+
+const BUSYWORK_INSTRUCTIONS: &str = "\
+### Busywork & Maintenance Drag
+Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
+1. Flag unrequested helper scripts, speculative configuration knobs, or feature flags that no requirement or caller asks for.
+2. Flag defensive boilerplate around impossible states already prevented by types, schemas, or upstream invariants.
+3. Flag ceremonial documentation, internal memos, redundant comments restating obvious code, and non-load-bearing test scaffolding that does not protect real behavior.
+4. Report only concrete maintenance drag backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 /// Declarative specification parameterizing a [`crate::ShellAgentAnalyzer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +86,8 @@ pub struct AnalyzerSpec {
     pub instructions: &'static str,
     pub requires: Vec<ArtifactKey>,
     pub only_when_security_paths: bool,
+    pub max_turns: Option<usize>,
+    pub max_severity: Option<PrSeverity>,
 }
 
 impl AnalyzerSpec {
@@ -74,9 +95,9 @@ impl AnalyzerSpec {
     #[must_use]
     pub fn adaptive_reasoning_effort(&self) -> (ReasoningEffort, Option<ReasoningEffort>) {
         if self.only_when_security_paths || self.plugin_id == PLUGIN_ID_SECURITY {
-            (ReasoningEffort::High, Some(ReasoningEffort::Low))
+            (ReasoningEffort::High, Some(ReasoningEffort::Medium))
         } else {
-            (ReasoningEffort::Medium, Some(ReasoningEffort::Low))
+            (ReasoningEffort::Medium, None)
         }
     }
 }
@@ -110,7 +131,7 @@ pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
     })
 }
 
-/// Returns the 5 default review analyzer specifications.
+/// Returns the 7 default review analyzer specifications.
 ///
 /// # Errors
 /// Returns [`KeyError`] if any static artifact key fails validation.
@@ -124,6 +145,8 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: INTENT_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            max_turns: None,
+            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_ARCHITECTURE,
@@ -132,6 +155,8 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: ARCHITECTURE_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            max_turns: None,
+            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_LOGIC,
@@ -140,6 +165,8 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: LOGIC_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            max_turns: None,
+            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_CONTRACTS,
@@ -148,14 +175,38 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: CONTRACTS_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            max_turns: None,
+            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_SECURITY,
             name: "Systems & Security Audit",
             scope: ContextScope::LeanOnly,
             instructions: SECURITY_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone()],
+            only_when_security_paths: false,
+            max_turns: None,
+            max_severity: None,
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_SIMPLICITY,
+            name: "Simplicity & Deletion Discipline",
+            scope: ContextScope::Full,
+            instructions: SIMPLICITY_INSTRUCTIONS,
+            requires: vec![diff.clone(), files.clone()],
+            only_when_security_paths: false,
+            max_turns: Some(12),
+            max_severity: Some(PrSeverity::Low),
+        },
+        AnalyzerSpec {
+            plugin_id: PLUGIN_ID_BUSYWORK,
+            name: "Busywork & Maintenance Drag",
+            scope: ContextScope::Full,
+            instructions: BUSYWORK_INSTRUCTIONS,
             requires: vec![diff, files],
             only_when_security_paths: false,
+            max_turns: Some(10),
+            max_severity: Some(PrSeverity::Low),
         },
     ])
 }

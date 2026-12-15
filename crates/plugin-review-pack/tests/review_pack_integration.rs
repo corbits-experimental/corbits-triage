@@ -17,8 +17,9 @@ use plugin_review_pack::response::{
 };
 use plugin_review_pack::{
     AnalyzerSpec, LlmBriefSynthesizer, LlmSkepticVerifierBackend, PLUGIN_ID_ARCHITECTURE,
-    PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, ReasoningStrategy,
-    ReviewPluginPack, default_analyzer_specs, is_security_sensitive_path,
+    PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY,
+    PLUGIN_ID_SIMPLICITY, ReasoningStrategy, ReviewPluginPack, default_analyzer_specs,
+    is_security_sensitive_path,
 };
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
@@ -172,6 +173,10 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
             full_prefixes.push((PLUGIN_ID_INTENT, msg0.content.as_str()));
         } else if msg1.content.contains("Architecture, Patterns & Ownership") {
             full_prefixes.push((PLUGIN_ID_ARCHITECTURE, msg0.content.as_str()));
+        } else if msg1.content.contains("Simplicity & Deletion Discipline") {
+            full_prefixes.push((PLUGIN_ID_SIMPLICITY, msg0.content.as_str()));
+        } else if msg1.content.contains("Busywork & Maintenance Drag") {
+            full_prefixes.push((PLUGIN_ID_BUSYWORK, msg0.content.as_str()));
         } else if msg1.content.contains("Line-by-Line Logic") {
             lean_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
         } else if msg1.content.contains("Cross-File Contracts") {
@@ -182,7 +187,7 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
     }
 
     assert!(lean_prefixes.len() >= 3);
-    assert!(full_prefixes.len() >= 2);
+    assert!(full_prefixes.len() >= 4);
 
     let canonical_lean = lean_prefixes
         .first()
@@ -305,7 +310,7 @@ fn find_spec(plugin_id: &str) -> Result<AnalyzerSpec, Box<dyn std::error::Error>
 }
 
 #[test]
-fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> TestResult {
+fn full_seven_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> TestResult {
     let repo = TempGitRepo::create("kv-prefix")?;
     repo.write_file(
         "src/auth/token.rs",
@@ -319,7 +324,7 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
     )?;
     let head_sha = repo.commit_all("update token check")?;
 
-    // 5 parallel analyzers (one runs a read-only shell tool turn) + 1 brief turn = 7 LLM calls.
+    // 7 parallel analyzers (one runs a read-only shell tool turn) + 1 brief turn = 9 LLM calls.
     let client = Arc::new(MockLlmClient::new(vec![
         ChatResponse {
             content: String::new(),
@@ -340,8 +345,10 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
         ok_response(
-            "{\"summary\":\"All five analyzers found zero defects on this change.\",\"open_questions\":[]}",
+            "{\"summary\":\"All seven analyzers found zero defects on this change.\",\"open_questions\":[]}",
         ),
     ]));
     let isolation = Arc::new(MockIsolation::new(vec![IsolatedOutput {
@@ -392,6 +399,8 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
         PLUGIN_ID_LOGIC,
         PLUGIN_ID_CONTRACTS,
         PLUGIN_ID_SECURITY,
+        PLUGIN_ID_SIMPLICITY,
+        PLUGIN_ID_BUSYWORK,
     ] {
         assert!(analyzer_ids.contains(&expected));
     }
@@ -401,7 +410,7 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
     );
 
     let recorded = client.recorded_requests();
-    assert_eq!(recorded.len(), 7);
+    assert_eq!(recorded.len(), 9);
     assert_nested_kv_prefixes(&recorded)?;
 
     let brief_req = recorded.last().ok_or("missing brief request")?;
@@ -430,8 +439,10 @@ fn default_security_analyzer_runs_always_on_while_opt_in_path_filter_still_skips
     )?;
     let head_sha = repo.commit_all("saturating add")?;
 
-    // Default specs run all 5 lenses (including always-on security) + 1 brief = 6 LLM calls.
+    // Default specs run all 7 lenses (including always-on security) + 1 brief = 8 LLM calls.
     let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
@@ -469,7 +480,7 @@ fn default_security_analyzer_runs_always_on_while_opt_in_path_filter_still_skips
     let report = dispatch.reviews.first().ok_or("missing review report")?;
 
     let recorded = client.recorded_requests();
-    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded.len(), 8);
     assert!(recorded.iter().filter(|r| r.enable_shell_tool).any(|r| {
         r.messages
             .get(1)
@@ -817,7 +828,13 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
         .messages
         .first()
         .map_or("", |m| m.content.as_str());
-    assert!(sys_prompt.contains("read-only reproduction command via `shell`"));
+    assert!(sys_prompt.contains("## Unified Diff"));
+    let user_prompt = verifier_turn1
+        .messages
+        .get(1)
+        .map_or("", |m| m.content.as_str());
+    assert!(user_prompt.contains("### Skeptic Verifier Task"));
+    assert!(user_prompt.contains("read-only reproduction command via `shell`"));
 
     let verifier_turn2 = recorded.get(2).ok_or("missing verifier turn 2")?;
     assert!(verifier_turn2.enable_shell_tool);
@@ -1090,7 +1107,7 @@ fn assert_security_adaptive_efforts(trigger: PrTrigger) -> TestResult {
     assert!(!security_spec.only_when_security_paths);
     assert_eq!(
         security_spec.adaptive_reasoning_effort(),
-        (ReasoningEffort::High, Some(ReasoningEffort::Low))
+        (ReasoningEffort::High, Some(ReasoningEffort::Medium))
     );
 
     let sec_client = Arc::new(MockLlmClient::new(vec![
@@ -1137,7 +1154,7 @@ fn assert_security_adaptive_efforts(trigger: PrTrigger) -> TestResult {
         .collect();
     assert_eq!(
         security_efforts,
-        vec![Some(ReasoningEffort::High), Some(ReasoningEffort::Low)]
+        vec![Some(ReasoningEffort::High), Some(ReasoningEffort::Medium)]
     );
     Ok(())
 }
@@ -1201,7 +1218,7 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
     for req in &recorded {
         let sys = req.messages.first().map_or("", |m| m.content.as_str());
         let user = req.messages.get(1).map_or("", |m| m.content.as_str());
-        if sys.starts_with("You are the Triage Skeptic Verifier.") {
+        if user.contains("### Skeptic Verifier Task") {
             verifier_effort = Some(req.reasoning_effort);
         } else if sys.starts_with("You are the Triage Brief Synthesizer.") {
             brief_effort = Some(req.reasoning_effort);
@@ -1212,7 +1229,7 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
 
     assert_eq!(
         logic_efforts,
-        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::Low)]
+        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::Medium)]
     );
     assert_eq!(verifier_effort, Some(Some(ReasoningEffort::High)));
     assert_eq!(brief_effort, Some(Some(ReasoningEffort::Medium)));
@@ -1849,5 +1866,194 @@ fn followup_review_round_appends_user_prompt_focus_without_mutating_system_prefi
     assert!(r2_user.contains(
         "Follow-up review round 2: verify fixes for prior findings and report only concrete regressions introduced in this revision."
     ));
+    Ok(())
+}
+
+#[test]
+fn verifier_shares_exact_full_system_prompt_and_reads_head_ref_blobs() -> TestResult {
+    let fixture = build_verifier_fixture_repo("verifier-kv-head-ref")?;
+    // Dirty the working tree after head_sha commit to prove pre-loaded excerpts read git head_ref.
+    fixture
+        .repo
+        .write_file("src/config.rs", "// STALE WORKING TREE CONTENT\n")?;
+
+    let verifier_json = r#"{"verdicts":[{"id":1,"decision":"keep"},{"id":2,"decision":"dismiss","reason":"Line 37 returns 443 immediately on empty input."}]}"#;
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(encode_analyzer_response(&fixture.payload)),
+        ok_response(verifier_json),
+        ok_response("{\"summary\":\"One invalid-port fallback defect remains.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(DocsPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![find_spec(PLUGIN_ID_INTENT)?]),
+        )?;
+
+    let docs = vec![LinkedDoc {
+        id: "SPEC-901".to_owned(),
+        title: "Port Fallback Rules".to_owned(),
+        source: "linear".to_owned(),
+        content: "Invalid ports must not silently bind zero.".to_owned(),
+    }];
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        docs,
+    )?;
+    let _ = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
+
+    let recorded = client.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    let intent_req = recorded.first().ok_or("missing intent request")?;
+    let verifier_req = recorded.get(1).ok_or("missing verifier request")?;
+    let brief_req = recorded.get(2).ok_or("missing brief request")?;
+
+    let intent_sys = intent_req
+        .messages
+        .first()
+        .ok_or("missing intent system prompt")?
+        .content
+        .as_str();
+    let verifier_sys = verifier_req
+        .messages
+        .first()
+        .ok_or("missing verifier system prompt")?
+        .content
+        .as_str();
+    assert_eq!(
+        verifier_sys.as_bytes(),
+        intent_sys.as_bytes(),
+        "verifier messages[0] must match Full analyzer messages[0] byte-for-byte"
+    );
+    assert!(verifier_sys.contains("SPEC-901"));
+    assert!(verifier_sys.contains("## Unified Diff"));
+
+    let verifier_user = verifier_req
+        .messages
+        .get(1)
+        .ok_or("missing verifier user prompt")?
+        .content
+        .as_str();
+    assert!(verifier_user.contains("### Skeptic Verifier Task"));
+    assert!(verifier_user.contains("38:     raw.parse().unwrap_or(0)"));
+    assert!(!verifier_user.contains("STALE WORKING TREE CONTENT"));
+
+    let brief_user = brief_req
+        .messages
+        .get(1)
+        .ok_or("missing brief user prompt")?
+        .content
+        .as_str();
+    assert!(brief_user.contains("## Changed Files (1)"));
+    assert!(brief_user.contains("- src/config.rs"));
+    Ok(())
+}
+
+#[test]
+fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate_critical()
+-> TestResult {
+    let fixture = build_verifier_fixture_repo("advisory-clamp")?;
+    let simplicity = find_spec(PLUGIN_ID_SIMPLICITY)?;
+    let busywork = find_spec(PLUGIN_ID_BUSYWORK)?;
+    assert_eq!(simplicity.max_turns, Some(12));
+    assert_eq!(simplicity.max_severity, Some(PrSeverity::Low));
+    assert_eq!(busywork.max_turns, Some(10));
+    assert_eq!(busywork.max_severity, Some(PrSeverity::Low));
+
+    let critical_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            rule: "parallel-wrapper".to_owned(),
+            title: "Duplicates existing helper".to_owned(),
+            summary: "Adds a wrapper duplicating an existing helper.".to_owned(),
+            severity: PrSeverity::Critical,
+            confidence_bps: 8_800,
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+            evidence: "if raw.is_empty()".to_owned(),
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+    let high_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            rule: "speculative-knob".to_owned(),
+            title: "Unused speculative knob".to_owned(),
+            summary: "Introduces an unrequested config toggle.".to_owned(),
+            severity: PrSeverity::High,
+            confidence_bps: 8_200,
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 38)),
+            evidence: "raw.parse().unwrap_or(0)".to_owned(),
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(encode_analyzer_response(&critical_payload)),
+        ok_response(encode_analyzer_response(&high_payload)),
+        ok_response("not valid verifier json"),
+        ok_response("still not valid verifier json"),
+        ok_response("{\"summary\":\"Two low-severity advisory observations remain.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![simplicity, busywork])
+            .without_verifier_shell(),
+        )?;
+
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        blocking_policy: PrBlockingPolicy::EscalateCritical,
+        ..PrPolicyExt::default()
+    });
+    let dispatch = engine.handle_trigger(trigger, &policy)?;
+    let report = dispatch.reviews.first().ok_or("missing review report")?;
+
+    assert_eq!(report.analyze.findings.len(), 2);
+    for finding in &report.analyze.findings {
+        assert_eq!(finding.ext.severity, PrSeverity::Low);
+    }
+    let brief = report.brief.as_ref().ok_or("missing brief")?;
+    assert!(!brief.blocking);
+
+    // Also verify brief prompt surfaces explicit verification fallback notice.
+    let brief_req = client
+        .recorded_requests()
+        .last()
+        .cloned()
+        .ok_or("missing brief request")?;
+    let brief_user = brief_req
+        .messages
+        .get(1)
+        .ok_or("missing brief user prompt")?
+        .content
+        .as_str();
+    assert!(brief_user.contains("Verification fallback:"));
+    assert!(brief_user.contains("## Visible Findings (Unverified Fallback)"));
     Ok(())
 }

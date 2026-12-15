@@ -47,8 +47,8 @@ use triage_proto::stages::{
     SuppressedAction, VerificationStatus,
 };
 
-const DEFAULT_MAX_TURNS: usize = 12;
-const DEFAULT_VERIFIER_MAX_TURNS: usize = 8;
+const DEFAULT_MAX_TURNS: usize = 25;
+const DEFAULT_VERIFIER_MAX_TURNS: usize = 12;
 const MAX_CODE_GRAPH_CALLERS: usize = 60;
 const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
 const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
@@ -1043,6 +1043,23 @@ fn render_markdown_report(
         let _ = writeln!(out, "- Route to: {owner} ({reason})");
     }
     let _ = writeln!(out, "- Findings: {}", findings.len());
+    match &report.analyze.verification {
+        VerificationStatus::NotRun => {
+            let _ = writeln!(out, "- Verification: not run");
+        }
+        VerificationStatus::Verified { kept, dismissed } => {
+            let _ = writeln!(
+                out,
+                "- Verification: verified ({kept} kept, {dismissed} dismissed)"
+            );
+        }
+        VerificationStatus::FallbackPreservedRaw { reason, raw_count } => {
+            let _ = writeln!(
+                out,
+                "- Verification: fallback preserved {raw_count} raw finding(s) ({reason})"
+            );
+        }
+    }
     if let Some(b) = brief
         && !b.summary.is_empty()
     {
@@ -1104,6 +1121,46 @@ fn render_markdown_report(
     out.trim_end().to_owned()
 }
 
+fn verification_json(
+    status: &VerificationStatus,
+) -> (&'static str, Option<&str>, serde_json::Value) {
+    match status {
+        VerificationStatus::NotRun => (
+            "not_run",
+            None,
+            json!({
+                "status": "not_run",
+                "kept": null,
+                "dismissed": null,
+                "raw_count": null,
+                "reason": null,
+            }),
+        ),
+        VerificationStatus::Verified { kept, dismissed } => (
+            "verified",
+            None,
+            json!({
+                "status": "verified",
+                "kept": kept,
+                "dismissed": dismissed,
+                "raw_count": kept.saturating_add(*dismissed),
+                "reason": null,
+            }),
+        ),
+        VerificationStatus::FallbackPreservedRaw { reason, raw_count } => (
+            "fallback_preserved_raw",
+            Some(reason.as_str()),
+            json!({
+                "status": "fallback_preserved_raw",
+                "kept": null,
+                "dismissed": null,
+                "raw_count": raw_count,
+                "reason": reason,
+            }),
+        ),
+    }
+}
+
 fn render_json_report(
     report: &ReviewRunReport<CodePrDomain>,
     duration: Duration,
@@ -1112,13 +1169,8 @@ fn render_json_report(
 ) -> Result<String, CliError> {
     let brief = report.brief.as_ref();
     let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let (verification_status, verification_reason) = match &report.analyze.verification {
-        VerificationStatus::NotRun => ("not_run", None),
-        VerificationStatus::Verified { .. } => ("verified", None),
-        VerificationStatus::FallbackPreservedRaw { reason, .. } => {
-            ("fallback_preserved_raw", Some(reason.as_str()))
-        }
-    };
+    let (verification_status, verification_reason, verification) =
+        verification_json(&report.analyze.verification);
     let route_to_person = match brief.map(|b| &b.outcome) {
         Some(PrOutcome::RouteToPerson { owner, reason }) => {
             Some(json!({ "owner": owner, "reason": reason }))
@@ -1137,12 +1189,46 @@ fn render_json_report(
                 "rule": bf.finding.rule_id.as_str(),
                 "plugin": bf.finding.rule_id.plugin_prefix(),
                 "severity": bf.finding.ext.severity.as_str(),
+                "confidence_bps": bf.finding.confidence_bps,
                 "title": &bf.finding.title,
                 "summary": &bf.finding.summary,
                 "path": path,
                 "start_line": start_line,
                 "end_line": end_line,
                 "evidence": &bf.finding.ext.evidence,
+                "fixes": &bf.finding.ext.fixes,
+            })
+        })
+        .collect();
+    let per_analyzer: Vec<_> = report
+        .analyze
+        .per_analyzer
+        .iter()
+        .map(|out| {
+            json!({
+                "plugin": out.plugin_id.as_str(),
+                "findings_count": out.findings.len(),
+                "ruled_out_count": out.ruled_out.len(),
+                "notes": &out.notes,
+            })
+        })
+        .collect();
+    let ruled_out: Vec<_> = report
+        .analyze
+        .ruled_out
+        .iter()
+        .map(|ro| {
+            let (path, start_line, end_line) = ro
+                .anchor
+                .as_ref()
+                .map_or(("", 0, 0), |a| (a.path.as_str(), a.start_line, a.end_line));
+            json!({
+                "plugin": ro.rule_id.plugin_prefix(),
+                "rule": ro.rule_id.as_str(),
+                "path": path,
+                "start_line": start_line,
+                "end_line": end_line,
+                "reason": &ro.reason,
             })
         })
         .collect();
@@ -1152,11 +1238,14 @@ fn render_json_report(
         "blocking": brief.is_some_and(|b| b.blocking),
         "verification_status": verification_status,
         "verification_reason": verification_reason,
+        "verification": verification,
         "summary": brief.map_or("", |b| b.summary.as_str()),
         "route_to_person": route_to_person,
         "open_questions": brief.map_or(&[][..], |b| b.open_questions.as_slice()),
         "findings_count": findings_slice.len(),
         "findings": findings,
+        "per_analyzer": per_analyzer,
+        "ruled_out": ruled_out,
         "actions": count_actions(report),
         "metrics": {
             "duration_ms": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -1178,7 +1267,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_max_turns_defaults_to_12_and_8_treats_zero_as_unlimited_and_rejects_garbage() {
+    fn resolve_max_turns_defaults_to_25_and_12_treats_zero_as_unlimited_and_rejects_garbage() {
+        assert_eq!(DEFAULT_MAX_TURNS, 25);
+        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 12);
         assert_eq!(
             resolve_max_turns(None),
             Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)))
@@ -1327,6 +1418,7 @@ mod tests {
         let metrics = InferenceMetrics::default();
         let md = render_markdown_report(&report, Duration::from_millis(50), metrics, 0);
         assert!(md.contains("- Outcome: RouteToPerson (blocking: false)"));
+        assert!(md.contains("- Verification: not run"));
         assert!(md.contains(
             "- Route to: Legal & Compliance (Shortens audit retention without approval.)"
         ));
@@ -1363,6 +1455,11 @@ mod tests {
             reason: "verifier error: invalid JSON".to_owned(),
             raw_count: 2,
         };
+        let fallback_md =
+            render_markdown_report(&fallback_report, Duration::from_millis(50), metrics, 0);
+        assert!(fallback_md.contains(
+            "- Verification: fallback preserved 2 raw finding(s) (verifier error: invalid JSON)"
+        ));
         let fallback_json =
             render_json_report(&fallback_report, Duration::from_millis(50), metrics, 0)?;
         let fallback: serde_json::Value = serde_json::from_str(&fallback_json)?;
@@ -1377,6 +1474,18 @@ mod tests {
                 .pointer("/verification_reason")
                 .and_then(serde_json::Value::as_str),
             Some("verifier error: invalid JSON")
+        );
+        assert_eq!(
+            fallback
+                .pointer("/verification/status")
+                .and_then(serde_json::Value::as_str),
+            Some("fallback_preserved_raw")
+        );
+        assert_eq!(
+            fallback
+                .pointer("/verification/raw_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
         );
         Ok(())
     }

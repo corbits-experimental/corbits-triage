@@ -12,8 +12,10 @@ use triage_proto::hooks::StageError;
 
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
-pub const MAX_INLINED_DIFF_BYTES: usize = 128 * 1024;
+pub const MAX_INLINED_DIFF_BYTES: usize = 192 * 1024;
 const MAX_OMITTED_SUMMARY_FILES: usize = 200;
+const MAX_OVERFLOW_FILE_BYTES: usize = 24 * 1024;
+const MIN_OVERFLOW_FILE_BYTES: usize = 6 * 1024;
 
 /// Builds the shared `Audience::Lean` system prompt prefix from `system_base`, `diff`,
 /// and lean gathered artifacts.
@@ -203,33 +205,93 @@ fn render_diff_body(diff: &DiffArtifact) -> String {
     render_budgeted_diff_body(diff)
 }
 
+struct RankedDiffFile<'a> {
+    tier: u8,
+    churn: u32,
+    idx: usize,
+    est_bytes: usize,
+    file: &'a DiffFile,
+}
+
 fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
-    let mut ranked: Vec<(u8, usize, usize, &DiffFile)> = diff
+    let mut ranked: Vec<RankedDiffFile<'_>> = diff
         .diff
         .files
         .iter()
         .enumerate()
-        .map(|(idx, file)| (diff_file_tier(file), min_diff_file_bytes(file), idx, file))
+        .map(|(idx, file)| RankedDiffFile {
+            tier: diff_file_tier(file),
+            churn: file.additions.saturating_add(file.deletions),
+            idx,
+            est_bytes: estimated_diff_file_bytes(file),
+            file,
+        })
         .collect();
-    ranked.sort_unstable_by_key(|&(tier, min_bytes, idx, _)| (tier, min_bytes, idx));
+    ranked.sort_unstable_by_key(|item| (item.tier, std::cmp::Reverse(item.churn), item.idx));
+
+    let mut tier_counts = [0usize; 4];
+    let mut tier_bytes = [0usize; 4];
+    for item in &ranked {
+        let t = usize::from(item.tier);
+        if let Some(count) = tier_counts.get_mut(t) {
+            *count = count.saturating_add(1);
+        }
+        if let Some(bytes) = tier_bytes.get_mut(t) {
+            *bytes = bytes.saturating_add(item.est_bytes);
+        }
+    }
 
     let mut remaining = MAX_INLINED_DIFF_BYTES;
     let mut inlined: Vec<(usize, String)> = Vec::new();
     let mut omitted: Vec<&DiffFile> = Vec::new();
-    for (_, min_bytes, idx, file) in ranked {
+
+    for item in ranked {
+        let t = usize::from(item.tier);
+        let remaining_in_tier = tier_counts.get(t).copied().unwrap_or(1).max(1);
+        let remaining_tier_bytes = tier_bytes.get(t).copied().unwrap_or(0);
+        if let Some(count) = tier_counts.get_mut(t) {
+            *count = count.saturating_sub(1);
+        }
+        if let Some(bytes) = tier_bytes.get_mut(t) {
+            *bytes = bytes.saturating_sub(item.est_bytes);
+        }
+
         let sep = usize::from(!inlined.is_empty());
-        if min_bytes.saturating_add(sep) > remaining {
-            omitted.push(file);
+        if remaining <= sep {
+            omitted.push(item.file);
             continue;
         }
-        let mut block = String::new();
-        write_diff_file(&mut block, file);
-        let needed = block.len().saturating_add(sep);
-        if needed <= remaining {
-            remaining = remaining.saturating_sub(needed);
-            inlined.push((idx, block));
+        let avail = remaining - sep;
+
+        if item.tier == 3 {
+            if min_diff_file_bytes(item.file) > avail {
+                omitted.push(item.file);
+                continue;
+            }
+            let mut block = String::new();
+            write_diff_file(&mut block, item.file);
+            if block.len() <= avail {
+                remaining = remaining.saturating_sub(block.len().saturating_add(sep));
+                inlined.push((item.idx, block));
+            } else {
+                omitted.push(item.file);
+            }
+            continue;
+        }
+
+        let cap = if remaining_tier_bytes > remaining {
+            (remaining / remaining_in_tier)
+                .clamp(MIN_OVERFLOW_FILE_BYTES, MAX_OVERFLOW_FILE_BYTES)
+                .min(avail)
         } else {
-            omitted.push(file);
+            avail
+        };
+        if let Some(block) = render_diff_file_capped(item.file, cap, &diff.base_ref, &diff.head_ref)
+        {
+            remaining = remaining.saturating_sub(block.len().saturating_add(sep));
+            inlined.push((item.idx, block));
+        } else {
+            omitted.push(item.file);
         }
     }
     inlined.sort_unstable_by_key(|(idx, _)| *idx);
@@ -241,34 +303,115 @@ fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
         }
         out.push_str(&block);
     }
-    if !omitted.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
+    write_omitted_diffs_footer(&mut out, &omitted, &diff.base_ref, &diff.head_ref);
+    out
+}
+
+fn write_omitted_diffs_footer(
+    out: &mut String,
+    omitted: &[&DiffFile],
+    base_ref: &str,
+    head_ref: &str,
+) {
+    if omitted.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "### Omitted Diffs (inspect via git diff {base_ref}...{head_ref} -- <path>)"
+    );
+    for file in omitted.iter().take(MAX_OMITTED_SUMMARY_FILES) {
         let _ = writeln!(
             out,
-            "### Omitted Diffs (inspect via git diff {}..{} -- <path>)",
-            diff.base_ref, diff.head_ref
+            "- {} (+{}/-{})",
+            file.display_path().unwrap_or("<unknown>"),
+            file.additions,
+            file.deletions
         );
-        for file in omitted.iter().take(MAX_OMITTED_SUMMARY_FILES) {
-            let _ = writeln!(
-                out,
-                "- {} (+{}/-{})",
-                file.display_path().unwrap_or("<unknown>"),
-                file.additions,
-                file.deletions
-            );
+    }
+    let extra = omitted.len().saturating_sub(MAX_OMITTED_SUMMARY_FILES);
+    if extra > 0 {
+        let _ = writeln!(
+            out,
+            "- ... and {extra} more files; run git diff --stat {base_ref}...{head_ref}"
+        );
+    }
+}
+
+fn render_diff_file_capped(
+    file: &DiffFile,
+    max_bytes: usize,
+    base_ref: &str,
+    head_ref: &str,
+) -> Option<String> {
+    let path = file.display_path().unwrap_or("<unknown>");
+    let mut block = String::new();
+    let _ = writeln!(
+        block,
+        "### File: {path} ({}, +{}/-{})",
+        file_status_label(file.status),
+        file.additions,
+        file.deletions
+    );
+    let header_len = block.len();
+    if header_len > max_bytes {
+        return None;
+    }
+
+    let mut truncated = false;
+    'hunks: for h in &file.hunks {
+        let hunk_header = format!(
+            "@@ -{},{} +{},{} @@\n",
+            h.old_start, h.old_count, h.new_start, h.new_count
+        );
+        if block.len().saturating_add(hunk_header.len()) > max_bytes {
+            truncated = true;
+            break;
         }
-        let extra = omitted.len().saturating_sub(MAX_OMITTED_SUMMARY_FILES);
-        if extra > 0 {
-            let _ = writeln!(
-                out,
-                "- ... and {extra} more files; run git diff --stat {}..{}",
-                diff.base_ref, diff.head_ref
-            );
+        block.push_str(&hunk_header);
+        for line in &h.lines {
+            let marker = match line.kind {
+                DiffLineKind::Context => ' ',
+                DiffLineKind::Added => '+',
+                DiffLineKind::Deleted => '-',
+            };
+            let line_bytes = 1usize.saturating_add(line.content.len()).saturating_add(1);
+            if block.len().saturating_add(line_bytes) > max_bytes {
+                truncated = true;
+                break 'hunks;
+            }
+            block.push(marker);
+            block.push_str(&line.content);
+            block.push('\n');
         }
     }
-    out
+
+    if !truncated {
+        return Some(block);
+    }
+
+    let trailer = format!(
+        "... [truncated; inspect full file diff via git diff {base_ref}...{head_ref} -- {path}]\n"
+    );
+    let content_limit = max_bytes.checked_sub(trailer.len())?;
+    let cut = block
+        .as_bytes()
+        .get(..content_limit.min(block.len()))
+        .and_then(|slice| slice.iter().rposition(|&b| b == b'\n'))
+        .map(|pos| pos.saturating_add(1))?;
+    if cut <= header_len {
+        return None;
+    }
+    let body = block.get(header_len..cut)?;
+    if body.lines().all(|line| line.starts_with("@@ ")) {
+        return None;
+    }
+    block.truncate(cut);
+    block.push_str(&trailer);
+    Some(block)
 }
 
 fn write_diff_file(out: &mut String, file: &DiffFile) {
@@ -306,47 +449,102 @@ fn min_diff_file_bytes(file: &DiffFile) -> usize {
         })
 }
 
+fn estimated_diff_file_bytes(file: &DiffFile) -> usize {
+    let path_len = file.display_path().map_or(9, str::len);
+    let header_est = path_len.saturating_add(36);
+    let hunk_est = file.hunks.len().saturating_mul(24);
+    min_diff_file_bytes(file)
+        .saturating_add(header_est)
+        .saturating_add(hunk_est)
+}
+
 fn diff_file_tier(file: &DiffFile) -> u8 {
     let path = file.display_path().unwrap_or("");
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let is_tier2 = dir
-        .split('/')
-        .any(|s| matches!(s, "vendor" | "node_modules" | "generated"))
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
-        || matches!(
-            name,
-            "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "go.sum"
-        )
-        || name.ends_with(".min.js")
-        || name.ends_with(".min.css")
-        || name.ends_with(".pb.go")
-        || name.ends_with(".gen.go")
-        || name.ends_with(".generated.ts");
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let ext_str = ext.as_deref().unwrap_or("");
+    let lower_path = path.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+
+    let is_tier3 = dir.split('/').any(|s| {
+        s.eq_ignore_ascii_case("vendor")
+            || s.eq_ignore_ascii_case("node_modules")
+            || s.eq_ignore_ascii_case("generated")
+            || s.eq_ignore_ascii_case("dist")
+            || s.eq_ignore_ascii_case("build")
+    }) || matches!(
+        ext_str,
+        "lock"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "pdf"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "mp4"
+            | "mp3"
+            | "wav"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "wasm"
+            | "csv"
+    ) || matches!(
+        lower_name.as_str(),
+        "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "go.sum"
+    ) || lower_name.contains(".min.")
+        || lower_name.ends_with(".pb.go")
+        || lower_name.ends_with(".gen.go")
+        || lower_name.ends_with(".generated.ts");
+    if is_tier3 {
+        return 3;
+    }
+
+    let is_tier2 = file.status == FileStatus::Deleted
+        || dir.split('/').any(|s| {
+            s.eq_ignore_ascii_case("test")
+                || s.eq_ignore_ascii_case("tests")
+                || s.eq_ignore_ascii_case("__tests__")
+                || s.eq_ignore_ascii_case("__snapshots__")
+                || s.eq_ignore_ascii_case("fixtures")
+                || s.eq_ignore_ascii_case("testdata")
+                || s.eq_ignore_ascii_case("snapshots")
+        })
+        || lower_name.starts_with("test_")
+        || ext_str == "snap"
+        || lower_name.contains(".test.")
+        || lower_name.contains(".spec.")
+        || lower_name.contains("_test.");
     if is_tier2 {
         return 2;
     }
-    let is_tier1 = file.status == FileStatus::Deleted
-        || dir.split('/').any(|s| {
-            matches!(
-                s,
-                "test"
-                    | "tests"
-                    | "__tests__"
-                    | "__snapshots__"
-                    | "fixtures"
-                    | "testdata"
-                    | "snapshots"
-            )
-        })
-        || name.starts_with("test_")
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
-        || name.contains(".test.")
-        || name.contains(".spec.")
-        || name.contains("_test.");
+
+    let is_tier0_config = lower_path.starts_with(".github/workflows/")
+        || lower_path.contains("/.github/workflows/")
+        || ext_str == "sql"
+        || lower_name.starts_with(".dependency-cruiser.")
+        || lower_name == "dockerfile"
+        || lower_name.starts_with("dockerfile.")
+        || lower_name.ends_with(".dockerfile");
+    if is_tier0_config {
+        return 0;
+    }
+
+    let is_tier1 = dir.split('/').any(|s| s.eq_ignore_ascii_case("docs"))
+        || matches!(
+            ext_str,
+            "md" | "txt" | "rst" | "json" | "yaml" | "yml" | "toml" | "ini" | "cfg"
+        );
     u8::from(is_tier1)
 }
 
@@ -580,10 +778,120 @@ diff --git a/src/app.rs b/src/app.rs
         assert!(rendered.contains("### File: tests/app_test.rs (modified, +1/-0)\n"));
         assert!(!rendered.contains("### File: vendor/big_bundle.go"));
         assert!(rendered.contains(
-            "### Omitted Diffs (inspect via git diff main..feat/drop-vendor -- <path>)\n"
+            "### Omitted Diffs (inspect via git diff main...feat/drop-vendor -- <path>)\n"
         ));
         assert!(rendered.contains("- vendor/pkg/mod_"));
-        assert!(rendered.contains("more files; run git diff --stat main..feat/drop-vendor\n"));
+        assert!(rendered.contains("more files; run git diff --stat main...feat/drop-vendor\n"));
         assert!(rendered.len() <= MAX_INLINED_DIFF_BYTES + 32 * 1024);
+    }
+
+    fn added_diff_file(path: String, line_count: u32, payload: &str) -> DiffFile {
+        let lines = (1..=line_count)
+            .map(|n| DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(n),
+                content: format!("{payload}_{n:04}"),
+            })
+            .collect();
+        DiffFile {
+            old_path: None,
+            new_path: Some(path),
+            status: FileStatus::Added,
+            additions: line_count,
+            deletions: 0,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: line_count,
+                lines,
+            }],
+        }
+    }
+
+    #[test]
+    fn oversized_tier0_ranks_churn_desc_and_caps_giant_file_fairly() {
+        let wide_line = "c".repeat(120);
+        let mut files = vec![
+            added_diff_file("docs/guide.md".to_owned(), 20, "doc_line"),
+            added_diff_file("src/small_helper.rs".to_owned(), 10, "small"),
+            added_diff_file("src/core_engine.rs".to_owned(), 1_600, &wide_line),
+            added_diff_file(".github/workflows/ci.yml".to_owned(), 30, "step"),
+            added_diff_file("db/migrations/001_init.sql".to_owned(), 30, "SELECT 1"),
+            added_diff_file(".dependency-cruiser.cjs".to_owned(), 20, "rule"),
+        ];
+        for idx in 0..10_u32 {
+            files.push(added_diff_file(
+                format!("src/module_{idx:02}.rs"),
+                120,
+                &wide_line,
+            ));
+        }
+
+        let diff = DiffArtifact {
+            base_ref: "origin/main".to_owned(),
+            head_ref: "feat/big-pr".to_owned(),
+            diff: ParsedDiff { files },
+        };
+        let rendered = render_diff_body(&diff);
+
+        // Giant Tier 0 file is truncated fairly instead of evicting core siblings or being evicted by tiny docs.
+        assert!(rendered.contains("### File: src/core_engine.rs (added, +1600/-0)\n"));
+        assert!(rendered.contains(
+            "... [truncated; inspect full file diff via git diff origin/main...feat/big-pr -- src/core_engine.rs]\n"
+        ));
+        // Priority Tier 0 configs and all sibling modules stay inlined.
+        assert!(rendered.contains("### File: .github/workflows/ci.yml"));
+        assert!(rendered.contains("### File: db/migrations/001_init.sql"));
+        assert!(rendered.contains("### File: .dependency-cruiser.cjs"));
+        assert!(rendered.contains("### File: src/small_helper.rs"));
+        for idx in 0..10_u32 {
+            assert!(
+                rendered.contains(&format!("### File: src/module_{idx:02}.rs")),
+                "sibling module_{idx:02} must not be evicted by giant file"
+            );
+        }
+        assert!(rendered.len() <= MAX_INLINED_DIFF_BYTES + 16 * 1024);
+    }
+
+    #[test]
+    fn diff_file_tier_assigns_four_tiers_and_keeps_priority_configs_in_tier0() {
+        let tier = |path: &str, status: FileStatus| {
+            diff_file_tier(&DiffFile {
+                old_path: (status == FileStatus::Deleted).then(|| path.to_owned()),
+                new_path: (status != FileStatus::Deleted).then(|| path.to_owned()),
+                status,
+                additions: 1,
+                deletions: 0,
+                hunks: Vec::new(),
+            })
+        };
+
+        assert_eq!(tier("src/service.rs", FileStatus::Modified), 0);
+        assert_eq!(
+            tier(".github/workflows/release.yml", FileStatus::Modified),
+            0
+        );
+        assert_eq!(tier("migrations/001.sql", FileStatus::Added), 0);
+        assert_eq!(tier(".dependency-cruiser.json", FileStatus::Modified), 0);
+        assert_eq!(tier("Dockerfile.prod", FileStatus::Modified), 0);
+
+        assert_eq!(tier("README.md", FileStatus::Modified), 1);
+        assert_eq!(tier("docs/architecture.md", FileStatus::Modified), 1);
+        assert_eq!(tier("package.json", FileStatus::Modified), 1);
+        assert_eq!(tier("Cargo.toml", FileStatus::Modified), 1);
+
+        assert_eq!(tier("src/service.test.ts", FileStatus::Modified), 2);
+        assert_eq!(tier("tests/integration.rs", FileStatus::Modified), 2);
+        assert_eq!(tier("fixtures/sample.json", FileStatus::Added), 2);
+        assert_eq!(tier("src/old_file.rs", FileStatus::Deleted), 2);
+
+        assert_eq!(tier("Cargo.lock", FileStatus::Modified), 3);
+        assert_eq!(tier("package-lock.json", FileStatus::Modified), 3);
+        assert_eq!(tier("bun.lock", FileStatus::Modified), 3);
+        assert_eq!(tier("dist/bundle.js", FileStatus::Added), 3);
+        assert_eq!(tier("assets/logo.svg", FileStatus::Added), 3);
+        assert_eq!(tier("data/export.csv", FileStatus::Added), 3);
     }
 }

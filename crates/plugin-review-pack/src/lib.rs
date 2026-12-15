@@ -28,9 +28,9 @@ pub use sections::{
     build_full_system_prompt, build_lean_system_prompt, render_full_sections, render_lean_sections,
 };
 pub use specs::{
-    AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC,
-    PLUGIN_ID_SECURITY, default_analyzer_specs, has_security_sensitive_paths,
-    is_security_sensitive_path,
+    AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS,
+    PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, PLUGIN_ID_SIMPLICITY,
+    default_analyzer_specs, has_security_sensitive_paths, is_security_sensitive_path,
 };
 pub use verifier::{
     LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, VERIFIER_STEER_EVERY_TURNS,
@@ -48,8 +48,7 @@ Use the read-only `shell` tool freely to read full changed files beyond diff hun
 Batch independent read-only checks into parallel shell calls, stop exploring once your evidence converges to confirm or rule out defects, and return your final JSON immediately.
 Return one valid JSON object matching this exact schema:
 {\"findings\":[{\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code or diff quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":null,\"reason\":\"<why dismissed>\"}],\"notes\":[]}
-Cite concrete code or runtime evidence for every finding, and return an empty `findings` array when every checked path is sound.
-Reserve findings for realistic defects whose real-world impact justifies the fix complexity. Record vanishingly narrow millisecond timing races between rare user actions, unavoidable cross-service transaction boundaries, and defensive-boilerplate suggestions in ruled_out instead of findings.";
+Report findings backed by exact code or runtime evidence with a concrete failure mode, violated requirement, or concrete maintenance burden, and return an empty `findings` array when every checked path is sound.";
 
 /// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,7 +56,7 @@ pub enum ReasoningStrategy {
     /// Inherit explicit `AgentLoopConfig` reasoning settings verbatim.
     #[default]
     Explicit,
-    /// Per-role adaptive defaults (`medium`/`low` lenses, `high`/`low` security,
+    /// Per-role adaptive defaults (`medium` standard lenses, `high`/`medium` security,
     /// `high`/`medium` verifier, `medium` brief).
     Adaptive,
     /// Uniform effort level applied across every stage.
@@ -254,7 +253,8 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             vcfg.reasoning_effort = effort;
             vcfg.routine_reasoning_effort = routine;
             let mut backend =
-                LlmSkepticVerifierBackend::from_agent_config(Arc::clone(&self.client), vcfg);
+                LlmSkepticVerifierBackend::from_agent_config(Arc::clone(&self.client), vcfg)
+                    .with_system_base(self.system_base.clone());
             if self.enable_verifier_shell {
                 backend = backend.with_isolation(Arc::clone(&self.isolation));
             }

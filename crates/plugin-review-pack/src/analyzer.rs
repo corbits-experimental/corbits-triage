@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
-use triage_git::domain::{CodeAnchor, PrFindingExt};
+use triage_git::domain::{CodeAnchor, PrFindingExt, PrSeverity};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
 use triage_proto::artifact::{ArtifactReader, ContextScope};
@@ -46,8 +46,9 @@ impl ShellAgentAnalyzer {
         spec: AnalyzerSpec,
         client: Arc<dyn LlmClient>,
         isolation: Arc<dyn Isolation>,
-        config: AgentLoopConfig,
+        mut config: AgentLoopConfig,
     ) -> Result<Self, KeyError> {
+        config.max_turns = effective_max_turns(config.max_turns, spec.max_turns);
         Ok(Self {
             plugin_id: PluginId::parse(spec.plugin_id)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
@@ -170,7 +171,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         let findings = decoded
             .findings
             .into_iter()
-            .map(|item| map_finding(&self.plugin_id, item))
+            .map(|item| map_finding(&self.plugin_id, item, self.spec.max_severity))
             .collect::<Result<Vec<_>, _>>()?;
         let ruled_out = decoded
             .ruled_out
@@ -203,11 +204,22 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
     }
 }
 
+fn effective_max_turns(config_limit: Option<usize>, spec_limit: Option<usize>) -> Option<usize> {
+    match (config_limit, spec_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn map_finding(
     plugin_id: &PluginId,
     item: StructuredFinding,
+    max_severity: Option<PrSeverity>,
 ) -> Result<Finding<CodePrDomain>, KeyError> {
     let rule_id = normalize_rule_id(plugin_id, &item.rule)?;
+    let severity = max_severity.map_or(item.severity, |cap| item.severity.min(cap));
     let (scope, location) = match &item.anchor {
         Some(CodeAnchor {
             path,
@@ -227,7 +239,7 @@ fn map_finding(
         anchor: item.anchor,
         confidence_bps: item.confidence_bps,
         ext: PrFindingExt {
-            severity: item.severity,
+            severity,
             evidence: item.evidence,
             fixes: item.fixes,
         },

@@ -8,11 +8,13 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use triage_git::CodePrDomain;
+use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::CodeAnchor;
 #[cfg(feature = "native")]
-use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, read_line_window_bounded};
+use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, git_show_bounded, read_line_window_bounded};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
+use triage_proto::artifact::ContextScope;
 use triage_proto::builtin::verifier::{
     FindingVerdict, VerifierBackend, VerifierDecision, VerifierError,
 };
@@ -20,6 +22,9 @@ use triage_proto::domain::Finding;
 use triage_proto::isolation::Isolation;
 use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
+
+use crate::SYSTEM_BASE_PROMPT;
+use crate::sections::build_full_system_prompt;
 
 #[cfg(not(feature = "native"))]
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -29,23 +34,29 @@ pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 /// Default steering nudge interval for shell-enabled verifier runs.
 pub const VERIFIER_STEER_EVERY_TURNS: usize = 6;
 
-const VERIFIER_SYSTEM_PROMPT_NO_TOOLS: &str = "\
-You are the Triage Skeptic Verifier.
-Verify every candidate finding against the pre-loaded source code excerpts.
-Keep a finding only when concrete source code evidence proves a realistic defect whose real-world impact justifies the fix complexity.
-Dismiss a finding when surrounding guards, types, or control flow disprove the claim, prove it is unreachable or speculative noise, identify it as a duplicate of another kept finding, or show it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
-When multiple findings report the same root defect or code location across lenses, keep the single strongest finding (highest severity, most precise anchor and evidence) and dismiss the other copies with reason \"Duplicate of #<kept-id>: <same defect>\".
-Return strict JSON covering every candidate id exactly once:
+const VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS: &str = "\
+### Skeptic Verifier Task
+You are now acting as the Triage Skeptic Verifier.
+Verify every candidate finding below against the shared diff, linked context documents, and pre-loaded source excerpts.
+Keep every code-evidenced finding by default. Dismiss a finding ONLY when one of these four gates is proved:
+1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
+2. The code path is unreachable or the caller trigger is impossible under existing types, schemas, or guards.
+3. It is a purely speculative or cosmetic nitpick, or defensive boilerplate around impossible states, with no concrete failure mode, violated requirement, or concrete simplicity/busywork burden.
+4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same defect>\").
+Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
-const VERIFIER_SYSTEM_PROMPT_WITH_SHELL: &str = "\
-You are the Triage Skeptic Verifier.
-Verify every candidate finding against the pre-loaded source excerpts and the full read-only repository checkout in your workspace.
-Keep a finding only when concrete code or runtime evidence proves a realistic defect whose real-world impact justifies the fix complexity.
-When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
-Dismiss a finding when concrete code or runtime evidence disproves the claim, proves it is unreachable or speculative noise, identifies it as a duplicate of another kept finding, or shows it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
-When multiple findings report the same root defect or code location across lenses, keep the single strongest finding (highest severity, most precise anchor and evidence) and dismiss the other copies with reason \"Duplicate of #<kept-id>: <same defect>\".
-Batch related checks and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:
+const VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL: &str = "\
+### Skeptic Verifier Task
+You are now acting as the Triage Skeptic Verifier.
+Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, and the full read-only repository checkout in your workspace.
+Keep every code-evidenced finding by default. When a candidate depends on callers, definitions, schemas, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
+Dismiss a finding ONLY when one of these four gates is proved:
+1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
+2. The code path is unreachable or the caller trigger is impossible under existing types, schemas, or guards.
+3. It is a purely speculative or cosmetic nitpick, or defensive boilerplate around impossible states, with no concrete failure mode, violated requirement, or concrete simplicity/busywork burden.
+4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same defect>\").
+Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
 /// LLM-backed [`VerifierBackend`] paired with L0's [`triage_proto::builtin::verifier::SkepticVerifierPostHook`].
@@ -54,6 +65,7 @@ pub struct LlmSkepticVerifierBackend {
     client: Arc<dyn LlmClient>,
     isolation: Option<Arc<dyn Isolation>>,
     agent_config: AgentLoopConfig,
+    system_base: String,
     excerpt_radius: u32,
     max_file_bytes: usize,
 }
@@ -74,9 +86,16 @@ impl LlmSkepticVerifierBackend {
             client,
             isolation: None,
             agent_config,
+            system_base: SYSTEM_BASE_PROMPT.to_owned(),
             excerpt_radius: VERIFIER_EXCERPT_RADIUS,
             max_file_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn with_system_base(mut self, system_base: impl Into<String>) -> Self {
+        self.system_base = system_base.into();
+        self
     }
 
     #[must_use]
@@ -140,12 +159,46 @@ fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding
 }
 
 #[cfg(feature = "native")]
+fn extract_line_window(content: &str, anchor: &CodeAnchor, radius: u32) -> Result<String, String> {
+    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
+        return Err(format!(
+            "invalid line range {}..={} (must be 1-based with start <= end)",
+            anchor.start_line, anchor.end_line
+        ));
+    }
+    let win_start = anchor.start_line.saturating_sub(radius).max(1);
+    let win_end = anchor.end_line.saturating_add(radius);
+    let excerpt: Vec<String> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            (
+                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
+                line,
+            )
+        })
+        .take_while(|(line_no, _)| *line_no <= win_end)
+        .filter(|(line_no, _)| *line_no >= win_start)
+        .map(|(line_no, line)| format!("{line_no}: {line}"))
+        .collect();
+    Ok(excerpt.join("\n"))
+}
+
+#[cfg(feature = "native")]
 fn read_verifier_excerpt(
     repo_root: &Path,
+    head_ref: Option<&str>,
     anchor: &CodeAnchor,
     radius: u32,
     max_file_bytes: usize,
 ) -> Result<String, String> {
+    // Prefer git object at head_ref so detached or historical reviews never read stale working-tree lines.
+    if let Some(rev) = head_ref
+        && !rev.trim().is_empty()
+        && let Ok(blob) = git_show_bounded(repo_root, rev, &anchor.path, max_file_bytes)
+    {
+        return extract_line_window(&blob, anchor, radius);
+    }
     read_line_window_bounded(repo_root, anchor, radius, max_file_bytes)
         .map_err(|err| err.to_string())
 }
@@ -153,6 +206,7 @@ fn read_verifier_excerpt(
 #[cfg(not(feature = "native"))]
 fn read_verifier_excerpt(
     _repo_root: &Path,
+    _head_ref: Option<&str>,
     _anchor: &CodeAnchor,
     _radius: u32,
     _max_file_bytes: usize,
@@ -170,11 +224,12 @@ pub fn build_verifier_evidence_pack(
     max_file_bytes: usize,
 ) -> String {
     let candidates = unique_candidates(findings);
-    render_verifier_evidence_pack(repo_root, &candidates, radius, max_file_bytes)
+    render_verifier_evidence_pack(repo_root, None, &candidates, radius, max_file_bytes)
 }
 
 fn render_verifier_evidence_pack(
     repo_root: &Path,
+    head_ref: Option<&str>,
     candidates: &[(usize, &Finding<CodePrDomain>)],
     radius: u32,
     max_file_bytes: usize,
@@ -198,7 +253,7 @@ fn render_verifier_evidence_pack(
                     "- anchor: {}:{}..={}",
                     anchor.path, anchor.start_line, anchor.end_line
                 );
-                match read_verifier_excerpt(repo_root, anchor, radius, max_file_bytes) {
+                match read_verifier_excerpt(repo_root, head_ref, anchor, radius, max_file_bytes) {
                     Ok(excerpt) => {
                         let nl = if excerpt.ends_with('\n') { "" } else { "\n" };
                         let _ = write!(out, "```text\n{excerpt}{nl}```\n");
@@ -224,26 +279,41 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let reader = ctx.view(ContextScope::Full);
+        let system_prompt = if let Ok(diff) = reader.get_required::<DiffArtifact>() {
+            build_full_system_prompt(&self.system_base, &diff.payload, reader).map_err(|err| {
+                VerifierError::new(format!("failed to build verifier context: {err}"))
+            })?
+        } else {
+            self.system_base.clone()
+        };
         let evidence_pack = render_verifier_evidence_pack(
             &ctx.review().repo_root,
+            Some(ctx.review().head_ref.as_str()),
             &candidates,
             self.excerpt_radius,
             self.max_file_bytes,
         );
+        let task_instructions = if self.isolation.is_some() {
+            VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL
+        } else {
+            VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS
+        };
+        let user_prompt = format!("{task_instructions}\n\n{evidence_pack}");
         let (messages, raw_content) = if let Some(isolation) = &self.isolation {
             let run = run_shell_agent_loop(
                 self.client.as_ref(),
                 isolation.as_ref(),
-                VERIFIER_SYSTEM_PROMPT_WITH_SHELL,
-                &evidence_pack,
+                &system_prompt,
+                &user_prompt,
                 &self.agent_config,
             )
             .map_err(|err| VerifierError::new(format!("verifier agent loop failed: {err}")))?;
             (run.messages, run.content)
         } else {
             let messages = vec![
-                ChatMessage::system(VERIFIER_SYSTEM_PROMPT_NO_TOOLS),
-                ChatMessage::user(evidence_pack),
+                ChatMessage::system(system_prompt),
+                ChatMessage::user(user_prompt),
             ];
             let resp = self
                 .client

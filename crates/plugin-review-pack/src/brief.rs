@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use triage_git::CodePrDomain;
-use triage_git::artifacts::DocsBundleArtifact;
+use triage_git::artifacts::{ChangedFilesArtifact, DocsBundleArtifact};
 use triage_git::domain::PrOutcome;
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
@@ -14,10 +14,12 @@ use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
 use triage_proto::stages::{
     AnchorPlacement, Brief, BriefFinding, BriefStageInput, BriefSynthesizer, ReadOnlyContext,
+    VerificationStatus,
 };
 
 use crate::response::OneOrMany;
 
+const BRIEF_SCHEMA_HINT: &str = "{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[],\"route_to_person\":null|{\"owner\":\"...\",\"reason\":\"...\"}}";
 const BRIEF_SYSTEM_PROMPT: &str = "\
 You are the Triage Brief Synthesizer.
 Write a concise executive review summary in American English using ASD-STE100: active voice, short plain sentences of at most 25 words, and full words without contractions.
@@ -25,8 +27,7 @@ Write `summary` and `open_questions` strictly in plain reviewer-facing language 
 Set `route_to_person` strictly when the pull request requires an unresolved external human decision or approval (such as legal, compliance, partner notice, or an open stakeholder question with no binding answer in linked docs); set `route_to_person` to `null` for code fixes governed by existing specs or clean reviews.
 Return strict JSON with this schema:
 {\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[\"<optional concise reviewer question>\"],\"route_to_person\":null|{\"owner\":\"<team or role>\",\"reason\":\"<why human approval is required>\"}}";
-
-const BRIEF_SCHEMA_HINT: &str = "{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[],\"route_to_person\":null|{\"owner\":\"...\",\"reason\":\"...\"}}";
+const MAX_BRIEF_CHANGED_FILES: usize = 40;
 
 /// Single-turn no-tools Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
 #[derive(Debug, Clone)]
@@ -77,6 +78,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
         ctx: &ReadOnlyContext<CodePrDomain>,
     ) -> Result<Brief<CodePrDomain>, StageError> {
         let reader = ctx.view(ContextScope::Full);
+        let changed_files = reader.get::<ChangedFilesArtifact>()?;
         let docs = reader.get::<DocsBundleArtifact>()?;
         let renderable_keys = reader.list_renderable_keys();
         let policy = &ctx.policy().policy;
@@ -128,7 +130,9 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             ChatMessage::system(BRIEF_SYSTEM_PROMPT),
             ChatMessage::user(build_brief_prompt(
                 &brief_findings,
+                changed_files.as_ref().map(|r| &r.payload),
                 docs.as_ref().map(|r| &r.payload),
+                &input.verification,
                 blocking,
                 &default_outcome,
             )),
@@ -178,11 +182,39 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
 
 fn build_brief_prompt(
     findings: &[BriefFinding<CodePrDomain>],
+    changed_files: Option<&ChangedFilesArtifact>,
     docs: Option<&DocsBundleArtifact>,
+    verification: &VerificationStatus,
     blocking: bool,
     outcome: &PrOutcome,
 ) -> String {
     let mut out = format!("Outcome: {outcome:?} (blocking: {blocking})\n");
+    let is_fallback = matches!(
+        verification,
+        VerificationStatus::FallbackPreservedRaw { .. }
+    );
+    if let VerificationStatus::FallbackPreservedRaw { reason, raw_count } = verification {
+        let _ = writeln!(
+            out,
+            "Verification fallback: skeptic verification failed and preserved {raw_count} unverified raw finding(s) ({reason})."
+        );
+    }
+    if let Some(cf) = changed_files
+        && !cf.files.is_empty()
+    {
+        let _ = writeln!(out, "\n## Changed Files ({})", cf.files.len());
+        for entry in cf.files.iter().take(MAX_BRIEF_CHANGED_FILES) {
+            let _ = writeln!(
+                out,
+                "- {} (+{}/-{})",
+                entry.path, entry.additions, entry.deletions
+            );
+        }
+        let extra = cf.files.len().saturating_sub(MAX_BRIEF_CHANGED_FILES);
+        if extra > 0 {
+            let _ = writeln!(out, "- ... and {extra} more file(s)");
+        }
+    }
     if let Some(bundle) = docs
         && !bundle.docs.is_empty()
     {
@@ -195,7 +227,11 @@ fn build_brief_prompt(
             );
         }
     }
-    out.push_str("\n## Verified Visible Findings\n");
+    if is_fallback {
+        out.push_str("\n## Visible Findings (Unverified Fallback)\n");
+    } else {
+        out.push_str("\n## Verified Visible Findings\n");
+    }
     let mut visible = 0usize;
     for bf in findings
         .iter()
