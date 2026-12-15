@@ -2,6 +2,9 @@
 name = "plugin-dep-delta"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "L2 dependency manifest delta gather plugin for Triage"
 
 [dependencies]
 semver = { workspace = true }

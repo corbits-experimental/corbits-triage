@@ -2,6 +2,8 @@
 name = "triage-proto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
 description = "L0 protocol crate for the typed 6-stage Triage architecture"
 
 [dependencies]

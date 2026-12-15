@@ -59,6 +59,12 @@ impl LlmSkepticVerifierBackend {
     pub fn new(client: Arc<dyn LlmClient>, model: impl Into<String>) -> Self {
         let mut agent_config = AgentLoopConfig::new(model);
         agent_config.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
+        Self::from_agent_config(client, agent_config)
+    }
+
+    /// Creates an [`LlmSkepticVerifierBackend`] using `client` and an explicit [`AgentLoopConfig`].
+    #[must_use]
+    pub fn from_agent_config(client: Arc<dyn LlmClient>, agent_config: AgentLoopConfig) -> Self {
         Self {
             client,
             isolation: None,

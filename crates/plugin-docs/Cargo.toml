@@ -2,6 +2,9 @@
 name = "plugin-docs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "L2 pull request and linked-document gather plugin for Triage"
 
 [dependencies]
 triage-git = { path = "../triage-git" }

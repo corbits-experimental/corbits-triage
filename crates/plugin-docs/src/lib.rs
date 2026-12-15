@@ -1,4 +1,4 @@
-//! Pure-std L2 Gather plugin producing full-audience PR and linked-document context
+//! L2 Gather plugin producing full-audience PR and linked-document context
 //! ([`DocsBundleArtifact`], `triage.docs/context`).
 //!
 //! ```no_run
@@ -247,10 +247,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: Option<usize>) -> String {
         return text.to_owned();
     };
     let slice_utf8 = |max: usize| {
-        let mut end = max.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(max);
         text.get(..end).unwrap_or_default()
     };
     let Some(budget) = limit.checked_sub(TRUNCATION_MARKER.len()) else {

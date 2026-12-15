@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
-use triage_git::artifacts::{
-    ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FactsArtifact, RegressionsArtifact,
-};
+use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
 use triage_git::domain::{CodeAnchor, PrFindingExt};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
@@ -83,8 +81,6 @@ impl ShellAgentAnalyzer {
         artifacts: ArtifactReader<'_>,
     ) -> Result<String, StageError> {
         let changed_files = artifacts.get_required::<ChangedFilesArtifact>()?;
-        let regressions = artifacts.get::<RegressionsArtifact>()?;
-        let facts = artifacts.get::<FactsArtifact>()?;
         let extra_lean: Vec<(String, String)> = artifacts
             .context_sections_for(Audience::Lean)
             .into_iter()
@@ -92,14 +88,7 @@ impl ShellAgentAnalyzer {
             .collect();
         // Pass `flowchart = None` so `LeanOnly` and `Full` analyzers share an identical
         // byte-for-byte lean KV-cache prefix (`FlowchartArtifact` has `Audience::Renderable`).
-        let lean_sections = render_lean_sections(
-            diff,
-            &changed_files.payload,
-            regressions.as_ref().map(|r| &r.payload),
-            facts.as_ref().map(|r| &r.payload),
-            None,
-            &extra_lean,
-        );
+        let lean_sections = render_lean_sections(diff, &changed_files.payload, None, &extra_lean);
         let lean_prefix = build_shared_prefix(&self.system_base, &lean_sections);
         if self.spec.scope != ContextScope::Full {
             return Ok(lean_prefix);

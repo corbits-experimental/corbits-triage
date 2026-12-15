@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{
-    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FactsArtifact,
-    FlowchartArtifact, PrFact, RegressionSignal, RegressionsArtifact,
+    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
 };
 use triage_git::diff::{
     DiffHunk, DiffLineKind, FileStatus, ParsedDiff, is_line_in_diff_hunks, parse_unified_diff,
@@ -401,7 +400,7 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
 
 #[test]
 fn shared_artifacts_store_and_audience_enforcement() -> TestResult {
-    // Store and retrieve all 6 shared ArtifactSpec types with Audience enforcement.
+    // Store and retrieve all 4 shared ArtifactSpec types with Audience enforcement.
     let git_plugin = PluginId::parse("triage.git")?;
     let docs_plugin = PluginId::parse("triage.docs")?;
     let ver = PluginVersion::parse("0.1.0")?;
@@ -420,20 +419,6 @@ fn shared_artifacts_store_and_audience_enforcement() -> TestResult {
             deletions: 0,
         }],
     };
-    let regressions = RegressionsArtifact {
-        signals: vec![RegressionSignal {
-            path: "a.rs".to_owned(),
-            kind: "missing-test".to_owned(),
-            detail: "added function without test".to_owned(),
-            anchor: Some(CodeAnchor::single_line("a.rs", 2)),
-        }],
-    };
-    let facts = FactsArtifact {
-        facts: vec![PrFact {
-            key: "changed_files".to_owned(),
-            value: "1".to_owned(),
-        }],
-    };
     let flowchart = FlowchartArtifact {
         title: "PR Change Flow".to_owned(),
         mermaid: "flowchart LR\n  A[a.rs] --> B[b()]".to_owned(),
@@ -449,8 +434,6 @@ fn shared_artifacts_store_and_audience_enforcement() -> TestResult {
 
     store.put(&diff_artifact, &git_plugin, &ver)?;
     store.put(&changed_files, &git_plugin, &ver)?;
-    store.put(&regressions, &git_plugin, &ver)?;
-    store.put(&facts, &git_plugin, &ver)?;
     store.put(&flowchart, &git_plugin, &ver)?;
     store.put(&docs, &docs_plugin, &ver)?;
 
@@ -460,11 +443,6 @@ fn shared_artifacts_store_and_audience_enforcement() -> TestResult {
         lean.get_required::<ChangedFilesArtifact>()?.payload,
         changed_files
     );
-    assert_eq!(
-        lean.get_required::<RegressionsArtifact>()?.payload,
-        regressions
-    );
-    assert_eq!(lean.get_required::<FactsArtifact>()?.payload, facts);
     assert!(matches!(
         lean.get::<FlowchartArtifact>(),
         Err(StoreError::AudienceDenied { .. })
@@ -482,11 +460,6 @@ fn shared_artifacts_store_and_audience_enforcement() -> TestResult {
         ChangedFilesArtifact::key()?.as_str(),
         "triage.git/changed-files"
     );
-    assert_eq!(
-        RegressionsArtifact::key()?.as_str(),
-        "triage.git/regressions"
-    );
-    assert_eq!(FactsArtifact::key()?.as_str(), "triage.git/facts");
     assert_eq!(FlowchartArtifact::key()?.as_str(), "triage.git/flowchart");
     assert_eq!(DocsBundleArtifact::key()?.as_str(), "triage.docs/context");
 

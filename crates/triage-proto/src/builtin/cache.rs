@@ -1,7 +1,7 @@
 //! Thread-safe in-memory [`GatherCache`] implementation with hit/miss/write metrics.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::artifact::ArtifactBundle;
 use crate::hooks::StageError;
@@ -52,14 +52,17 @@ impl InMemoryGatherCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    fn lock(&self) -> Result<MutexGuard<'_, CacheInner>, StageError> {
+        self.inner
+            .lock()
+            .map_err(|_| StageError::execution("gather-cache", "cache mutex poisoned"))
+    }
 }
 
 impl GatherCache for InMemoryGatherCache {
     fn get(&self, key: &CacheKey) -> Result<Option<ArtifactBundle>, StageError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| StageError::execution("gather-cache", "cache mutex poisoned"))?;
+        let mut guard = self.lock()?;
         if let Some(bundle) = guard.entries.get(key).cloned() {
             guard.hits += 1;
             Ok(Some(bundle))
@@ -70,10 +73,7 @@ impl GatherCache for InMemoryGatherCache {
     }
 
     fn put(&self, key: CacheKey, bundle: ArtifactBundle) -> Result<(), StageError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| StageError::execution("gather-cache", "cache mutex poisoned"))?;
+        let mut guard = self.lock()?;
         guard.entries.insert(key, bundle);
         guard.writes += 1;
         Ok(())

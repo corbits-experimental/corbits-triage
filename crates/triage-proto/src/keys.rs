@@ -1,9 +1,13 @@
 //! Validated identifier newtypes, rule patterns, and SHA-256 digests.
 
 use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+
+const ERR_ASCII_TOKEN: &str = "must be non-empty ASCII graphic characters";
+const ERR_SHA256_HEX: &str = "must be a 64-char lowercase hex SHA-256 digest";
 
 /// Validation error returned when parsing or constructing a typed key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -26,13 +30,13 @@ const fn is_lower_or_digit(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-const fn validate_dot_separated(s: &str, require_dot: bool) -> bool {
+const fn validate_segments(s: &str, allow_dot: bool, require_dot: bool) -> bool {
     let mut bytes = s.as_bytes();
     let mut dots: usize = 0;
     let mut at_start = true;
     while let [byte, rest @ ..] = bytes {
         if *byte == b'.' {
-            if at_start {
+            if !allow_dot || at_start {
                 return false;
             }
             dots += 1;
@@ -53,38 +57,25 @@ const fn validate_dot_separated(s: &str, require_dot: bool) -> bool {
 /// Validates a single lowercase identifier segment: `[a-z0-9][a-z0-9_-]*`.
 #[must_use]
 pub const fn validate_static_segment(s: &str) -> bool {
-    let [first, rest @ ..] = s.as_bytes() else {
-        return false;
-    };
-    if !is_lower_or_digit(*first) {
-        return false;
-    }
-    let mut bytes = rest;
-    while let [byte, tail @ ..] = bytes {
-        if !is_lower_or_digit(*byte) && *byte != b'-' && *byte != b'_' {
-            return false;
-        }
-        bytes = tail;
-    }
-    true
+    validate_segments(s, false, false)
 }
 
 /// Validates a [`PluginId`] in `org.name` format.
 #[must_use]
 pub const fn validate_static_plugin_id(s: &str) -> bool {
-    validate_dot_separated(s, true)
+    validate_segments(s, true, true)
 }
 
 /// Validates a [`SchemaId`] in dotted lowercase format.
 #[must_use]
 pub const fn validate_static_schema_id(s: &str) -> bool {
-    validate_dot_separated(s, true)
+    validate_segments(s, true, true)
 }
 
 /// Validates an artifact or rule member name: `[a-z0-9][a-z0-9._-]*`.
 #[must_use]
 pub const fn validate_static_member_segment(s: &str) -> bool {
-    validate_dot_separated(s, false)
+    validate_segments(s, true, false)
 }
 
 fn is_ascii_token(s: &str) -> bool {
@@ -139,11 +130,11 @@ fn encode_hex(digest: &[u8]) -> String {
     out
 }
 
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+fn sha256_hex(data: &[u8]) -> String {
     encode_hex(&Sha256::digest(data))
 }
 
-pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
+fn sha256_parts(parts: &[&[u8]]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
         let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
@@ -153,11 +144,47 @@ pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
     encode_hex(&hasher.finalize())
 }
 
-macro_rules! impl_key_traits {
-    ($name:ident) => {
+macro_rules! define_validated_key {
+    (@parse_traits $name:ident, |$raw:ident: String| $parse_owned:expr) => {
+        impl FromStr for $name {
+            type Err = KeyError;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+        impl TryFrom<&str> for $name {
+            type Error = KeyError;
+            fn try_from(raw: &str) -> Result<Self, Self::Error> {
+                Self::parse(raw)
+            }
+        }
+        impl TryFrom<String> for $name {
+            type Error = KeyError;
+            fn try_from($raw: String) -> Result<Self, Self::Error> {
+                $parse_owned
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let $raw = String::deserialize(d)?;
+                ($parse_owned).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+    (@common $(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
         impl $name {
+            /// Returns the underlying validated string slice.
             #[must_use]
             pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
                 &self.0
             }
         }
@@ -171,163 +198,128 @@ macro_rules! impl_key_traits {
                 s.serialize_str(&self.0)
             }
         }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                Self::parse(String::deserialize(d)?).map_err(serde::de::Error::custom)
-            }
-        }
+        define_validated_key!(@parse_traits $name, |raw: String| Self::parse(raw));
     };
-}
+    ($(
+        $(#[$meta:meta])*
+        $name:ident => $check:expr, $msg:expr;
+    )+) => {
+        $(
+            define_validated_key!(@common $(#[$meta])* $name);
 
-macro_rules! validated_key {
-    ($(#[$meta:meta])* $name:ident, $check:expr, $msg:literal) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-        impl_key_traits!($name);
-        impl $name {
-            /// Parses and validates a key value.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`KeyError`] if `raw` violates key format rules.
-            pub fn parse(raw: impl Into<String>) -> Result<Self, KeyError> {
-                let s = raw.into();
-                if !$check(&s) {
-                    return Err(KeyError::new(stringify!($name), $msg));
+            impl $name {
+                /// Parses and validates a key value.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`KeyError`] if `raw` violates key format rules.
+                pub fn parse(raw: impl Into<String>) -> Result<Self, KeyError> {
+                    let s = raw.into();
+                    if !$check(&s) {
+                        return Err(KeyError::new(stringify!($name), $msg));
+                    }
+                    Ok(Self(s))
                 }
-                Ok(Self(s))
             }
-        }
+        )+
     };
 }
 
-macro_rules! namespaced_key {
-    ($(#[$meta:meta])* $name:ident) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-        impl_key_traits!($name);
-        impl $name {
-            /// Parses a `<pluginId>/<member>` key.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`KeyError`] if `raw` lacks a valid plugin prefix or member suffix.
-            pub fn parse(raw: impl Into<String>) -> Result<Self, KeyError> {
-                let s = raw.into();
-                let _ = split_namespaced(stringify!($name), &s)?;
-                Ok(Self(s))
-            }
+macro_rules! define_namespaced_key {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident;
+    )+) => {
+        $(
+            define_validated_key!(@common $(#[$meta])* $name);
 
-            /// Constructs a key under `plugin` with member `member`.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`KeyError`] if `member` is invalid.
-            pub fn from_parts(plugin: &PluginId, member: &str) -> Result<Self, KeyError> {
-                if !validate_static_member_segment(member) {
-                    return Err(KeyError::new(stringify!($name), format!("invalid member '{member}'")));
+            impl $name {
+                /// Parses a `<pluginId>/<member>` key.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`KeyError`] if `raw` lacks a valid plugin prefix or member suffix.
+                pub fn parse(raw: impl Into<String>) -> Result<Self, KeyError> {
+                    let s = raw.into();
+                    let _ = split_namespaced(stringify!($name), &s)?;
+                    Ok(Self(s))
                 }
-                Ok(Self(format!("{}/{member}", plugin.as_str())))
-            }
 
-            /// Constructs a key from static plugin and member literals.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`KeyError`] if either literal fails validation.
-            pub fn new_static(plugin: &'static str, member: &'static str) -> Result<Self, KeyError> {
-                Self::from_parts(&PluginId::parse(plugin)?, member)
-            }
+                /// Constructs a key under `plugin` with member `member`.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`KeyError`] if `member` is invalid.
+                pub fn from_parts(plugin: &PluginId, member: &str) -> Result<Self, KeyError> {
+                    if !validate_static_member_segment(member) {
+                        return Err(KeyError::new(
+                            stringify!($name),
+                            format!("invalid member '{member}'"),
+                        ));
+                    }
+                    Ok(Self(format!("{}/{member}", plugin.as_str())))
+                }
 
-            #[must_use]
-            pub fn plugin_prefix(&self) -> &str {
-                self.0.split_once('/').map_or("", |(p, _)| p)
-            }
+                /// Constructs a key from static plugin and member literals.
+                ///
+                /// # Errors
+                ///
+                /// Returns [`KeyError`] if either literal fails validation.
+                pub fn new_static(plugin: &'static str, member: &'static str) -> Result<Self, KeyError> {
+                    Self::from_parts(&PluginId::parse(plugin)?, member)
+                }
 
-            #[must_use]
-            pub fn plugin_id(&self) -> PluginId {
-                PluginId(self.plugin_prefix().to_owned())
-            }
+                /// Returns the `<pluginId>` prefix before `/`.
+                #[must_use]
+                pub fn plugin_prefix(&self) -> &str {
+                    self.0.split_once('/').map_or("", |(p, _)| p)
+                }
 
-            #[must_use]
-            pub fn member_name(&self) -> &str {
-                self.0.split_once('/').map_or("", |(_, n)| n)
+                /// Returns the owning [`PluginId`] prefix.
+                #[must_use]
+                pub fn plugin_id(&self) -> PluginId {
+                    PluginId(self.plugin_prefix().to_owned())
+                }
+
+                /// Returns the `<member>` suffix after `/`.
+                #[must_use]
+                pub fn member_name(&self) -> &str {
+                    self.0.split_once('/').map_or("", |(_, n)| n)
+                }
             }
-        }
+        )+
     };
 }
 
-validated_key!(
+define_validated_key! {
     /// Namespaced identifier for a reviewed subject (`<system>:<subject-id>`).
-    SubjectKey,
-    is_subject_key,
-    "expected '<system>:<subject-id>'"
-);
-validated_key!(
+    SubjectKey => is_subject_key, "expected '<system>:<subject-id>'";
     /// Non-empty ASCII identifier for a specific revision of a subject.
-    RevisionKey,
-    is_ascii_token,
-    "must be non-empty ASCII graphic characters"
-);
-validated_key!(
+    RevisionKey => is_ascii_token, ERR_ASCII_TOKEN;
     /// Unique identifier for a single review run.
-    RunId,
-    is_ascii_token,
-    "must be non-empty ASCII graphic characters"
-);
-validated_key!(
+    RunId => is_ascii_token, ERR_ASCII_TOKEN;
     /// Dotted lowercase plugin identifier (`<org>.<name>`).
-    PluginId,
-    validate_static_plugin_id,
-    "must match '<org>.<name>' lowercase dotted format"
-);
-validated_key!(
+    PluginId => validate_static_plugin_id, "must match '<org>.<name>' lowercase dotted format";
     /// Non-empty ASCII plugin version string (forbids `/`).
-    PluginVersion,
-    is_plugin_version,
-    "must be non-empty ASCII without '/'"
-);
-validated_key!(
+    PluginVersion => is_plugin_version, "must be non-empty ASCII without '/'";
     /// Dotted lowercase schema identifier (for example, `triage.diff.hunks.v1`).
-    SchemaId,
-    validate_static_schema_id,
-    "must be lowercase dotted schema id"
-);
-validated_key!(
+    SchemaId => validate_static_schema_id, "must be lowercase dotted schema id";
     /// SHA-256 hex digest of a canonical [`crate::domain::Policy`] encoding.
-    PolicyHash,
-    is_sha256_hex,
-    "must be a 64-char lowercase hex SHA-256 digest"
-);
-validated_key!(
+    PolicyHash => is_sha256_hex, ERR_SHA256_HEX;
     /// Stable 64-character SHA-256 fingerprint used to deduplicate findings across runs.
-    Fingerprint,
-    is_sha256_hex,
-    "must be a 64-char lowercase hex SHA-256 digest"
-);
-validated_key!(
+    Fingerprint => is_sha256_hex, ERR_SHA256_HEX;
     /// Deterministic SHA-256 cache key for a single Gather plugin execution.
-    CacheKey,
-    is_sha256_hex,
-    "must be a 64-char lowercase hex SHA-256 digest"
-);
-validated_key!(
+    CacheKey => is_sha256_hex, ERR_SHA256_HEX;
     /// SHA-256 hex digest of an arbitrary byte slice.
-    ContentHash,
-    is_sha256_hex,
-    "must be a 64-char lowercase hex SHA-256 digest"
-);
+    ContentHash => is_sha256_hex, ERR_SHA256_HEX;
+}
 
-namespaced_key!(
+define_namespaced_key! {
     /// Plugin-namespaced artifact key (`<pluginId>/<name>`).
-    ArtifactKey
-);
-namespaced_key!(
+    ArtifactKey;
     /// Plugin-namespaced rule identifier (`<pluginId>/<rule>`).
-    RuleId
-);
+    RuleId;
+}
 
 impl RuleId {
     #[must_use]
@@ -386,11 +378,7 @@ impl Serialize for RulePattern {
     }
 }
 
-impl<'de> Deserialize<'de> for RulePattern {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-    }
-}
+define_validated_key!(@parse_traits RulePattern, |raw: String| Self::parse(&raw));
 
 impl PolicyHash {
     #[must_use]

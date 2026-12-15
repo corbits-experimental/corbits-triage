@@ -321,10 +321,7 @@ impl ArtifactBatchBuilder {
     ///
     /// Returns [`StoreError`] on key validation, namespace violation, or serialization failure.
     pub fn put<S: ArtifactSpec>(&mut self, payload: &S) -> Result<ArtifactMeta, StoreError> {
-        let blob = encode_blob(payload, None, &self.producer, &self.version)?;
-        let meta = blob.meta.clone();
-        self.entries.push(blob);
-        Ok(meta)
+        self.push(payload, None)
     }
 
     /// Serializes `payload` alongside a [`ContextSection`] and appends it to the batch.
@@ -337,7 +334,15 @@ impl ArtifactBatchBuilder {
         payload: &S,
         section: ContextSection,
     ) -> Result<ArtifactMeta, StoreError> {
-        let blob = encode_blob(payload, Some(section), &self.producer, &self.version)?;
+        self.push(payload, Some(section))
+    }
+
+    fn push<S: ArtifactSpec>(
+        &mut self,
+        payload: &S,
+        section: Option<ContextSection>,
+    ) -> Result<ArtifactMeta, StoreError> {
+        let blob = encode_blob(payload, section, &self.producer, &self.version)?;
         let meta = blob.meta.clone();
         self.entries.push(blob);
         Ok(meta)
@@ -476,14 +481,9 @@ impl ArtifactReader<'_> {
     /// this reader's [`ContextScope`], in deterministic sorted [`ArtifactKey`] order.
     #[must_use]
     pub fn context_sections(&self) -> Vec<ContextSection> {
-        self.store
-            .blobs
-            .values()
-            .filter(|b| {
-                b.meta.audience != Audience::Renderable && self.scope.allows(b.meta.audience)
-            })
-            .filter_map(|b| b.section.as_ref().filter(|s| !s.is_empty()).cloned())
-            .collect()
+        self.collect_sections(|audience| {
+            audience != Audience::Renderable && self.scope.allows(audience)
+        })
     }
 
     /// Returns all non-empty [`ContextSection`]s matching `audience`, in sorted key order.
@@ -492,10 +492,14 @@ impl ArtifactReader<'_> {
         if audience == Audience::Renderable || !self.scope.allows(audience) {
             return Vec::new();
         }
+        self.collect_sections(|candidate| candidate == audience)
+    }
+
+    fn collect_sections(&self, allow: impl Fn(Audience) -> bool) -> Vec<ContextSection> {
         self.store
             .blobs
             .values()
-            .filter(|b| b.meta.audience == audience)
+            .filter(|b| allow(b.meta.audience))
             .filter_map(|b| b.section.as_ref().filter(|s| !s.is_empty()).cloned())
             .collect()
     }
@@ -524,10 +528,7 @@ impl TypedBlobStore {
         producer: &PluginId,
         version: &PluginVersion,
     ) -> Result<ArtifactMeta, StoreError> {
-        let blob = encode_blob(payload, None, producer, version)?;
-        let meta = blob.meta.clone();
-        self.blobs.insert(meta.key.clone(), blob);
-        Ok(meta)
+        self.insert(payload, None, producer, version)
     }
 
     /// Encodes and inserts a single artifact with a [`ContextSection`].
@@ -542,7 +543,17 @@ impl TypedBlobStore {
         producer: &PluginId,
         version: &PluginVersion,
     ) -> Result<ArtifactMeta, StoreError> {
-        let blob = encode_blob(payload, Some(section), producer, version)?;
+        self.insert(payload, Some(section), producer, version)
+    }
+
+    fn insert<S: ArtifactSpec>(
+        &mut self,
+        payload: &S,
+        section: Option<ContextSection>,
+        producer: &PluginId,
+        version: &PluginVersion,
+    ) -> Result<ArtifactMeta, StoreError> {
+        let blob = encode_blob(payload, section, producer, version)?;
         let meta = blob.meta.clone();
         self.blobs.insert(meta.key.clone(), blob);
         Ok(meta)

@@ -2,9 +2,7 @@
 
 use std::path::Path;
 
-use triage_git::artifacts::{
-    ChangedFilesArtifact, DiffArtifact, FactsArtifact, RegressionsArtifact,
-};
+use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
 use triage_llm::client::ReasoningEffort;
 use triage_proto::artifact::{ArtifactSpec, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
@@ -22,7 +20,7 @@ const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors c
 
 const INTENT_INSTRUCTIONS: &str = "\
 ### Intent, Necessity & Scope
-Review the pull request through this lens using the shared diff, pull request facts, linked documents, and workspace checkout:
+Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
 1. Verify that the implementation satisfies every stated requirement and explicit constraint in the pull request and linked specs.
 2. Inspect full changed files, callers, and `git log` history in the workspace when needed to confirm concrete intent gaps, broken user-facing behavior, or undeclared behavioral shifts.
 3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral or requirement defects.
@@ -30,7 +28,7 @@ Review the pull request through this lens using the shared diff, pull request fa
 
 const ARCHITECTURE_INSTRUCTIONS: &str = "\
 ### Architecture, Patterns & Ownership Boundaries
-Review the pull request through this lens using the shared diff, facts, linked documents, and workspace checkout:
+Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
 1. Inspect full changed modules and sibling implementations in the workspace to verify layer boundaries, repository conventions, and single sources of truth for state or policy.
 2. Report concrete defects such as logic placed in the wrong layer, duplicated control paths, broken public exports, leaky abstractions, or resource teardown bugs.
 3. Report code changes that leave documented invariants, schemas, or module contracts stale.
@@ -117,12 +115,7 @@ pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
 /// # Errors
 /// Returns [`KeyError`] if any static artifact key fails validation.
 pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
-    let (diff, files, regs, facts) = (
-        DiffArtifact::key()?,
-        ChangedFilesArtifact::key()?,
-        RegressionsArtifact::key()?,
-        FactsArtifact::key()?,
-    );
+    let (diff, files) = (DiffArtifact::key()?, ChangedFilesArtifact::key()?);
     Ok(vec![
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_INTENT,
@@ -137,7 +130,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             name: "Architecture, Patterns & Ownership",
             scope: ContextScope::Full,
             instructions: ARCHITECTURE_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone(), facts.clone()],
+            requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
         },
         AnalyzerSpec {
@@ -145,7 +138,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             name: "Line-by-Line Logic & Edge Cases",
             scope: ContextScope::LeanOnly,
             instructions: LOGIC_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone(), regs.clone(), facts.clone()],
+            requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
         },
         AnalyzerSpec {
@@ -153,7 +146,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             name: "Cross-File Contracts, State & Concurrency",
             scope: ContextScope::LeanOnly,
             instructions: CONTRACTS_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone(), facts.clone()],
+            requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
         },
         AnalyzerSpec {
@@ -161,7 +154,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             name: "Systems & Security Audit",
             scope: ContextScope::LeanOnly,
             instructions: SECURITY_INSTRUCTIONS,
-            requires: vec![diff, files, regs, facts],
+            requires: vec![diff, files],
             only_when_security_paths: false,
         },
     ])

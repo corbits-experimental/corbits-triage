@@ -1,16 +1,16 @@
 //! Typed LLM chat inference contract, native `OpenAI` tool calls, deterministic mock,
-//! and OpenAI-compatible `curl` HTTP client.
+//! and synchronous OpenAI-compatible `ureq` HTTP client.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead as _, Read as _, Write as _};
+use std::fs;
+use std::io::{self, BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem};
 
 use crate::error::LlmError;
 use crate::json::{
@@ -18,25 +18,21 @@ use crate::json::{
     is_empty_sse_stream_error,
 };
 
-/// Default request timeout in seconds for [`OpenAiCompatClient`].
-pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// Default TCP/TLS connect timeout in seconds for [`OpenAiCompatClient`].
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 /// Default maximum response payload size in bytes (4 MiB) for [`OpenAiCompatClient`].
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum number of bounded retries on transient transport or HTTP errors.
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
+/// Default request timeout in seconds for [`OpenAiCompatClient`].
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
-const CURL_HTTP_ERROR_EXIT: i32 = 22;
-const CURL_STATUS_PREFIX: &str = "triage_http_status=";
-const CURL_STATUS_WRITE_OUT: &str = "%{stderr}\ntriage_http_status=%{http_code}\n";
+const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
 const MAX_EMPTY_SSE_RETRIES: u32 = 1;
 const MAX_ERROR_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
-const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_TEMPERATURE_MILLI: u16 = 2_000;
-const SHA256_BASE64_LEN: usize = 44;
 pub(crate) const SHELL_TOOL_NAME: &str = "shell";
-
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Participant role for a single [`ChatMessage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +93,14 @@ impl ReasoningEffort {
     }
 }
 
+impl std::str::FromStr for ReasoningEffort {
+    type Err = LlmError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
 /// Typed `OpenAI` native function tool call for the single `shell` tool schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -124,18 +128,22 @@ impl ChatMessage {
             tool_call_id: None,
         }
     }
+
     #[must_use]
     pub fn system(content: impl Into<String>) -> Self {
         Self::new(ChatRole::System, content)
     }
+
     #[must_use]
     pub fn user(content: impl Into<String>) -> Self {
         Self::new(ChatRole::User, content)
     }
+
     #[must_use]
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(ChatRole::Assistant, content)
     }
+
     #[must_use]
     pub fn assistant_tool_calls(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
@@ -145,6 +153,7 @@ impl ChatMessage {
             tool_call_id: None,
         }
     }
+
     #[must_use]
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
@@ -258,6 +267,7 @@ impl MockLlmClient {
     pub fn new(responses: Vec<ChatResponse>) -> Self {
         Self::from_results(responses.into_iter().map(Ok).collect())
     }
+
     #[must_use]
     pub fn from_results(results: Vec<Result<ChatResponse, LlmError>>) -> Self {
         Self {
@@ -267,13 +277,16 @@ impl MockLlmClient {
             }),
         }
     }
+
     fn lock(&self) -> MutexGuard<'_, MockState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
     #[must_use]
     pub fn recorded_requests(&self) -> Vec<ChatRequest> {
         self.lock().recorded.clone()
     }
+
     #[must_use]
     pub fn remaining_responses(&self) -> usize {
         self.lock().scripted.len()
@@ -292,16 +305,17 @@ impl LlmClient for MockLlmClient {
     }
 }
 
-/// Live OpenAI-compatible `/v1/chat/completions` client backed by `curl`.
+/// Live synchronous OpenAI-compatible `/v1/chat/completions` client backed by `ureq`.
 pub struct OpenAiCompatClient {
     endpoint_url: String,
     api_key: Option<String>,
     timeout_secs: u64,
     max_response_bytes: usize,
-    pinned_pubkey: Option<String>,
     ca_cert: Option<PathBuf>,
+    ca_certs: Option<Vec<Certificate<'static>>>,
     stream: bool,
     max_retries: u32,
+    agent: ureq::Agent,
 }
 
 impl fmt::Debug for OpenAiCompatClient {
@@ -311,11 +325,10 @@ impl fmt::Debug for OpenAiCompatClient {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout_secs", &self.timeout_secs)
             .field("max_response_bytes", &self.max_response_bytes)
-            .field("pinned_pubkey", &self.pinned_pubkey)
             .field("ca_cert", &self.ca_cert)
             .field("stream", &self.stream)
             .field("max_retries", &self.max_retries)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -338,23 +351,26 @@ impl OpenAiCompatClient {
             }
             _ => None,
         };
+        let agent = build_agent(&endpoint_url, DEFAULT_TIMEOUT_SECS, None);
         Ok(Self {
             endpoint_url,
             api_key,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            pinned_pubkey: None,
             ca_cert: None,
+            ca_certs: None,
             stream: true,
             max_retries: DEFAULT_MAX_RETRIES,
+            agent,
         })
     }
 
-    /// Configures a custom CA certificate bundle file (`--cacert`) for `https://` endpoints.
+    /// Configures a custom PEM CA certificate bundle for `https://` endpoints.
     ///
     /// # Errors
     ///
-    /// Returns [`LlmError::InvalidRequest`] if the endpoint is not `https://` or `path` is invalid.
+    /// Returns [`LlmError::InvalidRequest`] if the endpoint is not `https://`, `path` is
+    /// invalid or unreadable, or the file contains no valid PEM certificates.
     pub fn with_ca_cert(mut self, path: impl Into<PathBuf>) -> Result<Self, LlmError> {
         let path = path.into();
         if !self.endpoint_url.starts_with("https://") {
@@ -362,25 +378,10 @@ impl OpenAiCompatClient {
                 "ca_cert requires an https:// endpoint URL",
             ));
         }
-        validate_ca_cert_path(&path)?;
+        let certs = load_ca_certs(&path)?;
+        self.agent = build_agent(&self.endpoint_url, self.timeout_secs, Some(&certs));
         self.ca_cert = Some(path);
-        Ok(self)
-    }
-
-    /// Enables cryptographic SPKI TLS public-key pinning (`sha256//<base64>`) for `https://`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LlmError::InvalidRequest`] if the endpoint is not `https://` or `pin` is invalid.
-    pub fn with_pinned_pubkey(mut self, pin: impl Into<String>) -> Result<Self, LlmError> {
-        let pin = pin.into();
-        if !self.endpoint_url.starts_with("https://") {
-            return Err(LlmError::invalid_request(
-                "pinned_pubkey requires an https:// endpoint URL",
-            ));
-        }
-        validate_spki_pin(&pin)?;
-        self.pinned_pubkey = Some(pin);
+        self.ca_certs = Some(certs);
         Ok(self)
     }
 
@@ -388,34 +389,46 @@ impl OpenAiCompatClient {
     pub fn ca_cert(&self) -> Option<&Path> {
         self.ca_cert.as_deref()
     }
+
     #[must_use]
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = timeout_secs.max(1);
+        self.agent = build_agent(
+            &self.endpoint_url,
+            self.timeout_secs,
+            self.ca_certs.as_deref(),
+        );
         self
     }
+
     #[must_use]
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
         self.max_response_bytes = max_response_bytes.max(1);
         self
     }
+
     #[must_use]
     pub const fn with_streaming(mut self, enabled: bool) -> Self {
         self.stream = enabled;
         self
     }
+
     #[must_use]
     pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self
     }
+
     #[must_use]
     pub const fn is_streaming(&self) -> bool {
         self.stream
     }
+
     #[must_use]
     pub const fn max_retries(&self) -> u32 {
         self.max_retries
     }
+
     #[must_use]
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
@@ -431,255 +444,110 @@ impl OpenAiCompatClient {
         encode_chat_request(request, false)
     }
 
-    /// Builds the stdin `--config -` payload so credentials never appear in process `argv`.
-    #[must_use]
-    pub fn build_curl_config(&self) -> String {
-        let mut config = String::from("header = \"Content-Type: application/json\"\n");
+    fn execute_once(&self, body: &str) -> Result<ChatResponse, AttemptError> {
+        let mut req = self
+            .agent
+            .post(&self.endpoint_url)
+            .header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
-            config.push_str("header = \"Authorization: Bearer ");
-            for ch in key.chars() {
-                match ch {
-                    '\\' => config.push_str("\\\\"),
-                    '"' => config.push_str("\\\""),
-                    other => config.push(other),
-                }
-            }
-            config.push_str("\"\n");
+            req = req.header("Authorization", &format!("Bearer {key}"));
         }
-        config
-    }
+        let response = req
+            .send(body)
+            .map_err(|err| self.classify_transport_error(&err))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            // Expected: if an error body disconnects mid-read, preserve the HTTP status code.
+            let error_bytes =
+                read_capped(response.into_body().into_reader(), MAX_ERROR_PREVIEW_BYTES)
+                    .unwrap_or_default();
+            let trimmed = String::from_utf8_lossy(&error_bytes).trim().to_owned();
+            let body_text = if trimmed.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                trimmed
+            };
+            let err = LlmError::ApiError {
+                status_code: Some(status),
+                body: body_text,
+            };
+            return Err(AttemptError(
+                err,
+                (!is_retryable_http_status(status)).then_some(0),
+            ));
+        }
 
-    /// Builds the non-sensitive `curl` CLI argument list referencing `request_file`.
-    #[must_use]
-    pub fn build_curl_args(&self, request_file: &Path) -> Vec<String> {
-        let proto = if self.endpoint_url.starts_with("https://") {
-            "=https"
-        } else {
-            "=http"
-        };
-        let mut args: Vec<String> = [
-            "--disable",
-            "--globoff",
-            "--proto",
-            proto,
-            "--proto-redir",
-            proto,
-            "--max-redirs",
-            "0",
-            "--silent",
-            "--show-error",
-            "--fail-with-body",
-            "--write-out",
-            CURL_STATUS_WRITE_OUT,
-            "--request",
-            "POST",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let reader = response.into_body().into_reader();
         if self.stream {
-            args.extend([
-                "--no-buffer".into(),
-                "--speed-limit".into(),
-                "1".into(),
-                "--speed-time".into(),
-                self.timeout_secs.to_string(),
-                "--max-time".into(),
-                self.streaming_max_time_secs().to_string(),
-            ]);
+            self.read_streaming_response(reader)
         } else {
-            args.extend([
-                "--max-time".into(),
-                self.timeout_secs.to_string(),
-                "--max-filesize".into(),
-                self.max_response_bytes.to_string(),
-            ]);
+            self.read_buffered_response(reader)
         }
-        args.extend([
-            "--config".into(),
-            "-".into(),
-            "--data-binary".into(),
-            format!("@{}", request_file.display()),
-        ]);
-        if let Some(ca_cert) = &self.ca_cert {
-            args.extend(["--cacert".into(), ca_cert.display().to_string()]);
-        }
-        if let Some(pin) = &self.pinned_pubkey {
-            if self.ca_cert.is_none() {
-                args.push("--insecure".into());
-            }
-            args.extend(["--pinnedpubkey".into(), pin.clone()]);
-        }
-        args.push(self.endpoint_url.clone());
-        args
     }
 
-    fn streaming_max_time_secs(&self) -> u64 {
-        self.timeout_secs.max(DEFAULT_TIMEOUT_SECS)
+    fn read_buffered_response<R: io::Read>(&self, reader: R) -> Result<ChatResponse, AttemptError> {
+        let (bytes, exceeded) = read_bounded(reader, self.max_response_bytes)
+            .map_err(|err| self.classify_transport_error(&ureq::Error::from(err)))?;
+        if exceeded {
+            return Err(AttemptError::fatal(LlmError::ResponseLimitExceeded {
+                limit: self.max_response_bytes,
+            }));
+        }
+        let raw = String::from_utf8(bytes).map_err(|_| {
+            AttemptError::fatal(LlmError::json_parse(
+                0,
+                "LLM response body is not valid UTF-8",
+            ))
+        })?;
+        decode_chat_response(&raw).map_err(AttemptError::fatal)
     }
 
-    fn execute_curl_once(
+    fn read_streaming_response<R: io::Read>(
         &self,
-        args: &[String],
-        curl_config: &str,
-    ) -> Result<ChatResponse, CurlAttemptError> {
-        let mut spawned = Command::new("curl")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CurlAttemptError::fatal(LlmError::io("failed to spawn curl", e)))?;
-        let (Some(stdin_p), Some(stdout_p), Some(stderr_p)) = (
-            spawned.stdin.take(),
-            spawned.stdout.take(),
-            spawned.stderr.take(),
-        ) else {
-            return Err(CurlAttemptError::fatal(LlmError::io(
-                "missing curl stdio pipe",
-                io::Error::other("pipe unavailable"),
-            )));
-        };
-        let mut child = ChildGuard(Some(spawned));
-        let (stdin_res, stdout_res, stderr_bytes) = thread::scope(|scope| {
-            let stdin_h = scope.spawn(move || {
-                let mut w = stdin_p;
-                w.write_all(curl_config.as_bytes()).and_then(|()| w.flush())
-            });
-            let stderr_h = scope.spawn(move || {
-                read_capped_and_drain(stderr_p, MAX_STDERR_BYTES).unwrap_or_default()
-            });
-            let stdout_res = if self.stream {
-                let dur = Duration::from_secs(self.streaming_max_time_secs());
-                read_sse_stream_bounded(stdout_p, self.max_response_bytes, dur)
-                    .map(CurlStdoutResult::Streamed)
-            } else {
-                read_bounded(stdout_p, self.max_response_bytes)
-                    .map(|(b, exceeded)| CurlStdoutResult::Buffered { bytes: b, exceeded })
-            };
-            let kill = match &stdout_res {
-                Ok(CurlStdoutResult::Buffered { exceeded, .. }) => *exceeded,
-                Ok(CurlStdoutResult::Streamed(out)) => out.result.is_err() || out.deadline_exceeded,
-                Err(_) => true,
-            };
-            if kill {
-                child.kill_now();
-            }
-            let s_in = stdin_h
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("curl stdin thread panicked")));
-            (s_in, stdout_res, stderr_h.join().unwrap_or_default())
-        });
-        let outcome = stdout_res
-            .map_err(|e| CurlAttemptError::fatal(LlmError::io("failed reading curl stdout", e)))?;
-        self.finalize_curl_outcome(outcome, &mut child, stdin_res, &stderr_bytes)
-    }
-
-    fn finalize_curl_outcome(
-        &self,
-        outcome: CurlStdoutResult,
-        child: &mut ChildGuard,
-        stdin_res: io::Result<()>,
-        stderr_bytes: &[u8],
-    ) -> Result<ChatResponse, CurlAttemptError> {
-        let check_stdin = || {
-            stdin_res.map_err(|e| {
-                CurlAttemptError::fatal(LlmError::io("failed writing curl stdin config", e))
-            })
-        };
-        match outcome {
-            CurlStdoutResult::Buffered { bytes, exceeded } => {
-                if exceeded {
-                    return Err(CurlAttemptError::fatal(LlmError::ResponseLimitExceeded {
-                        limit: self.max_response_bytes,
-                    }));
-                }
-                let status = child.wait()?;
-                if !status.success() {
-                    return Err(self.classify_curl_failure(status, &bytes, stderr_bytes));
-                }
-                check_stdin()?;
-                let raw = String::from_utf8(bytes).map_err(|_| {
-                    CurlAttemptError::fatal(LlmError::json_parse(
+        reader: R,
+    ) -> Result<ChatResponse, AttemptError> {
+        let max_duration = Duration::from_secs(self.timeout_secs);
+        match read_sse_stream_bounded(reader, self.max_response_bytes, max_duration) {
+            Ok(SseReadOutcome::Completed(decoder)) => finish_sse_decoder(decoder),
+            Ok(SseReadOutcome::DecoderError(err)) => Err(classify_sse_decode_error(err)),
+            Ok(SseReadOutcome::DeadlineExceeded { reasoning_only }) => {
+                if reasoning_only {
+                    Err(classify_sse_decode_error(LlmError::json_parse(
                         0,
-                        "LLM response body is not valid UTF-8",
+                        EMPTY_SSE_STREAM_ERROR,
+                    )))
+                } else {
+                    Err(AttemptError(
+                        LlmError::Transport {
+                            context: format!("POST {}", self.endpoint_url),
+                            detail: format!(
+                                "streaming response exceeded {}s wall-clock deadline",
+                                self.timeout_secs
+                            ),
+                        },
+                        None,
                     ))
-                })?;
-                decode_chat_response(&raw).map_err(CurlAttemptError::fatal)
+                }
             }
-            CurlStdoutResult::Streamed(out) => {
-                if let Err(LlmError::ResponseLimitExceeded { limit }) = out.result {
-                    let _ = child.wait();
-                    return Err(CurlAttemptError::fatal(LlmError::ResponseLimitExceeded {
-                        limit,
-                    }));
+            Err((io_err, reasoning_only)) => {
+                let ureq_err = ureq::Error::from(io_err);
+                if reasoning_only && matches!(ureq_err, ureq::Error::Timeout(_)) {
+                    return Err(classify_sse_decode_error(LlmError::json_parse(
+                        0,
+                        EMPTY_SSE_STREAM_ERROR,
+                    )));
                 }
-                let status = child.wait()?;
-                if out.deadline_exceeded {
-                    return match out.result {
-                        Err(e) if is_empty_sse_stream_error(&e) => {
-                            Err(classify_sse_decode_error(e))
-                        }
-                        _ => Err(CurlAttemptError(
-                            LlmError::Transport {
-                                context: format!("POST {}", self.endpoint_url),
-                                detail: format!(
-                                    "streaming response exceeded {}s wall-clock deadline",
-                                    self.streaming_max_time_secs()
-                                ),
-                            },
-                            None,
-                        )),
-                    };
-                }
-                if !status.success() {
-                    let fail = self.classify_curl_failure(status, &out.error_preview, stderr_bytes);
-                    if status.code() == Some(CURL_HTTP_ERROR_EXIT) || fail.is_retryable() {
-                        return Err(fail);
-                    }
-                    return Err(out.result.err().map_or(fail, classify_sse_decode_error));
-                }
-                check_stdin()?;
-                finish_sse_decoder(out.result.map_err(classify_sse_decode_error)?)
+                Err(self.classify_transport_error(&ureq_err))
             }
         }
     }
 
-    fn classify_curl_failure(
-        &self,
-        status: ExitStatus,
-        stdout_bytes: &[u8],
-        stderr_bytes: &[u8],
-    ) -> CurlAttemptError {
-        let stdout = String::from_utf8_lossy(stdout_bytes).trim().to_owned();
-        let (http_status, stderr) = parse_curl_stderr_status(stderr_bytes);
-        let code = status.code();
-        let err = if code == Some(CURL_HTTP_ERROR_EXIT) {
-            let body = if !stdout.is_empty() {
-                stdout
-            } else if !stderr.is_empty() {
-                stderr
-            } else {
-                http_status.map_or_else(String::new, |c| format!("HTTP {c}"))
-            };
-            LlmError::ApiError {
-                status_code: http_status,
-                body,
-            }
-        } else {
-            LlmError::Transport {
-                context: format!("POST {}", self.endpoint_url),
-                detail: if stderr.is_empty() {
-                    format!("curl exited with status {code:?}")
-                } else {
-                    stderr
-                },
-            }
+    fn classify_transport_error(&self, err: &ureq::Error) -> AttemptError {
+        let llm_err = LlmError::Transport {
+            context: format!("POST {}", self.endpoint_url),
+            detail: err.to_string(),
         };
-        CurlAttemptError(
-            err,
-            (!is_retryable_curl_failure(code, http_status)).then_some(0),
-        )
+        AttemptError(llm_err, (!is_retryable_transport_error(err)).then_some(0))
     }
 }
 
@@ -687,38 +555,53 @@ impl LlmClient for OpenAiCompatClient {
     fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
         request.validate()?;
         let body = encode_chat_request(request, self.stream)?;
-        let temp_file = TempRequestFile::create_with_body(body.as_bytes())?;
-        let args = self.build_curl_args(&temp_file.0);
-        let curl_config = self.build_curl_config();
-        retry_with_backoff(
-            self.max_retries,
-            || self.execute_curl_once(&args, &curl_config),
-            thread::sleep,
-        )
+        retry_with_backoff(self.max_retries, || self.execute_once(&body), thread::sleep)
     }
 }
 
-struct CurlAttemptError(LlmError, Option<u32>);
+fn build_agent(
+    endpoint_url: &str,
+    timeout_secs: u64,
+    ca_certs: Option<&[Certificate<'static>]>,
+) -> ureq::Agent {
+    let is_https = endpoint_url.starts_with("https://");
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .timeout_connect(Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)))
+        .http_status_as_error(false)
+        .https_only(is_https)
+        .max_redirects(0);
+    if !is_https {
+        // Explicit loopback endpoints must connect directly and bypass ambient HTTP proxies.
+        builder = builder.proxy(None);
+    }
+    if let Some(certs) = ca_certs {
+        let tls_config = TlsConfig::builder()
+            .root_certs(RootCerts::new_with_certs(certs))
+            .build();
+        builder = builder.tls_config(tls_config);
+    }
+    builder.build().into()
+}
 
-impl CurlAttemptError {
+struct AttemptError(LlmError, Option<u32>);
+
+impl AttemptError {
     const fn fatal(error: LlmError) -> Self {
         Self(error, Some(0))
     }
-    const fn is_retryable(&self) -> bool {
-        !matches!(self.1, Some(0))
-    }
 }
 
-fn classify_sse_decode_error(err: LlmError) -> CurlAttemptError {
+fn classify_sse_decode_error(err: LlmError) -> AttemptError {
     let limit = if is_empty_sse_stream_error(&err) {
         MAX_EMPTY_SSE_RETRIES
     } else {
         0
     };
-    CurlAttemptError(err, Some(limit))
+    AttemptError(err, Some(limit))
 }
 
-fn finish_sse_decoder(decoder: SseStreamDecoder) -> Result<ChatResponse, CurlAttemptError> {
+fn finish_sse_decoder(decoder: SseStreamDecoder) -> Result<ChatResponse, AttemptError> {
     decoder.finish().map_err(classify_sse_decode_error)
 }
 
@@ -728,14 +611,14 @@ fn retry_with_backoff<F, S>(
     mut sleep_fn: S,
 ) -> Result<ChatResponse, LlmError>
 where
-    F: FnMut() -> Result<ChatResponse, CurlAttemptError>,
+    F: FnMut() -> Result<ChatResponse, AttemptError>,
     S: FnMut(Duration),
 {
     let mut attempt: u32 = 0;
     loop {
         match attempt_fn() {
             Ok(resp) => return Ok(resp),
-            Err(CurlAttemptError(err, cap)) => {
+            Err(AttemptError(err, cap)) => {
                 let effective = cap.map_or(max_retries, |limit| max_retries.min(limit));
                 if attempt < effective {
                     sleep_fn(retry_backoff_duration(attempt));
@@ -748,38 +631,29 @@ where
     }
 }
 
-#[must_use]
-pub(crate) const fn is_retryable_curl_failure(
-    exit_code: Option<i32>,
-    http_status: Option<u16>,
-) -> bool {
-    match exit_code {
-        Some(28 | 52 | 56) => true,
-        Some(CURL_HTTP_ERROR_EXIT) => matches!(http_status, Some(429 | 502 | 503 | 504)),
+const fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
+
+fn is_retryable_transport_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => true,
+        ureq::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+        ),
         _ => false,
     }
 }
 
 const fn retry_backoff_duration(retry_attempt: u32) -> Duration {
     Duration::from_secs(if retry_attempt == 0 { 1 } else { 3 })
-}
-
-fn parse_curl_stderr_status(stderr_bytes: &[u8]) -> (Option<u16>, String) {
-    let raw = String::from_utf8_lossy(stderr_bytes);
-    let mut status_code = None;
-    let mut cleaned = Vec::new();
-    for line in raw.lines() {
-        if let Some(code_str) = line.trim().strip_prefix(CURL_STATUS_PREFIX) {
-            if let Ok(code) = code_str.trim().parse::<u16>()
-                && code >= 100
-            {
-                status_code = Some(code);
-            }
-            continue;
-        }
-        cleaned.push(line);
-    }
-    (status_code, cleaned.join("\n").trim().to_owned())
 }
 
 fn invalid_endpoint(raw: &str, reason: &'static str) -> LlmError {
@@ -897,117 +771,53 @@ fn validate_ca_cert_path(path: &Path) -> Result<(), LlmError> {
     Ok(())
 }
 
-fn validate_spki_pin(pin: &str) -> Result<(), LlmError> {
-    let bad = |msg: &str| Err(LlmError::invalid_request(msg));
-    let Some(digest) = pin.strip_prefix("sha256//") else {
-        return bad("pinned_pubkey must start with 'sha256//'");
-    };
-    if digest.len() != SHA256_BASE64_LEN {
-        return bad("pinned_pubkey digest must be a 44-character standard Base64 SHA-256 hash");
+fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, LlmError> {
+    validate_ca_cert_path(path)?;
+    let file = fs::File::open(path).map_err(|e| {
+        LlmError::invalid_request(format!("failed to open ca_cert '{}': {e}", path.display()))
+    })?;
+    let (pem_bytes, exceeded) = read_bounded(file, MAX_CA_CERT_BYTES).map_err(|e| {
+        LlmError::invalid_request(format!("failed to read ca_cert '{}': {e}", path.display()))
+    })?;
+    if exceeded {
+        return Err(LlmError::invalid_request(format!(
+            "ca_cert '{}' exceeds {MAX_CA_CERT_BYTES} byte limit",
+            path.display()
+        )));
     }
-    let Some((&b'=', body)) = digest.as_bytes().split_last() else {
-        return bad("pinned_pubkey digest must end with '=' Base64 padding");
-    };
-    if !body
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-    {
-        return bad("pinned_pubkey digest contains invalid Base64 characters");
-    }
-    Ok(())
-}
-
-struct TempRequestFile(PathBuf);
-
-impl TempRequestFile {
-    fn create_with_body(body: &[u8]) -> Result<Self, LlmError> {
-        let (dir, pid) = (std::env::temp_dir(), std::process::id());
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        for attempt in 0..16u32 {
-            let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("triage-llm-req-{pid}-{nanos}-{seq}-{attempt}.json"));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
-            }
-            match opts.open(&path) {
-                Ok(mut file) => {
-                    let guard = Self(path);
-                    file.write_all(body)
-                        .and_then(|()| file.flush())
-                        .map_err(|e| {
-                            LlmError::io("failed writing temporary LLM request body", e)
-                        })?;
-                    return Ok(guard);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(LlmError::io(
-                        "failed creating temporary LLM request file",
-                        e,
-                    ));
-                }
+    let mut certs = Vec::new();
+    for item in parse_pem(&pem_bytes) {
+        match item {
+            Ok(PemItem::Certificate(cert)) => certs.push(cert),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(LlmError::invalid_request(format!(
+                    "invalid PEM in ca_cert '{}': {e}",
+                    path.display()
+                )));
             }
         }
-        Err(LlmError::io(
-            "failed creating unique temporary LLM request file",
-            io::Error::new(io::ErrorKind::AlreadyExists, "exhausted unique file names"),
-        ))
     }
+    if certs.is_empty() {
+        return Err(LlmError::invalid_request(format!(
+            "ca_cert '{}' contains no PEM certificates",
+            path.display()
+        )));
+    }
+    Ok(certs)
 }
 
-impl Drop for TempRequestFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+enum SseReadOutcome {
+    Completed(SseStreamDecoder),
+    DecoderError(LlmError),
+    DeadlineExceeded { reasoning_only: bool },
 }
 
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn kill_now(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-        }
-    }
-    fn wait(&mut self) -> Result<ExitStatus, CurlAttemptError> {
-        let child = self.0.as_mut().ok_or_else(|| {
-            CurlAttemptError::fatal(LlmError::io(
-                "failed waiting for curl process",
-                io::Error::other("curl child already reaped"),
-            ))
-        })?;
-        let status = child.wait().map_err(|e| {
-            CurlAttemptError::fatal(LlmError::io("failed waiting for curl process", e))
-        })?;
-        self.0 = None;
-        Ok(status)
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-enum CurlStdoutResult {
-    Buffered { bytes: Vec<u8>, exceeded: bool },
-    Streamed(SseReadOutcome),
-}
-
-struct SseReadOutcome {
-    result: Result<SseStreamDecoder, LlmError>,
-    error_preview: Vec<u8>,
-    deadline_exceeded: bool,
+fn read_capped<R: io::Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    reader.take(cap).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn read_bounded<R: io::Read>(reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
@@ -1022,52 +832,36 @@ fn read_sse_stream_bounded<R: io::Read>(
     reader: R,
     max_payload_bytes: usize,
     max_duration: Duration,
-) -> io::Result<SseReadOutcome> {
+) -> Result<SseReadOutcome, (io::Error, bool)> {
     let started_at = Instant::now();
     let mut buf_reader = io::BufReader::new(reader);
     let mut line_buf = Vec::with_capacity(4096);
     let mut decoder = SseStreamDecoder::new(max_payload_bytes);
-    let mut error_preview = Vec::new();
     let line_cap = u64::try_from(MAX_SSE_LINE_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let make = |result, error_preview, deadline_exceeded| {
-        Ok(SseReadOutcome {
-            result,
-            error_preview,
-            deadline_exceeded,
-        })
-    };
-    let on_deadline = |dec: SseStreamDecoder, preview| {
-        let res = if dec.is_reasoning_only() {
-            Err(LlmError::json_parse(0, EMPTY_SSE_STREAM_ERROR))
-        } else {
-            Ok(dec)
-        };
-        make(res, preview, true)
-    };
 
     loop {
         if started_at.elapsed() >= max_duration {
-            return on_deadline(decoder, error_preview);
+            return Ok(SseReadOutcome::DeadlineExceeded {
+                reasoning_only: decoder.is_reasoning_only(),
+            });
         }
         line_buf.clear();
-        if buf_reader
+        let bytes_read = buf_reader
             .by_ref()
             .take(line_cap)
-            .read_until(b'\n', &mut line_buf)?
-            == 0
-        {
-            return make(Ok(decoder), error_preview, false);
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|err| (err, decoder.is_reasoning_only()))?;
+        if bytes_read == 0 {
+            return Ok(SseReadOutcome::Completed(decoder));
         }
         if line_buf.len() > MAX_SSE_LINE_BYTES {
-            return make(
-                Err(LlmError::ResponseLimitExceeded {
+            return Ok(SseReadOutcome::DecoderError(
+                LlmError::ResponseLimitExceeded {
                     limit: MAX_SSE_LINE_BYTES,
-                }),
-                error_preview,
-                false,
-            );
+                },
+            ));
         }
         if line_buf.ends_with(b"\n") {
             line_buf.pop();
@@ -1076,50 +870,133 @@ fn read_sse_stream_bounded<R: io::Read>(
             }
         }
         if started_at.elapsed() >= max_duration {
-            return on_deadline(decoder, error_preview);
-        }
-        if error_preview.len() < MAX_ERROR_PREVIEW_BYTES {
-            if !error_preview.is_empty() {
-                error_preview.push(b'\n');
-            }
-            let take = line_buf
-                .len()
-                .min(MAX_ERROR_PREVIEW_BYTES.saturating_sub(error_preview.len()));
-            if let Some(prefix) = line_buf.get(..take) {
-                error_preview.extend_from_slice(prefix);
-            }
+            return Ok(SseReadOutcome::DeadlineExceeded {
+                reasoning_only: decoder.is_reasoning_only(),
+            });
         }
         let Ok(line) = std::str::from_utf8(&line_buf) else {
-            return make(
-                Err(LlmError::json_parse(
-                    0,
-                    "LLM response body is not valid UTF-8",
-                )),
-                error_preview,
-                false,
-            );
+            return Ok(SseReadOutcome::DecoderError(LlmError::json_parse(
+                0,
+                "LLM response body is not valid UTF-8",
+            )));
         };
         if let Err(err) = decoder.push_line(line) {
-            return make(Err(err), error_preview, false);
+            return Ok(SseReadOutcome::DecoderError(err));
         }
     }
 }
 
-fn read_capped_and_drain<R: io::Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader
-        .by_ref()
-        .take(u64::try_from(limit).unwrap_or(u64::MAX))
-        .read_to_end(&mut buf)?;
-    let _ = io::copy(&mut reader, &mut io::sink());
-    Ok(buf)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    static TEST_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    const TEST_SELF_SIGNED_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBJzCB2qADAgECAhRqKeDcVCxmEpJ7kWzNa8AX+MVnUDAFBgMrZXAwGjEYMBYG
+A1UEAwwPZXhhbXBsZS5pbnZhbGlkMB4XDTI2MTIxMTIyNTQzOFoXDTM2MTIwODIy
+NTQzOFowGjEYMBYGA1UEAwwPZXhhbXBsZS5pbnZhbGlkMCowBQYDK2VwAyEAnQxi
+F2nLgbbt2UXKi3sOXVSN5YuUMAILpSvggVJZjU2jMjAwMB0GA1UdDgQWBBS+Vwx2
+V9wp26cSktgYY5whe16RqTAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAI54AEMb
+CHBqYMRsXcHAb9YpBKLwApiE7p5bKpGZ2fsuQJj+Ce4yq9VzbEjNN640fTbDMgqy
+LP0ZSu7s4eJwhQA=
+-----END CERTIFICATE-----
+";
+
+    struct TempFileGuard(PathBuf);
+
+    impl TempFileGuard {
+        fn write(bytes: &[u8]) -> io::Result<Self> {
+            let pid = std::process::id();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let seq = TEST_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("triage-llm-test-{pid}-{nanos}-{seq}.pem"));
+            fs::write(&path, bytes)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> io::Result<String> {
+        let mut reader = io::BufReader::new(stream);
+        let mut raw = Vec::new();
+        let mut content_length: usize = 0;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = val.trim().parse::<usize>().unwrap_or(0);
+            }
+            raw.extend_from_slice(line.as_bytes());
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body)?;
+            raw.extend_from_slice(&body);
+        }
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    fn spawn_scripted_http_server(
+        responses: Vec<String>,
+    ) -> io::Result<(String, thread::JoinHandle<io::Result<Vec<String>>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(responses.len());
+            for response in responses {
+                let (mut stream, _) = listener.accept()?;
+                captured.push(read_http_request(&mut stream)?);
+                stream.write_all(response.as_bytes())?;
+                stream.flush()?;
+            }
+            Ok(captured)
+        });
+        Ok((format!("http://{addr}/v1"), handle))
+    }
+
+    fn http_response(status_line: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn sample_request() -> ChatRequest {
+        ChatRequest {
+            model: "qwen4-35b-a3b".to_owned(),
+            messages: vec![ChatMessage::user("hello")],
+            temperature_milli: 0,
+            max_output_tokens: Some(256),
+            json_mode: false,
+            enable_shell_tool: false,
+            reasoning_effort: None,
+        }
+    }
 
     #[test]
     fn mock_llm_client_replays_responses_and_records_requests() -> TestResult {
@@ -1218,9 +1095,9 @@ mod tests {
         let rejected = [
             "",
             "http://api.openai.com/v1",
-            "http://127.0.0.1.attacker.com/v1",
-            "http://localhost.attacker.com/v1",
-            "http://localhost@attacker.com/v1",
+            "http://127.0.0.1.example.invalid/v1",
+            "http://localhost.example.invalid/v1",
+            "http://localhost@example.invalid/v1",
             "https://user:pass@api.openai.com/v1",
             "https:///v1",
             "https://api.openai.com:0/v1",
@@ -1240,58 +1117,6 @@ mod tests {
                 "expected URL to be rejected: {url}"
             );
         }
-    }
-
-    #[test]
-    fn openai_compat_never_leaks_api_key_in_argv_or_debug() -> TestResult {
-        let secret = "sk-super-secret-key-12345";
-        let client = OpenAiCompatClient::new("https://api.openai.com/v1", Some(secret))?
-            .with_timeout_secs(45)
-            .with_max_response_bytes(1024 * 1024);
-
-        let debug_repr = format!("{client:?}");
-        assert!(!debug_repr.contains(secret));
-        assert!(debug_repr.contains("<redacted>"));
-
-        let args = client.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(args.iter().all(|arg| !arg.contains(secret)));
-        assert!(args.contains(&"--config".to_owned()));
-        assert!(args.contains(&"--fail-with-body".to_owned()));
-        assert!(args.contains(&"--max-time".to_owned()));
-        assert!(!args.contains(&"--max-filesize".to_owned()));
-
-        let config = client.build_curl_config();
-        assert!(config.contains("header = \"Content-Type: application/json\""));
-        assert!(config.contains("header = \"Authorization: Bearer sk-super-secret-key-12345\""));
-        Ok(())
-    }
-
-    #[test]
-    fn build_curl_args_hardens_config_globbing_redirects_and_protocols() -> TestResult {
-        let https_client = OpenAiCompatClient::new("https://api.openai.com/v1", None)?;
-        let https_args = https_client.build_curl_args(Path::new("/tmp/req.json"));
-        assert_eq!(https_args.first().map(String::as_str), Some("--disable"));
-        assert!(https_args.contains(&"--globoff".to_owned()));
-        assert!(https_args.windows(2).any(|p| p == ["--max-redirs", "0"]));
-        assert!(https_args.windows(2).any(|p| p == ["--proto", "=https"]));
-        assert!(
-            https_args
-                .windows(2)
-                .any(|p| p == ["--proto-redir", "=https"])
-        );
-
-        let loopback_client = OpenAiCompatClient::new("http://127.0.0.1:8000/v1", None)?;
-        let loopback_args = loopback_client.build_curl_args(Path::new("/tmp/req.json"));
-        assert_eq!(loopback_args.first().map(String::as_str), Some("--disable"));
-        assert!(loopback_args.contains(&"--globoff".to_owned()));
-        assert!(loopback_args.windows(2).any(|p| p == ["--max-redirs", "0"]));
-        assert!(loopback_args.windows(2).any(|p| p == ["--proto", "=http"]));
-        assert!(
-            loopback_args
-                .windows(2)
-                .any(|p| p == ["--proto-redir", "=http"])
-        );
-        Ok(())
     }
 
     #[test]
@@ -1321,7 +1146,18 @@ mod tests {
     }
 
     #[test]
-    fn openai_compat_rejects_control_chars_in_api_key_and_validates_request() -> TestResult {
+    fn openai_compat_debug_redacts_api_key_and_validates_request() -> TestResult {
+        let secret = "sk-super-secret-key-12345";
+        let client = OpenAiCompatClient::new("https://api.openai.com/v1", Some(secret))?
+            .with_timeout_secs(45)
+            .with_max_response_bytes(1024 * 1024);
+        assert!(client.is_streaming());
+        assert_eq!(client.max_retries(), DEFAULT_MAX_RETRIES);
+
+        let debug_repr = format!("{client:?}");
+        assert!(!debug_repr.contains(secret));
+        assert!(debug_repr.contains("<redacted>"));
+
         assert!(matches!(
             OpenAiCompatClient::new("https://api.openai.com/v1", Some("sk-good\nurl = evil")),
             Err(LlmError::InvalidRequest { .. })
@@ -1363,77 +1199,6 @@ mod tests {
     }
 
     #[test]
-    fn temp_request_file_is_private_and_cleaned_up_on_drop() -> TestResult {
-        let path_copy;
-        {
-            let guard = TempRequestFile::create_with_body(b"{\"hello\":\"world\"}")?;
-            path_copy = guard.0.clone();
-            assert!(path_copy.exists());
-            let content = fs::read(&path_copy)?;
-            assert_eq!(content, b"{\"hello\":\"world\"}");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = fs::metadata(&path_copy)?.permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
-        }
-        assert!(!path_copy.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn pinned_pubkey_emits_insecure_and_pinnedpubkey_for_https_only() -> TestResult {
-        let pin = "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let unpinned = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?;
-        let unpinned_args = unpinned.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(!unpinned_args.contains(&"--insecure".to_owned()));
-        assert!(!unpinned_args.contains(&"--pinnedpubkey".to_owned()));
-
-        let pinned = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?
-            .with_pinned_pubkey(pin)?;
-        let args = pinned.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(args.contains(&"--insecure".to_owned()));
-        assert!(args.windows(2).any(|p| p == ["--pinnedpubkey", pin]));
-        Ok(())
-    }
-
-    #[test]
-    fn pinned_pubkey_rejects_invalid_pins_and_http_endpoints() -> TestResult {
-        let valid_pin = "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let http_client = OpenAiCompatClient::new("http://127.0.0.1:8000/v1", None)?;
-        assert!(matches!(
-            http_client.with_pinned_pubkey(valid_pin),
-            Err(LlmError::InvalidRequest { .. })
-        ));
-
-        let invalid_pins = [
-            "",
-            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-            "sha256/47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-            "sha256//short=",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFUA=",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFUA",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF==",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF =",
-            "sha256//47DEQpj8HBSa-_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-            "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-        ];
-        for bad_pin in invalid_pins {
-            let client = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?;
-            assert!(
-                matches!(
-                    client.with_pinned_pubkey(bad_pin),
-                    Err(LlmError::InvalidRequest { .. })
-                ),
-                "expected pin to be rejected: {bad_pin:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn reasoning_effort_parse_and_as_str_round_trip() -> TestResult {
         for (raw, expected, canonical) in [
             ("low", ReasoningEffort::Low, "low"),
@@ -1443,6 +1208,7 @@ mod tests {
         ] {
             let parsed = ReasoningEffort::parse(raw)?;
             assert_eq!(parsed, expected);
+            assert_eq!(raw.parse::<ReasoningEffort>()?, expected);
             assert_eq!(parsed.as_str(), canonical);
         }
         for bad in ["", "   ", "adaptive", "max", "none"] {
@@ -1455,38 +1221,23 @@ mod tests {
     }
 
     #[test]
-    fn ca_cert_validates_https_path_existence_and_emits_cacert_flag() -> TestResult {
-        let cert_guard = TempRequestFile::create_with_body(b"-----BEGIN CERTIFICATE-----\n")?;
-        let cert_path = cert_guard.0.as_path();
+    fn ca_cert_validates_https_path_and_pem_contents() -> TestResult {
+        let valid_pem = TempFileGuard::write(TEST_SELF_SIGNED_PEM.as_bytes())?;
+        let cert_path = valid_pem.0.as_path();
         let cert_str = cert_path.to_str().ok_or("non-utf8 temp cert path")?;
 
         let client = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?
             .with_ca_cert(cert_path)?;
         assert_eq!(client.ca_cert(), Some(cert_path));
-        let args = client.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(args.windows(2).any(|p| p == ["--cacert", cert_str]));
-        assert!(!args.contains(&"--insecure".to_owned()));
-
-        let pin = "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let combined = client.with_pinned_pubkey(pin)?;
-        let combined_args = combined.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(
-            combined_args
-                .windows(2)
-                .any(|p| p == ["--cacert", cert_str])
-        );
-        assert!(
-            combined_args
-                .windows(2)
-                .any(|p| p == ["--pinnedpubkey", pin])
-        );
-        assert!(!combined_args.contains(&"--insecure".to_owned()));
 
         let loopback_client = OpenAiCompatClient::new("http://127.0.0.1:8000/v1", None)?;
         assert!(matches!(
             loopback_client.with_ca_cert(cert_path),
             Err(LlmError::InvalidRequest { .. })
         ));
+
+        let truncated_pem = TempFileGuard::write(b"-----BEGIN CERTIFICATE-----\n")?;
+        let empty_pem = TempFileGuard::write(b"not a certificate\n")?;
         let missing = cert_path.with_extension("does-not-exist");
         for bad in [
             PathBuf::from(""),
@@ -1495,6 +1246,8 @@ mod tests {
             PathBuf::from(format!("{cert_str}\0")),
             missing,
             std::env::temp_dir(),
+            truncated_pem.0.clone(),
+            empty_pem.0.clone(),
         ] {
             let tls_client = OpenAiCompatClient::new("https://cluster.internal:8443/v1", None)?;
             assert!(
@@ -1509,102 +1262,31 @@ mod tests {
     }
 
     #[test]
-    fn streaming_and_non_streaming_curl_args_configure_timeouts_and_retries() -> TestResult {
-        let streaming = OpenAiCompatClient::new("https://api.openai.com/v1", None)?;
-        assert!(streaming.is_streaming());
-        assert_eq!(streaming.max_retries(), DEFAULT_MAX_RETRIES);
-
-        let streaming_args = streaming.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(streaming_args.contains(&"--no-buffer".to_owned()));
-        assert!(
-            streaming_args
-                .windows(2)
-                .any(|p| p == ["--speed-limit", "1"])
-        );
-        assert!(
-            streaming_args
-                .windows(2)
-                .any(|p| p == ["--speed-time", "300"])
-        );
-        assert!(
-            streaming_args
-                .windows(2)
-                .any(|p| p == ["--max-time", "300"])
-        );
-        assert!(!streaming_args.contains(&"--max-filesize".to_owned()));
-
-        let short_streaming = OpenAiCompatClient::new("https://api.openai.com/v1", None)?
-            .with_timeout_secs(45)
-            .with_max_retries(0);
-        assert_eq!(short_streaming.max_retries(), 0);
-        let short_args = short_streaming.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(short_args.windows(2).any(|p| p == ["--speed-time", "45"]));
-        assert!(short_args.windows(2).any(|p| p == ["--max-time", "300"]));
-
-        let raised_streaming =
-            OpenAiCompatClient::new("https://api.openai.com/v1", None)?.with_timeout_secs(600);
-        let raised_args = raised_streaming.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(raised_args.windows(2).any(|p| p == ["--speed-time", "600"]));
-        assert!(raised_args.windows(2).any(|p| p == ["--max-time", "600"]));
-
-        let non_streaming = OpenAiCompatClient::new("https://api.openai.com/v1", None)?
-            .with_timeout_secs(90)
-            .with_streaming(false);
-        assert!(!non_streaming.is_streaming());
-        let non_streaming_args = non_streaming.build_curl_args(Path::new("/tmp/req.json"));
-        assert!(!non_streaming_args.contains(&"--no-buffer".to_owned()));
-        assert!(!non_streaming_args.contains(&"--speed-limit".to_owned()));
-        assert!(!non_streaming_args.contains(&"--speed-time".to_owned()));
-        assert!(
-            non_streaming_args
-                .windows(2)
-                .any(|p| p == ["--max-time", "90"])
-        );
-        assert!(
-            non_streaming_args
-                .windows(2)
-                .any(|p| p == ["--max-filesize", &DEFAULT_MAX_RESPONSE_BYTES.to_string()])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn retryability_classification_retries_only_transient_curl_and_http_errors() {
-        for exit_code in [28, 52, 56] {
-            assert!(is_retryable_curl_failure(Some(exit_code), None));
+    fn retryability_classification_retries_only_transient_transport_and_http_errors() {
+        for status in [429, 500, 502, 503, 504] {
+            assert!(is_retryable_http_status(status));
         }
-        for status in [429, 502, 503, 504] {
-            assert!(is_retryable_curl_failure(
-                Some(CURL_HTTP_ERROR_EXIT),
-                Some(status)
-            ));
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!is_retryable_http_status(status));
         }
-        for status in [400, 401, 403, 404, 422, 500] {
-            assert!(!is_retryable_curl_failure(
-                Some(CURL_HTTP_ERROR_EXIT),
-                Some(status)
-            ));
-        }
-        assert!(!is_retryable_curl_failure(Some(CURL_HTTP_ERROR_EXIT), None));
-        for exit_code in [6, 7, 35, 60] {
-            assert!(!is_retryable_curl_failure(Some(exit_code), None));
-        }
-        assert!(!is_retryable_curl_failure(None, None));
+        assert!(is_retryable_transport_error(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        assert!(is_retryable_transport_error(&ureq::Error::Io(
+            io::Error::new(io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(is_retryable_transport_error(&ureq::Error::Io(
+            io::Error::new(io::ErrorKind::UnexpectedEof, "eof")
+        )));
+        assert!(!is_retryable_transport_error(&ureq::Error::HostNotFound));
+        assert!(!is_retryable_transport_error(&ureq::Error::Tls("cert")));
+        assert!(!is_retryable_transport_error(&ureq::Error::Io(
+            io::Error::new(io::ErrorKind::ConnectionRefused, "refused")
+        )));
 
         assert_eq!(retry_backoff_duration(0), Duration::from_secs(1));
         assert_eq!(retry_backoff_duration(1), Duration::from_secs(3));
         assert_eq!(retry_backoff_duration(2), Duration::from_secs(3));
-
-        let (code, cleaned) = parse_curl_stderr_status(
-            b"curl: (22) The requested URL returned error: 429\ntriage_http_status=429\n",
-        );
-        assert_eq!(code, Some(429));
-        assert_eq!(cleaned, "curl: (22) The requested URL returned error: 429");
-
-        let (zero_code, zero_cleaned) =
-            parse_curl_stderr_status(b"curl: (28) Operation timed out\ntriage_http_status=000\n");
-        assert_eq!(zero_code, None);
-        assert_eq!(zero_cleaned, "curl: (28) Operation timed out");
     }
 
     #[test]
@@ -1621,7 +1303,7 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":512,\"completion_tokens\":8,\
 data: [DONE]
 ";
 
-        let decode_attempt = |payload: &str| -> Result<ChatResponse, CurlAttemptError> {
+        let decode_attempt = |payload: &str| -> Result<ChatResponse, AttemptError> {
             let mut decoder = SseStreamDecoder::new(DEFAULT_MAX_RESPONSE_BYTES);
             for line in payload.lines() {
                 decoder.push_line(line).map_err(classify_sse_decode_error)?;
@@ -1677,8 +1359,9 @@ data: [DONE]
             reasoning_only_sse.as_bytes(),
             DEFAULT_MAX_RESPONSE_BYTES,
             Duration::ZERO,
-        )?;
-        assert!(outcome.deadline_exceeded);
+        )
+        .map_err(|(e, _)| e)?;
+        assert!(matches!(outcome, SseReadOutcome::DeadlineExceeded { .. }));
 
         let mut fatal_attempts: u32 = 0;
         let fatal = retry_with_backoff(
@@ -1691,6 +1374,139 @@ data: [DONE]
         );
         assert_eq!(fatal_attempts, 1);
         assert!(matches!(fatal, Err(LlmError::JsonParse { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_streaming_sse_delivers_content_tool_calls_headers_and_usage() -> TestResult {
+        let sse_body = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"}}]}\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}}]}}]}\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":320,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":256}}}\n\
+data: [DONE]\n";
+        let (base_url, server) = spawn_scripted_http_server(vec![http_response(
+            "200 OK",
+            "text/event-stream",
+            sse_body,
+        )])?;
+
+        let client = OpenAiCompatClient::new(&base_url, Some("sk-loopback-secret"))?
+            .with_timeout_secs(10)
+            .with_max_retries(0);
+        let resp = client.complete(&sample_request())?;
+
+        assert_eq!(resp.content, "hello world");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(
+            resp.tool_calls.first().map(|c| c.command.as_str()),
+            Some("git status")
+        );
+        assert_eq!(resp.usage.input_tokens, 320);
+        assert_eq!(resp.usage.output_tokens, 14);
+        assert_eq!(resp.usage.cached_input_tokens, 256);
+
+        let requests = server
+            .join()
+            .map_err(|_| io::Error::other("mock server thread panicked"))??;
+        let req_text = requests.first().ok_or("missing captured HTTP request")?;
+        assert!(req_text.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert!(
+            req_text
+                .to_ascii_lowercase()
+                .contains("content-type: application/json\r\n")
+        );
+        assert!(req_text.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, val)| {
+                name.trim().eq_ignore_ascii_case("authorization")
+                    && val.trim() == "Bearer sk-loopback-secret"
+            })
+        }));
+        assert!(req_text.contains("\"stream\":true"));
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_non_streaming_response_and_response_limit_enforcement() -> TestResult {
+        let ok_json = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"buffered-ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}";
+        let oversized_json = format!(
+            "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}]}}",
+            "a".repeat(256)
+        );
+        let (base_url, server) = spawn_scripted_http_server(vec![
+            http_response("200 OK", "application/json", ok_json),
+            http_response("200 OK", "application/json", &oversized_json),
+        ])?;
+
+        let client = OpenAiCompatClient::new(&base_url, None)?
+            .with_streaming(false)
+            .with_timeout_secs(10)
+            .with_max_retries(0);
+        let resp = client.complete(&sample_request())?;
+        assert_eq!(resp.content, "buffered-ok");
+        assert_eq!(resp.usage.input_tokens, 10);
+
+        let tight_client = client.with_max_response_bytes(64);
+        let err = tight_client
+            .complete(&sample_request())
+            .err()
+            .ok_or("expected response limit error")?;
+        assert!(matches!(err, LlmError::ResponseLimitExceeded { limit: 64 }));
+
+        let requests = server
+            .join()
+            .map_err(|_| io::Error::other("mock server thread panicked"))??;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .first()
+                .is_some_and(|raw| !raw.contains("\"stream\":true"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_retries_on_503_and_empty_sse_and_bounds_error_body() -> TestResult {
+        let valid_sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\ndata: [DONE]\n";
+        let reasoning_only_sse = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\
+data: [DONE]\n";
+        let huge_400_body = "x".repeat(MAX_ERROR_PREVIEW_BYTES * 2);
+
+        let (base_url, server) = spawn_scripted_http_server(vec![
+            http_response("503 Service Unavailable", "text/plain", "overloaded"),
+            http_response("200 OK", "text/event-stream", valid_sse),
+            http_response("200 OK", "text/event-stream", reasoning_only_sse),
+            http_response("200 OK", "text/event-stream", valid_sse),
+            http_response("400 Bad Request", "text/plain", &huge_400_body),
+        ])?;
+
+        let client = OpenAiCompatClient::new(&base_url, None)?
+            .with_timeout_secs(10)
+            .with_max_retries(1);
+
+        let after_503 = client.complete(&sample_request())?;
+        assert_eq!(after_503.content, "recovered");
+
+        let after_empty_sse = client.complete(&sample_request())?;
+        assert_eq!(after_empty_sse.content, "recovered");
+
+        let err = client
+            .complete(&sample_request())
+            .err()
+            .ok_or("expected 400 ApiError")?;
+        match err {
+            LlmError::ApiError { status_code, body } => {
+                assert_eq!(status_code, Some(400));
+                assert_eq!(body.len(), MAX_ERROR_PREVIEW_BYTES);
+            }
+            other => return Err(format!("unexpected error variant: {other:?}").into()),
+        }
+
+        let requests = server
+            .join()
+            .map_err(|_| io::Error::other("mock server thread panicked"))??;
+        assert_eq!(requests.len(), 5);
         Ok(())
     }
 }

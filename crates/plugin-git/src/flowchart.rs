@@ -5,7 +5,17 @@ use std::fmt::Write as _;
 
 use triage_git::artifacts::{ChangedFileEntry, ChangedFilesArtifact, FlowchartArtifact};
 
-use crate::path_area;
+fn path_area(path: &str) -> String {
+    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+        return "root".to_owned();
+    };
+    if matches!(first, "packages" | "apps" | "crates") {
+        format!("{first}/{second}")
+    } else {
+        first.to_owned()
+    }
+}
 
 fn short_file_label(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
@@ -79,7 +89,7 @@ pub fn build_mermaid_flowchart(
     let mut groups: BTreeMap<String, Vec<&ChangedFileEntry>> = BTreeMap::new();
     for entry in ranked {
         groups
-            .entry(path_area(&entry.path, "root"))
+            .entry(path_area(&entry.path))
             .or_default()
             .push(entry);
     }

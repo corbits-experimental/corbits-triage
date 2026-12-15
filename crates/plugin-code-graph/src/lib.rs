@@ -777,23 +777,15 @@ fn gather_err(msg: impl Into<String>) -> StageError {
     StageError::execution("gather", msg)
 }
 
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    let mut idx = max_bytes.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
 fn truncate_markdown_to_budget(mut out: String, max_bytes: usize) -> String {
     if out.len() <= max_bytes {
         return out;
     }
     let Some(budget) = max_bytes.checked_sub(TRUNCATION_NOTICE.len()) else {
-        out.truncate(floor_char_boundary(&out, max_bytes));
+        out.truncate(out.floor_char_boundary(max_bytes));
         return out;
     };
-    let safe_end = floor_char_boundary(&out, budget);
+    let safe_end = out.floor_char_boundary(budget);
     let cut = if out.as_bytes().get(safe_end) == Some(&b'\n') {
         safe_end
     } else {

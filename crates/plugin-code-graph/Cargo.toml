@@ -2,6 +2,9 @@
 name = "plugin-code-graph"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "L2 tree-sitter code graph gather plugin for Triage"
 
 [features]
 default = ["lang-ts", "lang-py", "lang-rust", "lang-go", "lang-java"]

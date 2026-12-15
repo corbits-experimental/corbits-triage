@@ -256,15 +256,11 @@ mod macos {
 
     struct ShellChildGuard {
         child: Option<Child>,
-        own_process_group: bool,
     }
 
     impl ShellChildGuard {
-        fn new(child: Child, own_process_group: bool) -> Self {
-            Self {
-                child: Some(child),
-                own_process_group,
-            }
+        fn new(child: Child) -> Self {
+            Self { child: Some(child) }
         }
 
         fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
@@ -282,18 +278,22 @@ mod macos {
             if let Some(mut child) = self.child.take() {
                 let pid = child.id();
                 let _ = child.kill();
-                if self.own_process_group && pid > 0 {
-                    // Signal the isolated process group before wait() reaps `pid` so
-                    // timed-out grandchildren cannot survive or collide with a reused PID.
-                    let _ = Command::new("/bin/kill")
-                        .args(["-KILL", "--", &format!("-{pid}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                // Signal the isolated process group before wait() reaps `pid` so
+                // timed-out grandchildren cannot survive or collide with a reused PID.
+                kill_process_group(pid);
                 let _ = child.wait();
             }
+        }
+    }
+
+    fn kill_process_group(pgid: u32) {
+        if pgid > 0 {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -333,16 +333,16 @@ mod macos {
             .spawn()
             .map_err(|err| IsolationError::Io(format!("failed to spawn sandbox-exec: {err}")))?;
 
-        run_child_bounded(spawned, true, timeout, max_bytes)
+        run_child_bounded(spawned, timeout, max_bytes)
     }
 
     fn run_child_bounded(
         spawned: Child,
-        own_process_group: bool,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<IsolatedOutput, IsolationError> {
-        let mut child = ShellChildGuard::new(spawned, own_process_group);
+        let pgid = spawned.id();
+        let mut child = ShellChildGuard::new(spawned);
         let stdout_pipe = child
             .child
             .as_mut()
@@ -382,13 +382,21 @@ mod macos {
         // Wait only a bounded grace window for pipe EOF so orphaned grandchildren holding
         // inherited stdout/stderr descriptors can never block the host indefinitely.
         let drain_start = Instant::now();
+        let mut all_drained = true;
         for rx in [&stdout_done, &stderr_done] {
             let remaining = PIPE_DRAIN_GRACE.saturating_sub(drain_start.elapsed());
-            if !remaining.is_zero() {
-                let _ = rx.recv_timeout(remaining);
+            if matches!(
+                rx.recv_timeout(remaining),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                all_drained = false;
             }
         }
         stop.store(true, Ordering::Relaxed);
+        if !all_drained {
+            // A descendant is still holding stdout/stderr open, so `pgid` remains live.
+            kill_process_group(pgid);
+        }
 
         let stdout_buf =
             std::mem::take(&mut *stdout_cap.lock().unwrap_or_else(PoisonError::into_inner));
@@ -529,20 +537,17 @@ mod macos {
         #[test]
         fn orphaned_grandchild_holding_stdout_returns_within_drain_grace() -> TestResult {
             let spawned = Command::new("/bin/sh")
-                .args(["-c", "(sleep 30) & echo done"])
+                .args(["-c", "(sleep 10) & echo done"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0)
                 .spawn()?;
+            let pgid = spawned.id();
 
             let started = Instant::now();
-            let output = run_child_bounded(
-                spawned,
-                true,
-                Duration::from_secs(5),
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )?;
+            let output =
+                run_child_bounded(spawned, Duration::from_secs(5), DEFAULT_MAX_OUTPUT_BYTES)?;
             let elapsed = started.elapsed();
 
             assert!(
@@ -552,24 +557,27 @@ mod macos {
             assert_eq!(output.exit_code, 0);
             assert!(!output.timed_out);
             assert_eq!(output.stdout.trim(), "done");
+            // Ensure no orphaned process remains in the spawned process group.
+            kill_process_group(pgid);
 
             // Timed-out command with a background grandchild also returns promptly with timed_out = true.
             let slow_spawned = Command::new("/bin/sh")
-                .args(["-c", "(sleep 30) & sleep 30"])
+                .args(["-c", "(sleep 10) & sleep 10"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0)
                 .spawn()?;
+            let slow_pgid = slow_spawned.id();
 
             let timeout_started = Instant::now();
             let timed_out = run_child_bounded(
                 slow_spawned,
-                true,
                 Duration::from_millis(150),
                 DEFAULT_MAX_OUTPUT_BYTES,
             )?;
             let timeout_elapsed = timeout_started.elapsed();
+            kill_process_group(slow_pgid);
 
             assert!(
                 timeout_elapsed < Duration::from_secs(2),

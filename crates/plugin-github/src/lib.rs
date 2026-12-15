@@ -1,4 +1,4 @@
-//! Pure-std L2 GitHub plugin crate for [`triage_git::CodePrDomain`].
+//! L2 GitHub plugin crate for [`triage_git::CodePrDomain`].
 
 pub mod planner;
 pub mod ratchet;

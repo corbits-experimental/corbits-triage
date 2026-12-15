@@ -68,7 +68,10 @@ fn classify_package(name: &str) -> Option<Layer> {
 fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool {
     match layer {
         Layer::L0 => matches!(dep_name, "serde" | "serde_json" | "sha2" | "thiserror"),
-        Layer::L1 => matches!(dep_name, "serde" | "serde_json" | "thiserror"),
+        Layer::L1 => {
+            matches!(dep_name, "serde" | "serde_json" | "thiserror")
+                || (pkg_name == "triage-llm" && dep_name == "ureq")
+        }
         Layer::L2 => {
             matches!(dep_name, "serde" | "serde_json" | "thiserror")
                 || (pkg_name == "plugin-dep-delta" && matches!(dep_name, "toml" | "semver"))
@@ -334,6 +337,7 @@ fn boundary_validator_accepts_allowlisted_graph() {
                 workspace_dep("triage-proto"),
                 external_dep("serde"),
                 external_dep("serde_json"),
+                external_dep("ureq"),
             ],
         ),
         pkg(

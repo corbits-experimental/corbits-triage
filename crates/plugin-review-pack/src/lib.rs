@@ -1,4 +1,4 @@
-//! Pure-std L2 agentic code-review plugin pack for [`triage_git::CodePrDomain`].
+//! L2 agentic code-review plugin pack for [`triage_git::CodePrDomain`].
 
 pub mod analyzer;
 pub mod brief;
@@ -250,8 +250,7 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             vcfg.reasoning_effort = effort;
             vcfg.routine_reasoning_effort = routine;
             let mut backend =
-                LlmSkepticVerifierBackend::new(Arc::clone(&self.client), String::new())
-                    .with_agent_config(vcfg);
+                LlmSkepticVerifierBackend::from_agent_config(Arc::clone(&self.client), vcfg);
             if self.enable_verifier_shell {
                 backend = backend.with_isolation(Arc::clone(&self.isolation));
             }

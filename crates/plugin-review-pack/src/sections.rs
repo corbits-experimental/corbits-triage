@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use triage_git::artifacts::{
-    ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FactsArtifact, FlowchartArtifact,
-    RegressionsArtifact,
+    ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
 };
 use triage_git::diff::{DiffFile, DiffLineKind, FileStatus};
 
@@ -15,45 +14,17 @@ use triage_git::diff::{DiffFile, DiffLineKind, FileStatus};
 pub fn render_lean_sections(
     diff: &DiffArtifact,
     changed_files: &ChangedFilesArtifact,
-    regressions: Option<&RegressionsArtifact>,
-    facts: Option<&FactsArtifact>,
     flowchart: Option<&FlowchartArtifact>,
     extra_lean_sections: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut body_sections = Vec::with_capacity(5 + extra_lean_sections.len());
-    let mut map_headings: Vec<&str> = Vec::with_capacity(5 + extra_lean_sections.len());
-
-    if let Some(a) = facts.filter(|f| !f.facts.is_empty()) {
-        map_headings.push("Pull Request Facts");
-        let body = a.facts.iter().fold(String::new(), |mut out, f| {
-            let _ = writeln!(out, "- {}: {}", f.key, f.value);
-            out
-        });
-        body_sections.push(("Pull Request Facts".to_owned(), body));
-    }
+    let mut body_sections = Vec::with_capacity(3 + extra_lean_sections.len());
+    let mut map_headings: Vec<&str> = Vec::with_capacity(3 + extra_lean_sections.len());
 
     map_headings.push("Changed Files");
     body_sections.push((
         "Changed Files".to_owned(),
         render_changed_files_body(changed_files, diff),
     ));
-
-    if let Some(a) = regressions.filter(|r| !r.signals.is_empty()) {
-        map_headings.push("Regression Signals");
-        let body = a.signals.iter().fold(String::new(), |mut out, s| {
-            if let Some(anchor) = &s.anchor {
-                let _ = writeln!(
-                    out,
-                    "- [{}] {}:{}..={}: {}",
-                    s.kind, anchor.path, anchor.start_line, anchor.end_line, s.detail
-                );
-            } else {
-                let _ = writeln!(out, "- [{}] {}: {}", s.kind, s.path, s.detail);
-            }
-            out
-        });
-        body_sections.push(("Regression Signals".to_owned(), body));
-    }
 
     if let Some(a) = flowchart {
         map_headings.push("Change Flowchart");
@@ -211,9 +182,9 @@ const fn file_status_label(status: FileStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use triage_git::artifacts::{ChangedFileEntry, PrFact, RegressionSignal};
+    use triage_git::artifacts::ChangedFileEntry;
     use triage_git::diff::parse_unified_diff;
-    use triage_git::domain::{CodeAnchor, LinkedDoc};
+    use triage_git::domain::LinkedDoc;
     use triage_llm::prefix::{
         build_analyzer_messages, build_shared_prefix, extend_prefix, finalize_system_prompt,
     };
@@ -223,8 +194,6 @@ mod tests {
     fn sample_artifacts() -> (
         DiffArtifact,
         ChangedFilesArtifact,
-        RegressionsArtifact,
-        FactsArtifact,
         FlowchartArtifact,
         DocsBundleArtifact,
     ) {
@@ -268,24 +237,6 @@ diff --git a/src/removed.py b/src/removed.py
                 },
             ],
         };
-        let regressions = RegressionsArtifact {
-            signals: vec![RegressionSignal {
-                path: "src/service.py".to_owned(),
-                kind: "timeout-change".to_owned(),
-                detail: "Doubles request timeout".to_owned(),
-                anchor: Some(CodeAnchor {
-                    path: "src/service.py".to_owned(),
-                    start_line: 211,
-                    end_line: 211,
-                }),
-            }],
-        };
-        let facts = FactsArtifact {
-            facts: vec![PrFact {
-                key: "changed_file_count".to_owned(),
-                value: "2".to_owned(),
-            }],
-        };
         let flowchart = FlowchartArtifact {
             title: "Service Load Flow".to_owned(),
             mermaid: "flowchart LR\n  Req --> Load".to_owned(),
@@ -298,13 +249,13 @@ diff --git a/src/removed.py b/src/removed.py
                 content: "Timeouts must remain bounded.".to_owned(),
             }],
         };
-        (diff, changed_files, regressions, facts, flowchart, docs)
+        (diff, changed_files, flowchart, docs)
     }
 
     #[test]
     fn resource_map_lists_dynamic_l2_sections_and_preserves_nested_kv_prefix()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (diff, changed_files, regressions, facts, flowchart, docs) = sample_artifacts();
+        let (diff, changed_files, flowchart, docs) = sample_artifacts();
 
         let extra_sections = vec![
             (
@@ -318,14 +269,8 @@ diff --git a/src/removed.py b/src/removed.py
             ),
         ];
 
-        let lean_sections = render_lean_sections(
-            &diff,
-            &changed_files,
-            Some(&regressions),
-            Some(&facts),
-            Some(&flowchart),
-            &extra_sections,
-        );
+        let lean_sections =
+            render_lean_sections(&diff, &changed_files, Some(&flowchart), &extra_sections);
         let lean_a = build_shared_prefix("Base system prompt.", &lean_sections);
         let lean_b = build_shared_prefix("Base system prompt.", &lean_sections);
         assert_eq!(lean_a, lean_b);
@@ -333,14 +278,14 @@ diff --git a/src/removed.py b/src/removed.py
         let map_pos = lean_a
             .find("## Workspace Resource Map")
             .ok_or("missing resource map")?;
-        let facts_pos = lean_a
-            .find("## Pull Request Facts")
-            .ok_or("missing facts")?;
-        assert!(map_pos < facts_pos);
+        let files_pos = lean_a
+            .find("## Changed Files")
+            .ok_or("missing changed files")?;
+        assert!(map_pos < files_pos);
         assert!(lean_a.contains("at `feat/timeout` compared against `main`"));
         assert!(lean_a.contains("- Changed files: 2\n"));
         assert!(lean_a.contains(
-            "- Deterministic sections below: Pull Request Facts, Changed Files, Regression Signals, Change Flowchart, Unified Diff, Dependency Deltas, Code Graph\n"
+            "- Deterministic sections below: Changed Files, Change Flowchart, Unified Diff, Dependency Deltas, Code Graph\n"
         ));
         assert!(!lean_a.contains("Blank Plugin"));
         assert!(lean_a.contains("- [modified] src/service.py (+3/-2) [hunks: L42-44, L211]\n"));

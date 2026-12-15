@@ -448,18 +448,18 @@ impl<D: TriageDomain> TriageEngine<D> {
             .iter()
             .map(|&idx| {
                 let plugin = self.gather_plugins.get(idx).map(Box::as_ref);
-                move || -> Result<(usize, ArtifactBatch), StageError> {
+                move || -> Result<ArtifactBatch, StageError> {
                     let p = plugin.ok_or_else(|| {
                         StageError::execution("gather", "invalid pending gather plugin index")
                     })?;
-                    Ok((idx, p.gather(meta)?))
+                    p.gather(meta)
                 }
             })
             .collect();
-        let mut results: BTreeMap<usize, Result<ArtifactBatch, StageError>> = BTreeMap::new();
-        for (idx, res) in pending.into_iter().zip(run_parallel("gather", tasks)?) {
-            results.insert(idx, res.map(|(_, batch)| batch));
-        }
+        let mut results: BTreeMap<usize, Result<ArtifactBatch, StageError>> = pending
+            .into_iter()
+            .zip(run_parallel("gather", tasks)?)
+            .collect();
 
         let mut calls = Vec::with_capacity(slots.len());
         for slot in slots {

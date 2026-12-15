@@ -1,16 +1,19 @@
 //! CLI argument parsing, composition root, metrics accounting, and report rendering.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use clap::builder::{BoolValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
 use plugin_code_graph::CodeGraphPluginPack;
 use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
@@ -18,6 +21,7 @@ use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
 use plugin_review_pack::{ReasoningStrategy, ReviewPluginPack};
 use serde::Serialize;
+use serde_json::json;
 use triage_git::CodePrDomain;
 use triage_git::domain::{
     LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt,
@@ -35,7 +39,7 @@ use triage_proto::engine::{ReviewRunReport, TriageEngine};
 use triage_proto::hooks::StageError;
 use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
 use triage_proto::keys::{KeyError, RevisionKey, RunId};
-use triage_proto::stages::{ActionVisibility, Brief, BriefFinding, VerificationStatus};
+use triage_proto::stages::{ActionVisibility, Brief, VerificationStatus};
 
 use crate::mock::{MOCK_MODEL_NAME, ScriptedMockClient};
 use crate::seatbelt::MacOsSeatbeltIsolation;
@@ -79,38 +83,81 @@ impl Default for GatherPacksConfig {
 }
 
 /// Configuration for executing one local PR review via `triage-cli review`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ReviewConfig {
-    /// Local git repository root (default `.`).
+    /// Local git repository root.
+    #[arg(long = "repo", default_value = ".")]
     pub repo_root: PathBuf,
-    /// Base git ref or commit SHA (default `HEAD~1`).
+    /// Base git ref or commit SHA.
+    #[arg(long = "base", default_value = "HEAD~1")]
     pub base_ref: String,
-    /// Head git ref or commit SHA (default `HEAD`).
+    /// Head git ref or commit SHA.
+    #[arg(long = "head", default_value = "HEAD")]
     pub head_ref: String,
-    /// Optional pull-request title.
+    /// Optional pull request title.
+    #[arg(long, allow_hyphen_values = true)]
     pub pr_title: Option<String>,
-    /// Optional path to a file containing the pull-request body.
+    /// Optional path to a file containing the pull request body.
+    #[arg(long)]
     pub pr_body_file: Option<PathBuf>,
     /// Optional directory containing `.md` or `.txt` specification files.
+    #[arg(long)]
     pub docs_dir: Option<PathBuf>,
-    /// Comment delivery mode (default [`PrDeliveryMode::Both`]).
+    /// Comment delivery mode (`both`, `inline`, `summary`, or `none`).
+    #[arg(
+        long,
+        default_value = "both",
+        value_parser = PossibleValuesParser::new(["both", "inline", "summary", "none"])
+            .try_map(|raw| parse_delivery_mode(&raw)),
+    )]
     pub delivery: PrDeliveryMode,
-    /// Blocking escalation policy (default [`PrBlockingPolicy::BlockRulesOnly`]).
+    /// Reasoning effort: `adaptive` | `low` | `medium` | `high` | `xhigh` | `default`.
+    #[arg(long, value_name = "MODE", value_parser = parse_reasoning_cli)]
+    pub reasoning_effort: Option<ReasoningStrategy>,
+    /// Use advisory-only blocking policy (never fail check runs).
+    #[arg(
+        long = "advisory-only",
+        num_args = 0,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = bool_flag_parser(
+            PrBlockingPolicy::AdvisoryOnly,
+            PrBlockingPolicy::BlockRulesOnly,
+        ),
+    )]
     pub blocking_policy: PrBlockingPolicy,
-    /// Requests automatic merge when the review finishes clean.
+    /// Request automatic merge when the review finishes clean.
+    #[arg(long)]
     pub auto_merge_on_clean: bool,
-    /// Controls Stage 5 finding visibility (`VisibleOnly` vs `AllFindings`).
+    /// Pass all findings (including shadow/disabled) to the action planner.
+    #[arg(
+        long = "all-findings",
+        num_args = 0,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = bool_flag_parser(
+            ActionVisibility::AllFindings,
+            ActionVisibility::VisibleOnly,
+        ),
+    )]
     pub visibility: ActionVisibility,
-    /// Enables the Stage 3 Skeptic Verifier post-hook.
+    /// Disable Stage 3 Skeptic Verifier post-hook.
+    #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
     pub enable_verifier: bool,
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
+    #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
-    /// Optional CLI reasoning-strategy override (`None` falls back to `TRIAGE_REASONING_EFFORT`
-    /// or [`ReasoningStrategy::Adaptive`]).
-    pub reasoning_effort: Option<ReasoningStrategy>,
-    /// Runs offline smoke mode with deterministic scripted responses and mock isolation.
+    /// Run offline smoke mode with scripted responses and mock isolation.
+    #[arg(long)]
     pub mock: bool,
-    /// Output report format (`Markdown` or `Json`).
+    /// Emit structured JSON report instead of Markdown.
+    #[arg(
+        long = "json",
+        num_args = 0,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = bool_flag_parser(OutputFormat::Json, OutputFormat::Markdown),
+    )]
     pub output_format: OutputFormat,
 }
 
@@ -124,12 +171,12 @@ impl Default for ReviewConfig {
             pr_body_file: None,
             docs_dir: None,
             delivery: PrDeliveryMode::Both,
+            reasoning_effort: None,
             blocking_policy: PrBlockingPolicy::BlockRulesOnly,
             auto_merge_on_clean: false,
             visibility: ActionVisibility::VisibleOnly,
             enable_verifier: true,
             gather_packs: GatherPacksConfig::default(),
-            reasoning_effort: None,
             mock: false,
             output_format: OutputFormat::Markdown,
         }
@@ -273,19 +320,6 @@ struct CountingIsolation {
     executed_commands: AtomicU64,
 }
 
-impl CountingIsolation {
-    fn new(inner: Arc<dyn Isolation>) -> Self {
-        Self {
-            inner,
-            executed_commands: AtomicU64::new(0),
-        }
-    }
-
-    fn executed_commands(&self) -> u64 {
-        self.executed_commands.load(Ordering::Relaxed)
-    }
-}
-
 impl Isolation for CountingIsolation {
     fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
         let output = self.inner.exec(request)?;
@@ -304,113 +338,31 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum CliSubcommand {
     /// Execute a local pull-request review
-    Review(Box<ReviewArgs>),
+    Review(Box<ReviewConfig>),
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum DeliveryArg {
-    Both,
-    Inline,
-    Summary,
-    None,
-}
-
-impl From<DeliveryArg> for PrDeliveryMode {
-    fn from(value: DeliveryArg) -> Self {
-        match value {
-            DeliveryArg::Both => Self::Both,
-            DeliveryArg::Inline => Self::InlineOnly,
-            DeliveryArg::Summary => Self::SummaryOnly,
-            DeliveryArg::None => Self::None,
+fn bool_flag_parser<T: Clone + Send + Sync + 'static>(
+    when_true: T,
+    when_false: T,
+) -> impl TypedValueParser<Value = T> {
+    BoolValueParser::new().map(move |flag| {
+        if flag {
+            when_true.clone()
+        } else {
+            when_false.clone()
         }
-    }
+    })
 }
 
-#[derive(Debug, Args)]
-struct PolicyArgs {
-    /// Use `PrBlockingPolicy::AdvisoryOnly`
-    #[arg(long)]
-    advisory_only: bool,
-    /// Plan `AutoMerge` when review finishes clean
-    #[arg(long)]
-    auto_merge_on_clean: bool,
-    /// Pass all findings to `ActionPlanner` (`ActionVisibility::AllFindings`)
-    #[arg(long)]
-    all_findings: bool,
-}
-
-#[derive(Debug, Args)]
-struct ReviewArgs {
-    /// Repository root directory
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-    /// Base git ref
-    #[arg(long, default_value = "HEAD~1")]
-    base: String,
-    /// Head git ref
-    #[arg(long, default_value = "HEAD")]
-    head: String,
-    /// Pull request title
-    #[arg(long, allow_hyphen_values = true)]
-    pr_title: Option<String>,
-    /// Path to pull request description file
-    #[arg(long)]
-    pr_body_file: Option<PathBuf>,
-    /// Directory containing .md/.txt linked docs
-    #[arg(long)]
-    docs_dir: Option<PathBuf>,
-    /// Comment delivery mode
-    #[arg(long, value_enum, default_value_t = DeliveryArg::Both)]
-    delivery: DeliveryArg,
-    /// Reasoning effort: adaptive | low | medium | high | xhigh | default
-    #[arg(long, value_name = "MODE", value_parser = parse_reasoning_cli)]
-    reasoning_effort: Option<ReasoningStrategy>,
-    #[command(flatten)]
-    policy: PolicyArgs,
-    /// Disable Stage 3 Skeptic Verifier post-hook
-    #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
-    enable_verifier: bool,
-    #[command(flatten)]
-    gather_packs: GatherPacksConfig,
-    /// Offline smoke mode using `MockLlmClient` + `MockIsolation`
-    #[arg(long)]
-    mock: bool,
-    /// Emit structured JSON report instead of Markdown
-    #[arg(long)]
-    json: bool,
-}
-
-impl From<ReviewArgs> for ReviewConfig {
-    fn from(args: ReviewArgs) -> Self {
-        Self {
-            repo_root: args.repo,
-            base_ref: args.base,
-            head_ref: args.head,
-            pr_title: args.pr_title,
-            pr_body_file: args.pr_body_file,
-            docs_dir: args.docs_dir,
-            delivery: args.delivery.into(),
-            blocking_policy: if args.policy.advisory_only {
-                PrBlockingPolicy::AdvisoryOnly
-            } else {
-                PrBlockingPolicy::BlockRulesOnly
-            },
-            auto_merge_on_clean: args.policy.auto_merge_on_clean,
-            visibility: if args.policy.all_findings {
-                ActionVisibility::AllFindings
-            } else {
-                ActionVisibility::VisibleOnly
-            },
-            enable_verifier: args.enable_verifier,
-            gather_packs: args.gather_packs,
-            reasoning_effort: args.reasoning_effort,
-            mock: args.mock,
-            output_format: if args.json {
-                OutputFormat::Json
-            } else {
-                OutputFormat::Markdown
-            },
-        }
+fn parse_delivery_mode(raw: &str) -> Result<PrDeliveryMode, String> {
+    match raw {
+        "both" => Ok(PrDeliveryMode::Both),
+        "inline" => Ok(PrDeliveryMode::InlineOnly),
+        "summary" => Ok(PrDeliveryMode::SummaryOnly),
+        "none" => Ok(PrDeliveryMode::None),
+        other => Err(format!(
+            "invalid --delivery '{other}'; expected both, inline, summary, or none"
+        )),
     }
 }
 
@@ -429,8 +381,8 @@ where
         .chain(args.into_iter().map(|s| s.as_ref().to_owned()));
     match Cli::try_parse_from(tokens) {
         Ok(Cli {
-            command: Some(CliSubcommand::Review(review)),
-        }) => Ok(CliCommand::Review((*review).into())),
+            command: Some(CliSubcommand::Review(config)),
+        }) => Ok(CliCommand::Review(*config)),
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
             if matches!(
@@ -519,33 +471,9 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
             config.repo_root.display()
         ))
     })?;
-    let runtime = if config.mock {
-        let diff =
-            git_diff_parsed(&repo_root, &config.base_ref, &config.head_ref).map_err(|err| {
-                CliError::Runtime(format!("failed to inspect git diff for mock: {err}"))
-            })?;
-        RuntimeWiring {
-            client: Arc::new(ScriptedMockClient::for_diff(&diff)),
-            isolation: Arc::new(MockIsolation::new(Vec::new())),
-            model: MOCK_MODEL_NAME.to_owned(),
-            max_turns: None,
-            verifier_max_turns: None,
-        }
-    } else {
-        build_live_runtime(&repo_root)?
-    };
+    let runtime = build_runtime(config, &repo_root)?;
     let trigger = build_trigger(config, repo_root)?;
-
-    let counting = Arc::new(CountingLlmClient::new(runtime.client));
-    let counting_isolation = Arc::new(CountingIsolation::new(runtime.isolation));
-    let engine = build_engine(
-        config,
-        &runtime.model,
-        runtime.max_turns,
-        runtime.verifier_max_turns,
-        Arc::clone(&counting),
-        Arc::clone(&counting_isolation),
-    )?;
+    let engine = build_engine(config, &runtime)?;
 
     let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
         delivery_mode: config.delivery,
@@ -555,8 +483,8 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
     });
 
     let dispatch = engine.handle_trigger(trigger, &policy).map_err(|err| {
-        let metrics = counting.snapshot();
-        let executed_commands = counting_isolation.executed_commands();
+        let metrics = runtime.llm.snapshot();
+        let executed_commands = runtime.executed_commands();
         CliError::Runtime(format!(
             "review pipeline failed (llm_calls={}, executed_commands={executed_commands}): {err}",
             metrics.calls
@@ -569,8 +497,8 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
         .ok_or_else(|| CliError::Runtime("engine produced no review report".to_owned()))?;
 
     let duration = started.elapsed();
-    let metrics = counting.snapshot();
-    let executed_commands = counting_isolation.executed_commands();
+    let metrics = runtime.llm.snapshot();
+    let executed_commands = runtime.executed_commands();
     let rendered = match config.output_format {
         OutputFormat::Markdown => {
             render_markdown_report(&report, duration, metrics, executed_commands)
@@ -587,31 +515,114 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
     })
 }
 
-fn build_engine(
-    config: &ReviewConfig,
-    model: &str,
+struct RuntimeWiring {
+    llm: Arc<CountingLlmClient>,
+    isolation: Arc<CountingIsolation>,
+    model: String,
     max_turns: Option<usize>,
     verifier_max_turns: Option<usize>,
-    counting: Arc<CountingLlmClient>,
-    counting_isolation: Arc<CountingIsolation>,
+}
+
+impl RuntimeWiring {
+    fn new(
+        client: Arc<dyn LlmClient>,
+        isolation: Arc<dyn Isolation>,
+        model: String,
+        max_turns: Option<usize>,
+        verifier_max_turns: Option<usize>,
+    ) -> Self {
+        Self {
+            llm: Arc::new(CountingLlmClient::new(client)),
+            isolation: Arc::new(CountingIsolation {
+                inner: isolation,
+                executed_commands: AtomicU64::new(0),
+            }),
+            model,
+            max_turns,
+            verifier_max_turns,
+        }
+    }
+
+    fn executed_commands(&self) -> u64 {
+        self.isolation.executed_commands.load(Ordering::Relaxed)
+    }
+}
+
+fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
+    if config.mock {
+        let diff =
+            git_diff_parsed(repo_root, &config.base_ref, &config.head_ref).map_err(|err| {
+                CliError::Runtime(format!("failed to inspect git diff for mock: {err}"))
+            })?;
+        return Ok(RuntimeWiring::new(
+            Arc::new(ScriptedMockClient::for_diff(&diff)),
+            Arc::new(MockIsolation::new(Vec::new())),
+            MOCK_MODEL_NAME.to_owned(),
+            None,
+            None,
+        ));
+    }
+    build_live_runtime(repo_root)
+}
+
+fn build_live_runtime(repo_root: &Path) -> Result<RuntimeWiring, CliError> {
+    let base_url = env_first(&["TRIAGE_API_BASE_URL", "OPENAI_BASE_URL"]).ok_or_else(|| {
+        CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL for live mode".to_owned())
+    })?;
+    let api_key = env_first(&["TRIAGE_API_KEY", "OPENAI_API_KEY"]);
+    let model = env_first(&["TRIAGE_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
+        CliError::Config("missing TRIAGE_MODEL or OPENAI_MODEL for live mode".to_owned())
+    })?;
+    let timeout_secs = match env_first(&["TRIAGE_TIMEOUT_SECS"]) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| CliError::Config(format!("invalid TRIAGE_TIMEOUT_SECS '{raw}'")))?,
+        None => DEFAULT_TIMEOUT_SECS,
+    };
+    let (max_turns, verifier_max_turns) =
+        resolve_max_turns(env::var("TRIAGE_MAX_TURNS").ok().as_deref())?;
+
+    let mut client = OpenAiCompatClient::new(&base_url, api_key.as_deref())
+        .map_err(|err| CliError::Config(format!("invalid LLM client config: {err}")))?
+        .with_timeout_secs(timeout_secs);
+    if let Some(ca_path) = env_non_empty("TRIAGE_CA_CERT") {
+        client = client
+            .with_ca_cert(ca_path)
+            .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
+    }
+    let isolation = MacOsSeatbeltIsolation::new(repo_root)
+        .map_err(|err| CliError::Runtime(format!("failed to initialize OS sandbox: {err}")))?;
+
+    Ok(RuntimeWiring::new(
+        Arc::new(client),
+        Arc::new(isolation),
+        model,
+        max_turns,
+        verifier_max_turns,
+    ))
+}
+
+fn build_engine(
+    config: &ReviewConfig,
+    runtime: &RuntimeWiring,
 ) -> Result<TriageEngine<CodePrDomain>, CliError> {
     let reasoning = resolve_reasoning_strategy(
         config.reasoning_effort,
         env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
     )?;
     let mut review_pack = ReviewPluginPack::new(
-        counting as Arc<dyn LlmClient>,
-        counting_isolation as Arc<dyn Isolation>,
-        model.to_owned(),
+        Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
+        Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
+        runtime.model.clone(),
     )
     .with_reasoning_strategy(reasoning);
-    if let Some(limit) = max_turns {
-        let mut agent_config = AgentLoopConfig::new(model.to_owned());
+    if let Some(limit) = runtime.max_turns {
+        let mut agent_config = AgentLoopConfig::new(runtime.model.clone());
         agent_config.max_turns = Some(limit);
         review_pack = review_pack.with_agent_config(agent_config);
     }
-    if verifier_max_turns.is_some() {
-        review_pack = review_pack.with_verifier_max_turns(verifier_max_turns);
+    if runtime.verifier_max_turns.is_some() {
+        review_pack = review_pack.with_verifier_max_turns(runtime.verifier_max_turns);
     }
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
@@ -666,57 +677,6 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
     })))
 }
 
-struct RuntimeWiring {
-    client: Arc<dyn LlmClient>,
-    isolation: Arc<dyn Isolation>,
-    model: String,
-    max_turns: Option<usize>,
-    verifier_max_turns: Option<usize>,
-}
-
-fn build_live_runtime(repo_root: &Path) -> Result<RuntimeWiring, CliError> {
-    let base_url = env_first(&["TRIAGE_API_BASE_URL", "OPENAI_BASE_URL"]).ok_or_else(|| {
-        CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL for live mode".to_owned())
-    })?;
-    let api_key = env_first(&["TRIAGE_API_KEY", "OPENAI_API_KEY"]);
-    let model = env_first(&["TRIAGE_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
-        CliError::Config("missing TRIAGE_MODEL or OPENAI_MODEL for live mode".to_owned())
-    })?;
-    let timeout_secs = match env::var("TRIAGE_TIMEOUT_SECS") {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| CliError::Config(format!("invalid TRIAGE_TIMEOUT_SECS '{raw}'")))?,
-        _ => DEFAULT_TIMEOUT_SECS,
-    };
-    let (max_turns, verifier_max_turns) =
-        resolve_max_turns(env::var("TRIAGE_MAX_TURNS").ok().as_deref())?;
-
-    let mut client = OpenAiCompatClient::new(&base_url, api_key.as_deref())
-        .map_err(|err| CliError::Config(format!("invalid LLM client config: {err}")))?
-        .with_timeout_secs(timeout_secs);
-    if let Some(ca_path) = env_non_empty("TRIAGE_CA_CERT") {
-        client = client
-            .with_ca_cert(ca_path)
-            .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
-    }
-    if let Some(pin) = env_non_empty("TRIAGE_TLS_PINNED_PUBKEY") {
-        client = client
-            .with_pinned_pubkey(pin)
-            .map_err(|err| CliError::Config(format!("invalid TRIAGE_TLS_PINNED_PUBKEY: {err}")))?;
-    }
-    let isolation = MacOsSeatbeltIsolation::new(repo_root)
-        .map_err(|err| CliError::Runtime(format!("failed to initialize OS sandbox: {err}")))?;
-
-    Ok(RuntimeWiring {
-        client: Arc::new(client),
-        isolation: Arc::new(isolation),
-        model,
-        max_turns,
-        verifier_max_turns,
-    })
-}
-
 fn resolve_max_turns(raw: Option<&str>) -> Result<(Option<usize>, Option<usize>), CliError> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)));
@@ -747,7 +707,29 @@ fn read_optional_body(path: Option<&Path>) -> Result<String, CliError> {
     let Some(file_path) = path else {
         return Ok(String::new());
     };
-    fs::read_to_string(file_path).map_err(|err| {
+    let file = fs::File::open(file_path).map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to read --pr-body-file '{}': {err}",
+            file_path.display()
+        ))
+    })?;
+    let cap = u64::try_from(MAX_DOC_FILE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to read --pr-body-file '{}': {err}",
+            file_path.display()
+        ))
+    })?;
+    if bytes.len() > MAX_DOC_FILE_BYTES {
+        return Err(CliError::Runtime(format!(
+            "--pr-body-file '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
+            file_path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|err| {
         CliError::Runtime(format!(
             "failed to read --pr-body-file '{}': {err}",
             file_path.display()
@@ -768,16 +750,13 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
 
     let mut entries = Vec::new();
     for entry_res in read_dir {
-        let entry = entry_res
-            .map_err(|err| CliError::Runtime(format!("failed iterating --docs-dir: {err}")))?;
-        let path = entry.path();
+        let path = entry_res
+            .map_err(|err| CliError::Runtime(format!("failed iterating --docs-dir: {err}")))?
+            .path();
         if path.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
-                })
+            && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
+            })
         {
             entries.push(path);
         }
@@ -800,18 +779,18 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
         })?;
         let stem = path
             .file_stem()
-            .and_then(|s| s.to_str())
+            .and_then(OsStr::to_str)
             .unwrap_or("doc")
             .to_owned();
-        let file_name = path
+        let source = path
             .file_name()
-            .and_then(|s| s.to_str())
+            .and_then(OsStr::to_str)
             .unwrap_or("doc.md")
             .to_owned();
         docs.push(LinkedDoc {
             id: stem.clone(),
             title: stem,
-            source: file_name,
+            source,
             content,
         });
     }
@@ -821,7 +800,7 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
 fn format_local_repo_slug(repo_root: &Path) -> String {
     let raw = repo_root
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(OsStr::to_str)
         .unwrap_or("repo");
     let mut name: String = raw
         .chars()
@@ -873,21 +852,6 @@ fn outcome_label(brief: Option<&Brief<CodePrDomain>>) -> &'static str {
     }
 }
 
-fn verification_status_label(status: &VerificationStatus) -> &'static str {
-    match status {
-        VerificationStatus::NotRun => "not_run",
-        VerificationStatus::Verified { .. } => "verified",
-        VerificationStatus::FallbackPreservedRaw { .. } => "fallback_preserved_raw",
-    }
-}
-
-fn format_anchor(bf: &BriefFinding<CodePrDomain>) -> String {
-    bf.finding.anchor.as_ref().map_or_else(
-        || "unanchored".to_owned(),
-        |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
-    )
-}
-
 fn render_markdown_report(
     report: &ReviewRunReport<CodePrDomain>,
     duration: Duration,
@@ -921,12 +885,15 @@ fn render_markdown_report(
     if !findings.is_empty() {
         let _ = writeln!(out, "\n## Findings");
         for bf in findings {
+            let anchor = bf.finding.anchor.as_ref().map_or_else(
+                || "unanchored".to_owned(),
+                |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
+            );
             let _ = writeln!(
                 out,
-                "- [{}] {} ({}) {}: {}",
+                "- [{}] {} ({anchor}) {}: {}",
                 bf.finding.ext.severity.as_str(),
                 bf.finding.rule_id,
-                format_anchor(bf),
                 bf.finding.title,
                 bf.finding.summary
             );
@@ -970,51 +937,6 @@ fn render_markdown_report(
     out.trim_end().to_owned()
 }
 
-#[derive(Serialize)]
-struct JsonReport<'a> {
-    outcome: &'static str,
-    blocking: bool,
-    verification_status: &'static str,
-    verification_reason: Option<&'a str>,
-    summary: &'a str,
-    route_to_person: Option<JsonRouteToPerson<'a>>,
-    open_questions: &'a [String],
-    findings_count: usize,
-    findings: Vec<JsonFinding<'a>>,
-    actions: ActionCounts,
-    metrics: JsonMetrics,
-}
-
-#[derive(Serialize)]
-struct JsonRouteToPerson<'a> {
-    owner: &'a str,
-    reason: &'a str,
-}
-
-#[derive(Serialize)]
-struct JsonFinding<'a> {
-    rule: &'a str,
-    plugin: &'a str,
-    severity: &'static str,
-    title: &'a str,
-    summary: &'a str,
-    path: &'a str,
-    start_line: u32,
-    end_line: u32,
-    evidence: &'a str,
-}
-
-#[derive(Serialize)]
-struct JsonMetrics {
-    duration_ms: u64,
-    llm_calls: u64,
-    executed_commands: u64,
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    cache_hit_pct: f64,
-    completion_tokens: u64,
-}
-
 fn render_json_report(
     report: &ReviewRunReport<CodePrDomain>,
     duration: Duration,
@@ -1023,17 +945,20 @@ fn render_json_report(
 ) -> Result<String, CliError> {
     let brief = report.brief.as_ref();
     let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let verification_reason = match &report.analyze.verification {
-        VerificationStatus::FallbackPreservedRaw { reason, .. } => Some(reason.as_str()),
-        VerificationStatus::NotRun | VerificationStatus::Verified { .. } => None,
+    let (verification_status, verification_reason) = match &report.analyze.verification {
+        VerificationStatus::NotRun => ("not_run", None),
+        VerificationStatus::Verified { .. } => ("verified", None),
+        VerificationStatus::FallbackPreservedRaw { reason, .. } => {
+            ("fallback_preserved_raw", Some(reason.as_str()))
+        }
     };
     let route_to_person = match brief.map(|b| &b.outcome) {
         Some(PrOutcome::RouteToPerson { owner, reason }) => {
-            Some(JsonRouteToPerson { owner, reason })
+            Some(json!({ "owner": owner, "reason": reason }))
         }
         _ => None,
     };
-    let findings = findings_slice
+    let findings: Vec<_> = findings_slice
         .iter()
         .map(|bf| {
             let (path, start_line, end_line) = bf
@@ -1041,41 +966,41 @@ fn render_json_report(
                 .anchor
                 .as_ref()
                 .map_or(("", 0, 0), |a| (a.path.as_str(), a.start_line, a.end_line));
-            JsonFinding {
-                rule: bf.finding.rule_id.as_str(),
-                plugin: bf.finding.rule_id.plugin_prefix(),
-                severity: bf.finding.ext.severity.as_str(),
-                title: &bf.finding.title,
-                summary: &bf.finding.summary,
-                path,
-                start_line,
-                end_line,
-                evidence: &bf.finding.ext.evidence,
-            }
+            json!({
+                "rule": bf.finding.rule_id.as_str(),
+                "plugin": bf.finding.rule_id.plugin_prefix(),
+                "severity": bf.finding.ext.severity.as_str(),
+                "title": &bf.finding.title,
+                "summary": &bf.finding.summary,
+                "path": path,
+                "start_line": start_line,
+                "end_line": end_line,
+                "evidence": &bf.finding.ext.evidence,
+            })
         })
         .collect();
     let hit_tenths = u32::try_from(metrics.cache_hit_tenths_pct()).unwrap_or(1_000);
-    let payload = JsonReport {
-        outcome: outcome_label(brief),
-        blocking: brief.is_some_and(|b| b.blocking),
-        verification_status: verification_status_label(&report.analyze.verification),
-        verification_reason,
-        summary: brief.map_or("", |b| b.summary.as_str()),
-        route_to_person,
-        open_questions: brief.map_or(&[][..], |b| b.open_questions.as_slice()),
-        findings_count: findings_slice.len(),
-        findings,
-        actions: count_actions(report),
-        metrics: JsonMetrics {
-            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-            llm_calls: metrics.calls,
-            executed_commands,
-            prompt_tokens: metrics.prompt_tokens,
-            cached_tokens: metrics.cached_tokens,
-            cache_hit_pct: f64::from(hit_tenths) / 10.0,
-            completion_tokens: metrics.completion_tokens,
+    let payload = json!({
+        "outcome": outcome_label(brief),
+        "blocking": brief.is_some_and(|b| b.blocking),
+        "verification_status": verification_status,
+        "verification_reason": verification_reason,
+        "summary": brief.map_or("", |b| b.summary.as_str()),
+        "route_to_person": route_to_person,
+        "open_questions": brief.map_or(&[][..], |b| b.open_questions.as_slice()),
+        "findings_count": findings_slice.len(),
+        "findings": findings,
+        "actions": count_actions(report),
+        "metrics": {
+            "duration_ms": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            "llm_calls": metrics.calls,
+            "executed_commands": executed_commands,
+            "prompt_tokens": metrics.prompt_tokens,
+            "cached_tokens": metrics.cached_tokens,
+            "cache_hit_pct": f64::from(hit_tenths) / 10.0,
+            "completion_tokens": metrics.completion_tokens,
         },
-    };
+    });
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
@@ -1131,8 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_handles_help_empty_and_invalid_inputs() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn parse_args_handles_help_defaults_and_invalid_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            parse_args(["review"])?,
+            CliCommand::Review(ReviewConfig::default())
+        );
         assert!(
             matches!(parse_args(std::iter::empty::<&str>())?, CliCommand::Help(h) if h.contains("review"))
         );
@@ -1145,6 +1074,17 @@ mod tests {
             parse_args(["review", "--pr-title", "- Fix leading hyphen title"])?,
             CliCommand::Review(cfg) if cfg.pr_title.as_deref() == Some("- Fix leading hyphen title")
         ));
+        for (raw, expected) in [
+            ("both", PrDeliveryMode::Both),
+            ("inline", PrDeliveryMode::InlineOnly),
+            ("summary", PrDeliveryMode::SummaryOnly),
+            ("none", PrDeliveryMode::None),
+        ] {
+            assert!(matches!(
+                parse_args(["review", "--delivery", raw])?,
+                CliCommand::Review(cfg) if cfg.delivery == expected
+            ));
+        }
         assert!(matches!(
             parse_args(["review", "--delivery", "invalid"]),
             Err(CliError::Args(_))
@@ -1239,6 +1179,24 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("verifier error: invalid JSON")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_optional_body_enforces_max_doc_file_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = env::temp_dir().join(format!("triage-cli-body-limit-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let ok_path = dir.join("ok.md");
+        let big_path = dir.join("oversized.md");
+        fs::write(&ok_path, "valid body")?;
+        fs::write(&big_path, vec![b'a'; MAX_DOC_FILE_BYTES + 1])?;
+
+        let ok_res = read_optional_body(Some(&ok_path));
+        let big_res = read_optional_body(Some(&big_path));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(ok_res?, "valid body");
+        assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
         Ok(())
     }
 }

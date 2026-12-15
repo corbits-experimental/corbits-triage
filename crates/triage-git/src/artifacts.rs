@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use triage_proto::artifact::{ArtifactSpec, Audience};
 
 use crate::diff::{FileStatus, ParsedDiff};
-use crate::domain::{CodeAnchor, LinkedDoc};
+use crate::domain::LinkedDoc;
 
 macro_rules! impl_artifact_spec {
     ($ty:ty, $plugin:literal, $name:literal, $schema:literal, $audience:expr) => {
@@ -52,48 +52,6 @@ impl_artifact_spec!(
     "triage.git",
     "changed-files",
     "triage.git.changed-files.v1",
-    Audience::Lean
-);
-
-/// Single deterministic regression signal extracted during Stage 2 Gather.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegressionSignal {
-    pub path: String,
-    pub kind: String,
-    pub detail: String,
-    pub anchor: Option<CodeAnchor>,
-}
-
-/// Lean regression-signals artifact (`triage.git/regressions`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegressionsArtifact {
-    pub signals: Vec<RegressionSignal>,
-}
-impl_artifact_spec!(
-    RegressionsArtifact,
-    "triage.git",
-    "regressions",
-    "triage.git.regressions.v1",
-    Audience::Lean
-);
-
-/// Single typed fact entry inside [`FactsArtifact`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrFact {
-    pub key: String,
-    pub value: String,
-}
-
-/// Lean deterministic pull-request facts artifact (`triage.git/facts`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FactsArtifact {
-    pub facts: Vec<PrFact>,
-}
-impl_artifact_spec!(
-    FactsArtifact,
-    "triage.git",
-    "facts",
-    "triage.git.facts.v1",
     Audience::Lean
 );
 

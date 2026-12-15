@@ -215,16 +215,13 @@ impl<D: TriageDomain> Policy<D> {
     }
 
     #[must_use]
-    pub fn with_exact_rule(mut self, rule_id: RuleId, rule_policy: RulePolicy) -> Self {
-        self.rules.insert(RulePattern::Exact(rule_id), rule_policy);
-        self
+    pub fn with_exact_rule(self, rule_id: RuleId, rule_policy: RulePolicy) -> Self {
+        self.with_rule(RulePattern::Exact(rule_id), rule_policy)
     }
 
     #[must_use]
-    pub fn with_plugin_wildcard(mut self, plugin_id: PluginId, rule_policy: RulePolicy) -> Self {
-        self.rules
-            .insert(RulePattern::PluginWildcard(plugin_id), rule_policy);
-        self
+    pub fn with_plugin_wildcard(self, plugin_id: PluginId, rule_policy: RulePolicy) -> Self {
+        self.with_rule(RulePattern::PluginWildcard(plugin_id), rule_policy)
     }
 
     /// Resolves effective rule policy: `Exact` -> `PluginWildcard` -> `default_rule`.
@@ -308,7 +305,7 @@ impl<D: TriageDomain> Policy<D> {
         for change in &proposal.rule_changes {
             match change {
                 RuleChange::Upsert { target, policy } => {
-                    if !seen_patterns.insert(target.clone()) {
+                    if !seen_patterns.insert(target) {
                         return Err(PolicyError::DuplicateChangeTarget {
                             target: target.to_string(),
                         });
@@ -320,7 +317,7 @@ impl<D: TriageDomain> Policy<D> {
                     }
                 }
                 RuleChange::Remove { target } => {
-                    if !seen_patterns.insert(target.clone()) {
+                    if !seen_patterns.insert(target) {
                         return Err(PolicyError::DuplicateChangeTarget {
                             target: target.to_string(),
                         });

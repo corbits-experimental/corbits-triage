@@ -1187,6 +1187,23 @@ fn test_10_negative_key_validation_and_replay_determinism() -> TestResult {
     assert!(CacheKey::parse("1234").is_err());
     assert!(ContentHash::parse("not-hex").is_err());
 
+    let parsed_plugin: PluginId = "triage.git-diff".parse()?;
+    assert_eq!(parsed_plugin.as_ref(), "triage.git-diff");
+    assert_eq!(PluginId::try_from("triage.git-diff")?, parsed_plugin);
+    assert_eq!(
+        PluginId::try_from("triage.git-diff".to_owned())?,
+        parsed_plugin
+    );
+    let parsed_rule: RuleId = "triage.git-diff/no-unwrap".parse()?;
+    assert_eq!(parsed_rule.as_ref(), "triage.git-diff/no-unwrap");
+    assert_eq!(RuleId::try_from("triage.git-diff/no-unwrap")?, parsed_rule);
+    let parsed_pattern: RulePattern = "triage.git-diff/*".parse()?;
+    assert_eq!(RulePattern::try_from("triage.git-diff/*")?, parsed_pattern);
+    assert_eq!(
+        RulePattern::try_from("triage.git-diff/*".to_owned())?,
+        parsed_pattern
+    );
+
     let v1 = PluginVersion::parse("1.0.0")?;
     let build = || -> Result<TriageEngine<PrDomain>, KeyError> {
         let mut eng = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)

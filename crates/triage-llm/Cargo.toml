@@ -2,12 +2,16 @@
 name = "triage-llm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "L1 synchronous OpenAI-compatible LLM client and shell agent loop for Triage"
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 triage-proto = { path = "../triage-proto" }
+ureq = { workspace = true }
 
 [lints]
 workspace = true
