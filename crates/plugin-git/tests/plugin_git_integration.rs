@@ -670,3 +670,186 @@ fn non_stacked_pr_emits_own_commits_without_foundation_stack() -> TestResult {
 
     Ok(())
 }
+
+type CapturedGatherSnapshot =
+    Arc<Mutex<Option<(DiffArtifact, ChangedFilesArtifact, Vec<ContextSection>)>>>;
+
+struct GatherSnapshotProbe {
+    id: PluginId,
+    version: PluginVersion,
+    captured: CapturedGatherSnapshot,
+}
+
+impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::LeanOnly
+    }
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![DiffArtifact::key()?, ChangedFilesArtifact::key()?])
+    }
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let diff = artifacts.get_required::<DiffArtifact>()?.payload;
+        let changed = artifacts.get_required::<ChangedFilesArtifact>()?.payload;
+        let sections = artifacts.context_sections_for(Audience::Lean);
+        let mut slot = self
+            .captured
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "snapshot probe lock poisoned"))?;
+        *slot = Some((diff, changed, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+}
+
+fn gather_snapshot_via_engine(
+    repo: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<(DiffArtifact, ChangedFilesArtifact, Vec<ContextSection>), Box<dyn std::error::Error>> {
+    let captured: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(GitPluginPack::new())?;
+    engine.add_analyzer(GatherSnapshotProbe {
+        id: PluginId::parse("test.snapshot-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured),
+    });
+    let trigger = make_pr_trigger("run-snapshot", repo, base_ref, head_ref, "")?;
+    let _ = engine.handle_trigger(trigger, &Policy::<CodePrDomain>::new(GateMode::Active))?;
+    captured
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or_else(|| "snapshot probe did not capture artifacts".into())
+}
+
+#[test]
+fn diverged_base_commits_do_not_pollute_diff_or_changed_files() -> TestResult {
+    let tmp = TempDir::new("plugin-git-merge-base-diff")?;
+    let (_parent_sha, _child_sha) = setup_stacked_repo(tmp.path())?;
+
+    // `main` has a post-split commit touching `README.md`; merge-base diffing must exclude it.
+    let (diff, changed, sections) = gather_snapshot_via_engine(tmp.path(), "main", "feat/parent")?;
+    let changed_paths: Vec<&str> = changed.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        changed_paths,
+        vec!["src/parent_contract.rs", "src/shared.rs"]
+    );
+    assert_eq!(diff.diff.files.len(), 2);
+    assert!(
+        diff.diff
+            .files
+            .iter()
+            .all(|f| f.display_path() != Some("README.md"))
+    );
+    // Single cluster (`src`) with only 2 files does not emit Change Clusters.
+    assert!(sections.iter().all(|s| s.heading != "Change Clusters"));
+    Ok(())
+}
+
+#[test]
+fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overflow() -> TestResult {
+    let tmp = TempDir::new("plugin-git-clusters")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("README.md"), "# Repo\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Multi-subsystem diff: packages/api has highest churn, crates/core second, migrations third.
+    fs::create_dir_all(repo.join("packages/api/src"))?;
+    fs::create_dir_all(repo.join("crates/core/src"))?;
+    fs::create_dir_all(repo.join("migrations"))?;
+    fs::write(
+        repo.join("packages/api/src/routes.ts"),
+        "a\nb\nc\nd\ne\nf\ng\nh\n",
+    )?;
+    fs::write(repo.join("packages/api/src/types.ts"), "x\ny\n")?;
+    fs::write(repo.join("crates/core/src/lib.rs"), "1\n2\n3\n4\n")?;
+    fs::write(repo.join("migrations/001.sql"), "SELECT 1;\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "multi-subsystem"])?;
+    let multi_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (_, _, sections) = gather_snapshot_via_engine(repo, &base_sha, &multi_sha)?;
+    let clusters = sections
+        .iter()
+        .find(|s| s.heading == "Change Clusters")
+        .ok_or("expected Change Clusters section on multi-subsystem diff")?;
+    let lines: Vec<&str> = clusters.body.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines.first().copied(),
+        Some(
+            "- **packages/api** (2 files, +10/-0): `packages/api/src/routes.ts` (+8/-0), `packages/api/src/types.ts` (+2/-0)"
+        )
+    );
+    assert_eq!(
+        lines.get(1).copied(),
+        Some("- **crates/core** (1 file, +4/-0): `crates/core/src/lib.rs` (+4/-0)")
+    );
+    assert_eq!(
+        lines.get(2).copied(),
+        Some("- **migrations** (1 file, +1/-0): `migrations/001.sql` (+1/-0)")
+    );
+
+    // Single-cluster diff with 15 files triggers >= 6 threshold and caps list at 12 with `+3 more`.
+    run_git(repo, &["checkout", "-q", "-b", "single-large", &base_sha])?;
+    fs::create_dir_all(repo.join("crates/big/src"))?;
+    for idx in 0..15_usize {
+        let body = "line\n".repeat(idx + 1);
+        fs::write(repo.join(format!("crates/big/src/f{idx:02}.rs")), body)?;
+    }
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "15 files in one cluster"])?;
+    let large_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (_, _, large_sections) = gather_snapshot_via_engine(repo, &base_sha, &large_sha)?;
+    let large_clusters = large_sections
+        .iter()
+        .find(|s| s.heading == "Change Clusters")
+        .ok_or("expected Change Clusters section for 15-file single cluster")?;
+    assert!(
+        large_clusters
+            .body
+            .contains("**crates/big** (15 files, +120/-0)")
+    );
+    assert!(
+        large_clusters
+            .body
+            .contains("`crates/big/src/f14.rs` (+15/-0)")
+    );
+    assert!(
+        large_clusters
+            .body
+            .contains("`crates/big/src/f03.rs` (+4/-0)")
+    );
+    assert!(!large_clusters.body.contains("f02.rs"));
+    assert!(large_clusters.body.ends_with(", +3 more\n"));
+
+    Ok(())
+}

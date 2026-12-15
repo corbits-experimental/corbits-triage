@@ -8,7 +8,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
 use triage_git::CodePrDomain;
-use triage_git::git::{git_diff_name_only, git_grep_bounded, git_rev_parse, git_show_bounded};
+use triage_git::git::{
+    git_diff_name_only, git_grep_bounded, git_resolve_diff_base, git_rev_parse, git_show_bounded,
+};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
@@ -23,7 +25,7 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v3";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v4";
 const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ apply build call \
     check clear clone close constructor count create default delete destroy dispose empty equals \
     error exec execute from get handle hashcode index init into is_empty isempty items length \
@@ -126,55 +128,89 @@ impl CodeGraphArtifact {
                 self.languages_loaded.join(", ")
             }
         );
+        let callers_section = self.render_callers_section(max_bytes);
         if !self.files.is_empty() {
-            out.push_str("\n### Changed Symbols\n");
-            for file in &self.files {
-                if max_bytes.is_some_and(|lim| out.len() > lim) {
-                    break;
-                }
-                let _ = writeln!(
-                    out,
-                    "\n- **{}** (`{}`)",
-                    sanitize_md(&file.path),
-                    file.language
-                );
-                if !file.definitions.is_empty() {
-                    let defs = file
-                        .definitions
-                        .iter()
-                        .map(|d| format!("`{} {}` (L{})", d.kind, sanitize_md(&d.name), d.line))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(out, "  - Definitions: {defs}");
-                }
-                if !file.imports.is_empty() {
-                    let imps = file
-                        .imports
-                        .iter()
-                        .map(|i| format!("`{}`", sanitize_md(i)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(out, "  - Imports: {imps}");
-                }
+            if callers_section.is_empty() {
+                self.write_changed_symbols_unreserved(out, max_bytes);
+            } else {
+                let symbols_limit = max_bytes.map(|lim| {
+                    let reserved = callers_section.len().min(lim / 2);
+                    lim.saturating_sub(reserved)
+                });
+                self.write_changed_symbols_reserved(out, symbols_limit);
             }
         }
-        if !self.callers.is_empty() && max_bytes.is_none_or(|lim| out.len() <= lim) {
-            out.push_str("\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |");
-            for edge in &self.callers {
-                if max_bytes.is_some_and(|lim| out.len() > lim) {
-                    break;
-                }
-                let _ = write!(
-                    out,
-                    "\n| {} | {} | {} | {} | `{}` |",
-                    sanitize_md(&edge.symbol),
-                    sanitize_md(&edge.defined_in),
-                    sanitize_md(&edge.caller_path),
-                    edge.caller_line,
-                    sanitize_md(&edge.snippet),
-                );
-            }
+        if !callers_section.is_empty() && max_bytes.is_none_or(|lim| out.len() <= lim) {
+            out.push_str(&callers_section);
         }
+    }
+
+    fn write_changed_symbols_unreserved(&self, out: &mut String, max_bytes: Option<usize>) {
+        out.push_str("\n### Changed Symbols\n");
+        for file in &self.files {
+            if max_bytes.is_some_and(|lim| out.len() > lim) {
+                break;
+            }
+            write_file_symbol_entry(out, file);
+        }
+    }
+
+    fn write_changed_symbols_reserved(&self, out: &mut String, symbols_limit: Option<usize>) {
+        let heading = "\n### Changed Symbols\n";
+        if symbols_limit.is_some_and(|lim| out.len().saturating_add(heading.len()) > lim) {
+            return;
+        }
+        out.push_str(heading);
+        let mut entry = String::new();
+        let mut checkpoints = Vec::new();
+        for (idx, file) in self.files.iter().enumerate() {
+            entry.clear();
+            write_file_symbol_entry(&mut entry, file);
+            if let Some(lim) = symbols_limit
+                && out.len().saturating_add(entry.len()) > lim
+            {
+                let mut remaining = self.files.len().saturating_sub(idx);
+                loop {
+                    let notice = format_omitted_files_notice(remaining);
+                    if out.len().saturating_add(notice.len()) <= lim {
+                        out.push_str(&notice);
+                        break;
+                    }
+                    let Some(prev_len) = checkpoints.pop() else {
+                        break;
+                    };
+                    out.truncate(prev_len);
+                    remaining = remaining.saturating_add(1);
+                }
+                break;
+            }
+            checkpoints.push(out.len());
+            out.push_str(&entry);
+        }
+    }
+
+    fn render_callers_section(&self, max_bytes: Option<usize>) -> String {
+        if self.callers.is_empty() {
+            return String::new();
+        }
+        let mut buf = String::from(
+            "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |",
+        );
+        for edge in &self.callers {
+            if max_bytes.is_some_and(|lim| buf.len() > lim) {
+                break;
+            }
+            let _ = write!(
+                buf,
+                "\n| {} | {} | {} | {} | `{}` |",
+                sanitize_md(&edge.symbol),
+                sanitize_md(&edge.defined_in),
+                sanitize_md(&edge.caller_path),
+                edge.caller_line,
+                sanitize_md(&edge.snippet),
+            );
+        }
+        buf
     }
 }
 
@@ -277,9 +313,10 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
         let r = &meta.review;
         let base_sha = git_rev_parse(&r.repo_root, &r.base_ref).ok()?;
         let head_sha = git_rev_parse(&r.repo_root, &r.head_ref).ok()?;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &base_sha, &head_sha);
         let paths = resolve_changed_paths(
             &r.repo_root,
-            &base_sha,
+            &diff_base,
             &head_sha,
             r.changed_paths_override.as_deref(),
         )
@@ -293,7 +330,13 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
             self.max_markdown_bytes,
         ]
         .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
-        let mut parts: Vec<&[u8]> = vec![CACHE_INPUT_DOMAIN, &mask, head_sha.as_bytes(), &len_le];
+        let mut parts: Vec<&[u8]> = vec![
+            CACHE_INPUT_DOMAIN,
+            &mask,
+            diff_base.as_bytes(),
+            head_sha.as_bytes(),
+            &len_le,
+        ];
         parts.extend(paths.iter().map(String::as_bytes));
         for opt in &opt_bytes {
             parts.push(opt.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice));
@@ -307,9 +350,10 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
             git_rev_parse(&r.repo_root, &r.base_ref).map_err(|e| gather_err(e.to_string()))?;
         let head_sha =
             git_rev_parse(&r.repo_root, &r.head_ref).map_err(|e| gather_err(e.to_string()))?;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &base_sha, &head_sha);
         let paths = resolve_changed_paths(
             &r.repo_root,
-            &base_sha,
+            &diff_base,
             &head_sha,
             r.changed_paths_override.as_deref(),
         )?;
@@ -791,6 +835,38 @@ fn resolve_changed_paths(
 
 fn gather_err(msg: impl Into<String>) -> StageError {
     StageError::execution("gather", msg)
+}
+
+fn format_omitted_files_notice(remaining: usize) -> String {
+    let word = if remaining == 1 { "file" } else { "files" };
+    format!("\n... ({remaining} more changed {word} omitted)\n")
+}
+
+fn write_file_symbol_entry(out: &mut String, file: &FileSymbolSummary) {
+    let _ = writeln!(
+        out,
+        "\n- **{}** (`{}`)",
+        sanitize_md(&file.path),
+        file.language
+    );
+    if !file.definitions.is_empty() {
+        let defs = file
+            .definitions
+            .iter()
+            .map(|d| format!("`{} {}` (L{})", d.kind, sanitize_md(&d.name), d.line))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  - Definitions: {defs}");
+    }
+    if !file.imports.is_empty() {
+        let imps = file
+            .imports
+            .iter()
+            .map(|i| format!("`{}`", sanitize_md(i)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  - Imports: {imps}");
+    }
 }
 
 fn truncate_markdown_to_budget(mut out: String, max_bytes: usize) -> String {

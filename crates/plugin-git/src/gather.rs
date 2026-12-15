@@ -1,6 +1,7 @@
 //! Stage 2 Gather plugin deriving typed git diff, changed-files, flowchart,
 //! and stack lineage artifacts in one repository pass.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -12,7 +13,8 @@ use triage_git::artifacts::{
 use triage_git::diff::{ParsedDiff, parse_unified_diff};
 use triage_git::git::{
     DEFAULT_MAX_OUTPUT_BYTES, git_detect_default_branch, git_diff_bounded,
-    git_diff_range_name_only, git_log_oneline, git_merge_base, git_rev_list_count, git_rev_parse,
+    git_diff_range_name_only, git_log_oneline, git_merge_base, git_resolve_diff_base,
+    git_rev_list_count, git_rev_parse,
 };
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, ContextSection,
@@ -21,12 +23,16 @@ use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
-use crate::flowchart::build_mermaid_flowchart;
+use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
+const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
 const LINEAGE_SECTION_TITLE: &str = "Git & Stack Lineage";
+const MAX_CLUSTER_FILES: usize = 12;
 const MAX_LINEAGE_COMMITS: usize = 30;
 const MAX_STACK_FILES: usize = 40;
+const MIN_CLUSTERS_TO_EMIT: usize = 2;
+const MIN_FILES_FOR_CLUSTERS: usize = 6;
 
 /// Extracts a deterministic [`ChangedFilesArtifact`] manifest from `diff`.
 #[must_use]
@@ -128,14 +134,16 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         let r = &meta.review;
         let base_sha = git_rev_parse(&r.repo_root, &r.base_ref).ok()?;
         let head_sha = git_rev_parse(&r.repo_root, &r.head_ref).ok()?;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &base_sha, &head_sha);
         let default_sha = git_detect_default_branch(&r.repo_root)
             .and_then(|(_, default_ref)| git_rev_parse(&r.repo_root, &default_ref).ok());
         let opt_bytes: [Option<[u8; 8]>; 2] =
             [self.config.max_diff_bytes, self.config.max_flowchart_nodes]
                 .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
         let mut parts: Vec<&[u8]> = vec![
-            b"plugin-git:gather:v4",
+            b"plugin-git:gather:v5",
             base_sha.as_bytes(),
+            diff_base.as_bytes(),
             head_sha.as_bytes(),
             default_sha
                 .as_deref()
@@ -151,9 +159,10 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
 
     fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
         let r = &meta.review;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &r.base_ref, &r.head_ref);
         let raw_diff = git_diff_bounded(
             &r.repo_root,
-            &r.base_ref,
+            &diff_base,
             &r.head_ref,
             self.config.max_diff_bytes.unwrap_or(usize::MAX),
         )
@@ -169,7 +178,11 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         let lineage = gather_lineage(&r.repo_root, &r.base_ref, &r.head_ref);
         let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
         builder.put(&diff_artifact)?;
-        builder.put(&changed_files)?;
+        if let Some(section) = render_clusters_section(&changed_files) {
+            builder.put_with_section(&changed_files, section)?;
+        } else {
+            builder.put(&changed_files)?;
+        }
         builder.put(&flowchart)?;
         if let Some(section) = render_lineage_section(&lineage) {
             builder.put_with_section(&lineage, section)?;
@@ -178,6 +191,84 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         }
         Ok(builder.finish())
     }
+}
+
+fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSection> {
+    if changed.files.is_empty() {
+        return None;
+    }
+    let mut grouped: BTreeMap<String, Vec<&ChangedFileEntry>> = BTreeMap::new();
+    for entry in &changed.files {
+        grouped
+            .entry(path_area(&entry.path))
+            .or_default()
+            .push(entry);
+    }
+    if grouped.len() < MIN_CLUSTERS_TO_EMIT && changed.files.len() < MIN_FILES_FOR_CLUSTERS {
+        return None;
+    }
+
+    let mut clusters: Vec<(String, u64, u64, Vec<&ChangedFileEntry>)> = grouped
+        .into_iter()
+        .map(|(name, mut files)| {
+            files.sort_by(|a, b| {
+                entry_churn(b)
+                    .cmp(&entry_churn(a))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let (adds, dels) = files.iter().fold((0_u64, 0_u64), |(a, d), f| {
+                (
+                    a.saturating_add(u64::from(f.additions)),
+                    d.saturating_add(u64::from(f.deletions)),
+                )
+            });
+            (name, adds, dels, files)
+        })
+        .collect();
+    clusters.sort_by(|a, b| {
+        b.1.saturating_add(b.2)
+            .cmp(&a.1.saturating_add(a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut out = String::new();
+    for (name, adds, dels, files) in clusters {
+        let file_word = if files.len() == 1 { "file" } else { "files" };
+        let listed = files
+            .iter()
+            .take(MAX_CLUSTER_FILES)
+            .map(|f| {
+                format!(
+                    "`{}` (+{}/-{})",
+                    sanitize_line(&f.path),
+                    f.additions,
+                    f.deletions
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = files.len().saturating_sub(MAX_CLUSTER_FILES);
+        if extra > 0 {
+            let _ = writeln!(
+                out,
+                "- **{}** ({} {file_word}, +{adds}/-{dels}): {listed}, +{extra} more",
+                sanitize_line(&name),
+                files.len(),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- **{}** ({} {file_word}, +{adds}/-{dels}): {listed}",
+                sanitize_line(&name),
+                files.len(),
+            );
+        }
+    }
+    Some(ContextSection::new(CLUSTERS_SECTION_TITLE, out))
+}
+
+fn entry_churn(entry: &ChangedFileEntry) -> u64 {
+    u64::from(entry.additions).saturating_add(u64::from(entry.deletions))
 }
 
 fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageArtifact {

@@ -18,8 +18,9 @@ use triage_git::domain::{
     PrPolicyExt, PrPolicyPatch, PrSeverity, apply_pr_policy_patch,
 };
 use triage_git::git::{
-    GitError, git_diff, git_diff_bounded, git_diff_parsed, git_rev_parse, git_show,
-    git_show_bounded, read_line_window, read_line_window_bounded,
+    GitError, git_detect_default_branch, git_diff, git_diff_bounded, git_diff_parsed,
+    git_resolve_diff_base, git_rev_parse, git_show, git_show_bounded, read_line_window,
+    read_line_window_bounded,
 };
 use triage_proto::artifact::{ArtifactSpec, ContextScope, StoreError, TypedBlobStore};
 use triage_proto::domain::{GateMode, Policy, PolicyError, PolicyProposal};
@@ -552,5 +553,88 @@ fn diff_parser_preserves_b_prefix_quoted_headers_and_zero_start_hunks() -> TestR
         &CodeAnchor::single_line("b/main.rs", 1)
     ));
 
+    Ok(())
+}
+
+#[test]
+fn detect_default_branch_prefers_origin_head_over_stale_local_main() -> TestResult {
+    let tmp = TempDir::new("triage-git-origin-head")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("a.txt"), "v1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "stale local main"])?;
+    let stale_main_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "remote-tip"])?;
+    fs::write(repo.join("a.txt"), "v2\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "newer origin/main"])?;
+    let remote_main_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(
+        repo,
+        &["update-ref", "refs/remotes/origin/main", &remote_main_sha],
+    )?;
+    run_git(
+        repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    )?;
+    run_git(repo, &["checkout", "-q", "main"])?;
+
+    assert_eq!(
+        git_detect_default_branch(repo),
+        Some(("main".to_owned(), "origin/main".to_owned()))
+    );
+    assert_eq!(git_rev_parse(repo, "main")?, stale_main_sha);
+    assert_eq!(git_rev_parse(repo, "origin/main")?, remote_main_sha);
+    Ok(())
+}
+
+#[test]
+fn resolve_diff_base_returns_merge_base_on_diverged_branch_and_falls_back_on_orphan() -> TestResult
+{
+    let tmp = TempDir::new("triage-git-diff-base")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("base.txt"), "base\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "common ancestor"])?;
+    let merge_base_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/work"])?;
+    fs::write(repo.join("feat.txt"), "feat\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "feature commit"])?;
+
+    run_git(repo, &["checkout", "-q", "main"])?;
+    fs::write(repo.join("main_only.txt"), "main\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "post-split main commit"])?;
+
+    assert_eq!(
+        git_resolve_diff_base(repo, "main", "feat/work"),
+        merge_base_sha
+    );
+
+    run_git(repo, &["checkout", "-q", "--orphan", "unrelated"])?;
+    run_git(repo, &["rm", "-rf", "-q", "."])?;
+    fs::write(repo.join("orphan.txt"), "orphan\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "orphan root"])?;
+
+    assert_eq!(git_resolve_diff_base(repo, "main", "unrelated"), "main");
     Ok(())
 }

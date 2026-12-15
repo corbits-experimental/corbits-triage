@@ -750,3 +750,52 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn large_symbol_list_cannot_starve_one_hop_callers() {
+    let artifact = CodeGraphArtifact {
+        languages_loaded: vec!["rust".to_owned()],
+        files: (1..=40)
+            .map(|idx| FileSymbolSummary {
+                path: format!("crates/core/src/module_{idx:02}.rs"),
+                language: "rust".to_owned(),
+                definitions: vec![
+                    SymbolDef {
+                        name: format!("process_request_{idx:02}"),
+                        kind: "function".to_owned(),
+                        line: 10,
+                    },
+                    SymbolDef {
+                        name: format!("validate_payload_{idx:02}"),
+                        kind: "function".to_owned(),
+                        line: 45,
+                    },
+                ],
+                imports: vec![format!("crate::shared::config_{idx:02}")],
+            })
+            .collect(),
+        callers: (1..=15)
+            .map(|idx| CallerEdge {
+                symbol: "process_request_01".to_owned(),
+                defined_in: "crates/core/src/module_01.rs".to_owned(),
+                caller_path: format!("crates/api/src/handler_{idx:02}.rs"),
+                caller_line: idx * 5,
+                snippet: format!("process_request_01(req_{idx})"),
+            })
+            .collect(),
+    };
+
+    let full = artifact.render_markdown();
+    assert_eq!(
+        artifact.render_markdown_bounded(Some(full.len() + 32)),
+        full
+    );
+
+    let budget = 1_200;
+    let bounded = artifact.render_markdown_bounded(Some(budget));
+    assert!(bounded.len() <= budget);
+    assert!(bounded.contains("### Changed Symbols"));
+    assert!(bounded.contains("more changed files omitted"));
+    assert!(bounded.contains("### 1-Hop Callers"));
+    assert!(bounded.contains("crates/api/src/handler_01.rs"));
+}

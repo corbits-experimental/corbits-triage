@@ -15,8 +15,8 @@ use triage_proto::isolation::{
 /// Default per-command execution timeout (30 seconds).
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default combined stdout/stderr capture cap (`9_400` bytes).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 9_400;
+/// Default combined stdout/stderr capture cap (64 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Concrete L2 [`Isolation`] plugin backed by macOS `/usr/bin/sandbox-exec`.
 #[derive(Debug, Clone)]

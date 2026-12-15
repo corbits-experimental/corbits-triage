@@ -468,6 +468,16 @@ pub fn git_merge_base(repo_root: &Path, rev_a: &str, rev_b: &str) -> Result<Stri
     Ok(out.trim().to_owned())
 }
 
+/// Resolves the merge-base of `base_ref` and `head_ref`, falling back to `base_ref`
+/// when no common ancestor exists.
+#[must_use]
+pub fn git_resolve_diff_base(repo_root: &Path, base_ref: &str, head_ref: &str) -> String {
+    git_merge_base(repo_root, base_ref, head_ref)
+        .ok()
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or_else(|| base_ref.to_owned())
+}
+
 /// Counts commits reachable from `to_ref` and not from `from_ref`.
 ///
 /// # Errors
@@ -576,8 +586,9 @@ pub fn git_diff_range_name_only(
 
 /// Detects the repository's default branch locally without network calls.
 ///
-/// Returns `(display_name, resolvable_ref)`, checking `refs/remotes/origin/HEAD`
-/// first (stripped of `origin/`), then falling back to local `main` and `master`.
+/// Returns `(display_name, resolvable_ref)`, checking `refs/remotes/origin/HEAD`'s
+/// target ref (such as `origin/main`) before local `short` so a stale local branch
+/// does not mask remote history, then falling back to local `main` and `master`.
 #[must_use]
 pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
     if let Ok(sym) = run_git_bounded(
@@ -588,11 +599,11 @@ pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
         let sym = sym.trim();
         let short = sym.strip_prefix("origin/").unwrap_or(sym);
         if !short.is_empty() {
-            if git_rev_parse(repo_root, short).is_ok() {
-                return Some((short.to_owned(), short.to_owned()));
-            }
-            if sym != short && git_rev_parse(repo_root, sym).is_ok() {
+            if git_rev_parse(repo_root, sym).is_ok() {
                 return Some((short.to_owned(), sym.to_owned()));
+            }
+            if sym != short && git_rev_parse(repo_root, short).is_ok() {
+                return Some((short.to_owned(), short.to_owned()));
             }
         }
     }

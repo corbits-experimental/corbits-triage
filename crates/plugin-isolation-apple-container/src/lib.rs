@@ -19,8 +19,8 @@ use triage_proto::isolation::{
 /// Default OCI image used for ephemeral Linux microVM execution.
 pub const DEFAULT_CONTAINER_IMAGE: &str = "debian:bookworm-slim";
 
-/// Default combined stdout/stderr capture cap (`9_400` bytes).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 9_400;
+/// Default combined stdout/stderr capture cap (64 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Default per-command execution timeout (30 seconds).
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);

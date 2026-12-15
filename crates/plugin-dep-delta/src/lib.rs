@@ -11,7 +11,7 @@ use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
 use triage_git::diff::{DiffFile, DiffLineKind, ParsedDiff};
 #[cfg(feature = "native")]
-use triage_git::git::{git_diff_bounded_paths, git_rev_parse};
+use triage_git::git::{git_diff_bounded_paths, git_resolve_diff_base, git_rev_parse};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
@@ -25,7 +25,7 @@ pub const PLUGIN_ID: &str = "triage.dep_delta";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "native")]
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v1";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v2";
 #[cfg(feature = "native")]
 const MANIFEST_PATHSPECS: &[&str] = &[
     "*package.json",
@@ -189,12 +189,13 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
         {
             let base = git_rev_parse(&meta.review.repo_root, &meta.review.base_ref).ok()?;
             let head = git_rev_parse(&meta.review.repo_root, &meta.review.head_ref).ok()?;
+            let diff_base = git_resolve_diff_base(&meta.review.repo_root, &base, &head);
             let lim = self
                 .max_changes
                 .map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
             Some(ContentHash::from_parts(&[
                 CACHE_INPUT_DOMAIN,
-                base.as_bytes(),
+                diff_base.as_bytes(),
                 head.as_bytes(),
                 lim.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice),
             ]))
@@ -209,9 +210,14 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
     fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
         #[cfg(feature = "native")]
         {
-            let raw = git_diff_bounded_paths(
+            let diff_base = git_resolve_diff_base(
                 &meta.review.repo_root,
                 &meta.review.base_ref,
+                &meta.review.head_ref,
+            );
+            let raw = git_diff_bounded_paths(
+                &meta.review.repo_root,
+                &diff_base,
                 &meta.review.head_ref,
                 MANIFEST_PATHSPECS,
                 usize::MAX,

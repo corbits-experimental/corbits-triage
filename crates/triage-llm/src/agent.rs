@@ -18,17 +18,22 @@ use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
 
 /// Trailing user budget notice appended once when two tool turns remain.
 pub const BUDGET_COUNTDOWN_PROMPT: &str = "Budget update: 2 tool turns remain. Run any final targeted check now, then prepare your final JSON response.";
+/// Trailing user convergence steer appended three-quarters through a bounded run (`limit >= 12`).
+pub const CONVERGENCE_STEER_PROMPT: &str = "Convergence check: finish verifying open hypotheses and prepare your final structured JSON response.";
 /// Tool feedback returned when the model repeats a previously executed shell command.
 pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
 /// Trailing user wrap-up prompt appended after consecutive all-duplicate tool turns.
 pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
+/// Trailing user mid-run steer appended halfway through a bounded run (`limit >= 12`).
+pub const PROGRESS_STEER_PROMPT: &str = "Progress check: cover remaining unexamined changed files and clusters, follow cross-file callers, and move on rather than looping on one file.";
 /// Trailing user wrap-up nudge appended when [`AgentLoopConfig::steer_every_turns`] fires.
 pub const STEER_WRAP_UP_PROMPT: &str =
     "Wrap up your investigation and return the final structured JSON now.";
 
 const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
+const PROGRESSIVE_STEER_MIN_TURNS: usize = 12;
 
 /// Configuration for [`run_shell_agent_loop`] and [`decode_or_repair_json`].
 #[derive(Debug, Clone)]
@@ -612,20 +617,33 @@ fn append_next_turn_nudge(
     messages: &mut Vec<ChatMessage>,
 ) -> bool {
     let next_turn = completed_turn.saturating_add(1);
-    if !*countdown_sent
-        && matches!(
-            config.max_turns,
-            Some(limit) if limit >= 4 && limit.saturating_sub(next_turn) == 2
-        )
-    {
-        messages.push(ChatMessage::user(BUDGET_COUNTDOWN_PROMPT));
-        *countdown_sent = true;
-        return true;
+    if let Some(limit) = config.max_turns {
+        if next_turn >= limit {
+            return false;
+        }
+        if !*countdown_sent && limit >= 4 && limit.saturating_sub(next_turn) == 2 {
+            messages.push(ChatMessage::user(BUDGET_COUNTDOWN_PROMPT));
+            *countdown_sent = true;
+            return true;
+        }
+        if limit >= PROGRESSIVE_STEER_MIN_TURNS {
+            let prompt = if completed_turn == limit / 2 {
+                Some(PROGRESS_STEER_PROMPT)
+            } else if completed_turn == limit.saturating_mul(3) / 4 {
+                Some(CONVERGENCE_STEER_PROMPT)
+            } else {
+                None
+            };
+            if let Some(prompt) = prompt {
+                messages.push(ChatMessage::user(prompt));
+                return true;
+            }
+            return false;
+        }
     }
-    if config.max_turns != Some(next_turn)
-        && config
-            .steer_every_turns
-            .is_some_and(|every| completed_turn.is_multiple_of(every))
+    if config
+        .steer_every_turns
+        .is_some_and(|every| completed_turn.is_multiple_of(every))
     {
         messages.push(ChatMessage::user(STEER_WRAP_UP_PROMPT));
         return true;
@@ -2068,6 +2086,99 @@ mod tests {
         assert_eq!(
             outcome.messages.first().map(|m| m.content.as_str()),
             Some("STATIC_SANS_IO_PREFIX")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn progressive_steering_triggers_mid_run_convergence_countdown_and_final_on_25_turn_cap()
+    -> TestResult {
+        let mut responses: Vec<ChatResponse> = (1..=24)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("c{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(
+            "{\"findings\":[],\"ruled_out\":[],\"notes\":[\"done\"]}",
+            Vec::new(),
+            (120, 20, 100),
+        ));
+        let outputs: Vec<IsolatedOutput> = (1..=24)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+
+        let client = MockLlmClient::new(responses);
+        let isolation = MockIsolation::new(outputs);
+        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
+        config.max_turns = Some(25);
+
+        let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "task", &config)?;
+        assert_eq!(result.turns, 25);
+        assert_eq!(result.commands.len(), 24);
+
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 25);
+
+        // Turn 13 (index 12, after completed_turn 12 == 25 / 2): mid-run progress steer.
+        let req13 = recorded.get(12).ok_or("missing turn 13")?;
+        assert!(req13.enable_shell_tool);
+        assert_eq!(req13.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req13.messages.last().map(|m| m.content.as_str()),
+            Some(PROGRESS_STEER_PROMPT)
+        );
+
+        // Routine turn 14 stays at routine effort without a steer message.
+        let req14 = recorded.get(13).ok_or("missing turn 14")?;
+        assert_eq!(req14.reasoning_effort, Some(ReasoningEffort::Low));
+
+        // Turn 19 (index 18, after completed_turn 18 == (25 * 3) / 4): convergence steer.
+        let req19 = recorded.get(18).ok_or("missing turn 19")?;
+        assert!(req19.enable_shell_tool);
+        assert_eq!(req19.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req19.messages.last().map(|m| m.content.as_str()),
+            Some(CONVERGENCE_STEER_PROMPT)
+        );
+
+        // Turn 23 (index 22, 25 - 23 == 2): countdown notice.
+        let req23 = recorded.get(22).ok_or("missing turn 23")?;
+        assert!(req23.enable_shell_tool);
+        assert_eq!(req23.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req23.messages.last().map(|m| m.content.as_str()),
+            Some(BUDGET_COUNTDOWN_PROMPT)
+        );
+
+        // Turn 25 (index 24): final wrap-up with shell disabled.
+        let req25 = recorded.get(24).ok_or("missing turn 25")?;
+        assert!(!req25.enable_shell_tool);
+        assert_eq!(req25.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req25.messages.last().map(|m| m.content.as_str()),
+            Some(FINAL_TURN_WRAP_UP_PROMPT)
+        );
+        assert!(
+            req25
+                .messages
+                .iter()
+                .all(|m| m.content != STEER_WRAP_UP_PROMPT)
         );
         Ok(())
     }
