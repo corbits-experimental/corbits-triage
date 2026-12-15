@@ -89,7 +89,6 @@ enum SessionPhase<D: TriageDomain> {
     Done {
         context: ReadOnlyContext<D>,
     },
-    Failed,
 }
 
 /// Pure Sans-I/O step machine driving Stages 2 through 5 for a single review run.
@@ -120,7 +119,7 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
             SessionPhase::Analyzing { context, .. } | SessionPhase::Done { context } => {
                 Some(context)
             }
-            SessionPhase::Gathering { .. } | SessionPhase::Failed => None,
+            SessionPhase::Gathering { .. } => None,
         }
     }
 
@@ -209,7 +208,9 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
     /// on pre-hook short-circuit or zero analyzers).
     ///
     /// Outputs may arrive in any order; artifacts and call metadata are committed in plugin
-    /// registration order.
+    /// registration order. State transitions are atomic: if validation, caching, or any downstream
+    /// hook or stage fails, the session remains in [`ReviewStep::RunGather`] with its prior state
+    /// intact.
     ///
     /// # Errors
     ///
@@ -220,12 +221,12 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
         &mut self,
         outputs: Vec<GatherTaskOutput>,
     ) -> Result<(), StageError> {
-        if !matches!(self.phase, SessionPhase::Gathering { .. }) {
+        let SessionPhase::Gathering { store, slots } = &self.phase else {
             return Err(StageError::execution(
                 "gather",
                 "cannot apply gather outputs while session is not in gathering phase",
             ));
-        }
+        };
         let ReviewStep::RunGather(tasks) = &self.step else {
             return Err(StageError::execution(
                 "gather",
@@ -263,19 +264,13 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
             }
         }
 
-        let SessionPhase::Gathering { mut store, slots } =
-            std::mem::replace(&mut self.phase, SessionPhase::Failed)
-        else {
-            return Err(StageError::execution(
-                "gather",
-                "review session is not in gathering phase",
-            ));
-        };
-
+        // Stage into a cloned store so validation, caching, or hook failures never poison self.
+        let mut staged_store = store.clone();
         let mut calls = Vec::with_capacity(slots.len());
+        let mut pending_cache_writes = Vec::new();
         for slot in slots {
             match slot {
-                GatherSlot::Cached(out) => calls.push(out),
+                GatherSlot::Cached(out) => calls.push(out.clone()),
                 GatherSlot::Pending {
                     idx,
                     plugin_id,
@@ -283,18 +278,18 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
                     declared,
                     cache_key,
                 } => {
-                    let batch = results.remove(&idx).ok_or_else(|| {
+                    let batch = results.remove(idx).ok_or_else(|| {
                         StageError::execution("gather", "missing gather output for pending slot")
                     })?;
-                    let produced = store.commit_batch(batch, &plugin_id)?;
-                    validate_gather_contract(&plugin_id, &declared, &produced)?;
-                    if let (Some(cache), Some(key)) = (&self.engine.gather_cache, cache_key) {
+                    let produced = staged_store.commit_batch(batch, plugin_id)?;
+                    validate_gather_contract(plugin_id, declared, &produced)?;
+                    if let Some(key) = cache_key {
                         let keys: Vec<_> = produced.iter().map(|m| m.key.clone()).collect();
-                        cache.put(key, store.export_bundle(&keys)?)?;
+                        pending_cache_writes.push((key.clone(), keys));
                     }
                     calls.push(GatherCallOutput {
-                        plugin_id,
-                        plugin_version,
+                        plugin_id: plugin_id.clone(),
+                        plugin_version: plugin_version.clone(),
                         produced,
                         from_cache: false,
                     });
@@ -302,15 +297,32 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
             }
         }
 
-        let context = ReadOnlyContext::new(self.meta.clone(), store);
-        self.enter_analyze(GatherStageOutput { calls }, context)
+        if let Some(cache) = &self.engine.gather_cache {
+            let mut bundles = Vec::with_capacity(pending_cache_writes.len());
+            for (key, keys) in pending_cache_writes {
+                bundles.push((key, staged_store.export_bundle(&keys)?));
+            }
+            for (key, bundle) in bundles {
+                cache.put(key, bundle)?;
+            }
+        }
+
+        let context = ReadOnlyContext::new(self.meta.clone(), staged_store);
+        let (next_phase, next_step) = self
+            .engine
+            .enter_analyze_state(GatherStageOutput { calls }, context)?;
+        self.phase = next_phase;
+        self.step = next_step;
+        Ok(())
     }
 
     /// Merges host-computed [`AnalyzeTaskOutput`] results, runs Stage 3 post-hooks, Stage 4
     /// Brief, and Stage 5 Action Gate, and advances to [`ReviewStep::Done`].
     ///
     /// Outputs may arrive in any order; findings and analyzer results are merged in analyzer
-    /// registration order.
+    /// registration order. State transitions are atomic: if merging, post-hooks, or downstream
+    /// stages fail, the session remains in [`ReviewStep::RunAnalyze`] with [`Self::context`]
+    /// intact.
     ///
     /// # Errors
     ///
@@ -321,12 +333,12 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
         &mut self,
         outputs: Vec<AnalyzeTaskOutput<D>>,
     ) -> Result<(), StageError> {
-        if !matches!(self.phase, SessionPhase::Analyzing { .. }) {
+        let SessionPhase::Analyzing { gather, context } = &self.phase else {
             return Err(StageError::execution(
                 "analyze",
                 "cannot apply analyze outputs while session is not in analyzing phase",
             ));
-        }
+        };
         let ReviewStep::RunAnalyze(tasks) = &self.step else {
             return Err(StageError::execution(
                 "analyze",
@@ -365,17 +377,34 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
         }
 
         let merged = self.engine.merge_analyze_outputs(results)?;
-        let SessionPhase::Analyzing { gather, context } =
-            std::mem::replace(&mut self.phase, SessionPhase::Failed)
-        else {
-            return Err(StageError::execution(
-                "analyze",
-                "review session is not in analyzing phase",
-            ));
-        };
+        let analyze = self.engine.analyze_hooks.run_post(&(), merged, context)?;
+        let report = self
+            .engine
+            .finish_review(gather.clone(), analyze, context)?;
+        let done_step = ReviewStep::Done(Box::new(report));
 
-        let analyze = self.engine.analyze_hooks.run_post(&(), merged, &context)?;
-        self.finish_into_done(gather, analyze, context)
+        // All fallible work succeeded; move context into Done without any intermediate `?`.
+        let done_context = match std::mem::replace(
+            &mut self.phase,
+            SessionPhase::Gathering {
+                store: TypedBlobStore::new(),
+                slots: Vec::new(),
+            },
+        ) {
+            SessionPhase::Analyzing { context, .. } => context,
+            other => {
+                self.phase = other;
+                return Err(StageError::execution(
+                    "analyze",
+                    "cannot apply analyze outputs while session is not in analyzing phase",
+                ));
+            }
+        };
+        self.phase = SessionPhase::Done {
+            context: done_context,
+        };
+        self.step = done_step;
+        Ok(())
     }
 
     /// Consumes a completed session and returns its [`ReviewRunReport`] without cloning.
@@ -391,59 +420,6 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
                 "cannot take report before review session reaches Done",
             )),
         }
-    }
-
-    fn enter_analyze(
-        &mut self,
-        gather: GatherStageOutput,
-        context: ReadOnlyContext<D>,
-    ) -> Result<(), StageError> {
-        match self.engine.analyze_hooks.run_pre(&mut (), &context)? {
-            PreHookControl::ShortCircuitSkipPost(analyze) => {
-                self.finish_into_done(gather, analyze, context)
-            }
-            PreHookControl::ShortCircuit(out) => {
-                let analyze = self.engine.analyze_hooks.run_post(&(), out, &context)?;
-                self.finish_into_done(gather, analyze, context)
-            }
-            PreHookControl::Continue => {
-                if self.engine.analyzers.is_empty() {
-                    let empty = AnalyzeStageOutput {
-                        per_analyzer: Vec::new(),
-                        findings: Vec::new(),
-                        ruled_out: Vec::new(),
-                        verification: VerificationStatus::NotRun,
-                    };
-                    let analyze = self.engine.analyze_hooks.run_post(&(), empty, &context)?;
-                    return self.finish_into_done(gather, analyze, context);
-                }
-                let tasks = self
-                    .engine
-                    .analyzers
-                    .iter()
-                    .enumerate()
-                    .map(|(analyzer_idx, analyzer)| AnalyzeTask {
-                        analyzer_idx,
-                        plugin_id: analyzer.id(),
-                    })
-                    .collect();
-                self.phase = SessionPhase::Analyzing { gather, context };
-                self.step = ReviewStep::RunAnalyze(tasks);
-                Ok(())
-            }
-        }
-    }
-
-    fn finish_into_done(
-        &mut self,
-        gather: GatherStageOutput,
-        analyze: AnalyzeStageOutput<D>,
-        context: ReadOnlyContext<D>,
-    ) -> Result<(), StageError> {
-        let report = self.engine.finish_review(gather, analyze, &context)?;
-        self.phase = SessionPhase::Done { context };
-        self.step = ReviewStep::Done(Box::new(report));
-        Ok(())
     }
 }
 
@@ -835,14 +811,66 @@ impl<D: TriageDomain> TriageEngine<D> {
             }
         }
         let context = ReadOnlyContext::new(meta.clone(), store);
-        let mut session = ReviewSession {
+        let (phase, step) = self.enter_analyze_state(GatherStageOutput { calls }, context)?;
+        Ok(ReviewSession {
             engine: self,
             meta,
-            phase: SessionPhase::Failed,
-            step: ReviewStep::RunGather(Vec::new()),
-        };
-        session.enter_analyze(GatherStageOutput { calls }, context)?;
-        Ok(session)
+            phase,
+            step,
+        })
+    }
+
+    fn enter_analyze_state(
+        &self,
+        gather: GatherStageOutput,
+        context: ReadOnlyContext<D>,
+    ) -> Result<(SessionPhase<D>, ReviewStep<D>), StageError> {
+        match self.analyze_hooks.run_pre(&mut (), &context)? {
+            PreHookControl::ShortCircuitSkipPost(analyze) => {
+                let report = self.finish_review(gather, analyze, &context)?;
+                Ok((
+                    SessionPhase::Done { context },
+                    ReviewStep::Done(Box::new(report)),
+                ))
+            }
+            PreHookControl::ShortCircuit(out) => {
+                let analyze = self.analyze_hooks.run_post(&(), out, &context)?;
+                let report = self.finish_review(gather, analyze, &context)?;
+                Ok((
+                    SessionPhase::Done { context },
+                    ReviewStep::Done(Box::new(report)),
+                ))
+            }
+            PreHookControl::Continue => {
+                if self.analyzers.is_empty() {
+                    let empty = AnalyzeStageOutput {
+                        per_analyzer: Vec::new(),
+                        findings: Vec::new(),
+                        ruled_out: Vec::new(),
+                        verification: VerificationStatus::NotRun,
+                    };
+                    let analyze = self.analyze_hooks.run_post(&(), empty, &context)?;
+                    let report = self.finish_review(gather, analyze, &context)?;
+                    return Ok((
+                        SessionPhase::Done { context },
+                        ReviewStep::Done(Box::new(report)),
+                    ));
+                }
+                let tasks = self
+                    .analyzers
+                    .iter()
+                    .enumerate()
+                    .map(|(analyzer_idx, analyzer)| AnalyzeTask {
+                        analyzer_idx,
+                        plugin_id: analyzer.id(),
+                    })
+                    .collect();
+                Ok((
+                    SessionPhase::Analyzing { gather, context },
+                    ReviewStep::RunAnalyze(tasks),
+                ))
+            }
+        }
     }
 
     fn run_review_with_snapshot(
@@ -1169,5 +1197,344 @@ fn apply_policy_gate<D: TriageDomain>(
         dropped,
         shadow_findings,
         disabled_findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::artifact::{
+        ArtifactBatchBuilder, ArtifactBundle, ArtifactReader, ArtifactSpec, Audience,
+    };
+    use crate::domain::ExecutionMode;
+    use crate::hooks::{HookError, HookMeta, PostHook};
+    use crate::keys::{ContentHash, KeyError};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct UnitDomain;
+
+    impl TriageDomain for UnitDomain {
+        type Trigger = ();
+        type ReviewContext = ();
+        type WorkflowRequest = ();
+        type Anchor = ();
+        type FindingExt = ();
+        type BriefOutcome = ();
+        type OutboundAction = ();
+        type PolicyExt = ();
+        type PolicyPatch = ();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DocArtifact(String);
+
+    impl ArtifactSpec for DocArtifact {
+        const PLUGIN: &'static str = "test.gather";
+        const NAME: &'static str = "doc";
+        const SCHEMA: &'static str = "test.doc";
+        const AUDIENCE: Audience = Audience::Lean;
+    }
+
+    struct NoopRouter;
+
+    impl EventRouter<UnitDomain> for NoopRouter {
+        fn route(
+            &self,
+            _trigger: &(),
+            _policy: &PolicySnapshot<UnitDomain>,
+        ) -> Result<RouteOutput<UnitDomain>, StageError> {
+            Ok(RouteOutput {
+                commands: Vec::new(),
+            })
+        }
+    }
+
+    struct StaticGather {
+        id: PluginId,
+        version: PluginVersion,
+    }
+
+    impl StaticGather {
+        fn new() -> Result<Self, KeyError> {
+            Ok(Self {
+                id: PluginId::parse("test.gather")?,
+                version: PluginVersion::parse("1.0.0")?,
+            })
+        }
+    }
+
+    impl GatherPlugin<UnitDomain> for StaticGather {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+
+        fn declares(&self) -> Result<Vec<ArtifactDescriptor>, KeyError> {
+            Ok(vec![DocArtifact::descriptor()?])
+        }
+
+        fn cache_input_hash(&self, _meta: &RunMeta<UnitDomain>) -> Option<ContentHash> {
+            Some(ContentHash::from_bytes(b"static-input"))
+        }
+
+        fn gather(&self, _meta: &RunMeta<UnitDomain>) -> Result<ArtifactBatch, StageError> {
+            let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
+            builder.put(&DocArtifact("hello".to_owned()))?;
+            Ok(builder.finish())
+        }
+    }
+
+    struct StaticAnalyzer {
+        id: PluginId,
+        version: PluginVersion,
+    }
+
+    impl StaticAnalyzer {
+        fn new() -> Result<Self, KeyError> {
+            Ok(Self {
+                id: PluginId::parse("test.analyzer")?,
+                version: PluginVersion::parse("1.0.0")?,
+            })
+        }
+    }
+
+    impl Analyzer<UnitDomain> for StaticAnalyzer {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+
+        fn execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::PureCompute
+        }
+
+        fn context_scope(&self) -> ContextScope {
+            ContextScope::LeanOnly
+        }
+
+        fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+            Ok(vec![DocArtifact::key()?])
+        }
+
+        fn analyze(
+            &self,
+            _meta: &RunMeta<UnitDomain>,
+            artifacts: ArtifactReader<'_>,
+        ) -> Result<AnalyzerOutput<UnitDomain>, StageError> {
+            let doc = artifacts
+                .get::<DocArtifact>()?
+                .ok_or_else(|| StageError::execution("analyze", "missing doc artifact"))?;
+            Ok(AnalyzerOutput {
+                plugin_id: self.id(),
+                plugin_version: self.version(),
+                execution_mode: self.execution_mode(),
+                findings: Vec::new(),
+                ruled_out: Vec::new(),
+                notes: vec![doc.payload.0],
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ToggleCache {
+        fail_put: AtomicBool,
+        put_calls: AtomicUsize,
+    }
+
+    impl GatherCache for ToggleCache {
+        fn get(&self, _key: &CacheKey) -> Result<Option<ArtifactBundle>, StageError> {
+            Ok(None)
+        }
+
+        fn put(&self, _key: CacheKey, _bundle: ArtifactBundle) -> Result<(), StageError> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_put.load(Ordering::SeqCst) {
+                return Err(StageError::execution(
+                    "cache",
+                    "simulated cache write error",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct TogglePostHook {
+        fail: Arc<AtomicBool>,
+    }
+
+    impl HookMeta for TogglePostHook {
+        fn name(&self) -> &'static str {
+            "toggle-post"
+        }
+    }
+
+    impl PostHook<(), AnalyzeStageOutput<UnitDomain>, ReadOnlyContext<UnitDomain>> for TogglePostHook {
+        fn after(
+            &self,
+            _input: &(),
+            output: AnalyzeStageOutput<UnitDomain>,
+            _ctx: &ReadOnlyContext<UnitDomain>,
+        ) -> Result<AnalyzeStageOutput<UnitDomain>, HookError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(HookError::new(self.name(), "simulated post-hook error"));
+            }
+            Ok(output)
+        }
+    }
+
+    struct ToggleBriefSynth {
+        fail: Arc<AtomicBool>,
+    }
+
+    impl BriefSynthesizer<UnitDomain> for ToggleBriefSynth {
+        fn synthesize(
+            &self,
+            _input: &BriefStageInput<UnitDomain>,
+            _ctx: &ReadOnlyContext<UnitDomain>,
+        ) -> Result<Brief<UnitDomain>, StageError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StageError::execution("brief", "simulated brief error"));
+            }
+            Ok(Brief {
+                blocking: false,
+                outcome: (),
+                summary: "ok".to_owned(),
+                findings: Vec::new(),
+                open_questions: Vec::new(),
+                renderable_keys: Vec::new(),
+            })
+        }
+    }
+
+    fn sample_plan() -> Result<ReviewPlan<UnitDomain>, KeyError> {
+        Ok(ReviewPlan {
+            run_id: RunId::parse("run-1")?,
+            subject: SubjectKey::parse("pr:1")?,
+            revision: RevisionKey::parse("rev-1")?,
+            review: (),
+        })
+    }
+
+    #[test]
+    fn apply_gather_outputs_failure_preserves_session_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = Arc::new(ToggleCache::default());
+        let engine = TriageEngine::minimal(NoopRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_gather_cache(Arc::clone(&cache))
+            .with_analyzer(StaticAnalyzer::new()?);
+        let policy = Policy::new(GateMode::Active);
+        let mut session = engine.start_review(sample_plan()?, &policy)?;
+
+        // Contract failure must not poison phase or write to GatherCache.
+        let bad_batch = ArtifactBatchBuilder::new(
+            PluginId::parse("test.gather")?,
+            PluginVersion::parse("1.0.0")?,
+        )
+        .finish();
+        let contract_err = session.apply_gather_outputs(vec![GatherTaskOutput {
+            plugin_idx: 0,
+            batch: bad_batch,
+        }]);
+        assert!(matches!(
+            contract_err,
+            Err(StageError::GatherContractMismatch { .. })
+        ));
+        assert_eq!(cache.put_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(session.next_step(), ReviewStep::RunGather(_)));
+        assert!(session.context().is_none());
+
+        // Cache write failure must also leave session in RunGather for retry.
+        cache.fail_put.store(true, Ordering::SeqCst);
+        let valid_gather = session.execute_gather_task(0)?;
+        let cache_err = session.apply_gather_outputs(vec![valid_gather]);
+        assert!(matches!(
+            cache_err,
+            Err(StageError::Execution { stage: "cache", .. })
+        ));
+        assert!(matches!(session.next_step(), ReviewStep::RunGather(_)));
+        assert!(session.context().is_none());
+
+        // Retry after transient failure completes the full session cleanly.
+        cache.fail_put.store(false, Ordering::SeqCst);
+        let retry_gather = session.execute_gather_task(0)?;
+        session.apply_gather_outputs(vec![retry_gather])?;
+        assert!(matches!(session.next_step(), ReviewStep::RunAnalyze(_)));
+        assert!(session.context().is_some());
+
+        let analyze_out = session.execute_analyze_task(0)?;
+        session.apply_analyze_outputs(vec![analyze_out])?;
+        assert!(matches!(session.next_step(), ReviewStep::Done(_)));
+
+        let report = session.into_report()?;
+        assert_eq!(report.gather.calls.len(), 1);
+        assert_eq!(report.analyze.per_analyzer.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_analyze_outputs_failure_preserves_session_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fail_post = Arc::new(AtomicBool::new(true));
+        let fail_brief = Arc::new(AtomicBool::new(true));
+        let mut engine = TriageEngine::minimal(NoopRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_analyzer(StaticAnalyzer::new()?)
+            .with_brief_synthesizer(ToggleBriefSynth {
+                fail: Arc::clone(&fail_brief),
+            });
+        engine.analyze_hooks.add_post(TogglePostHook {
+            fail: Arc::clone(&fail_post),
+        });
+        let policy = Policy::new(GateMode::Active);
+        let mut session = engine.start_review(sample_plan()?, &policy)?;
+
+        let gather_out = session.execute_gather_task(0)?;
+        session.apply_gather_outputs(vec![gather_out])?;
+        assert!(matches!(session.next_step(), ReviewStep::RunAnalyze(_)));
+        assert!(session.context().is_some());
+
+        // Post-hook failure must leave session in RunAnalyze with context intact.
+        let analyze_out = session.execute_analyze_task(0)?;
+        let hook_err = session.apply_analyze_outputs(vec![analyze_out]);
+        assert!(matches!(hook_err, Err(StageError::Hook(_))));
+        assert!(matches!(session.next_step(), ReviewStep::RunAnalyze(_)));
+        assert!(session.context().is_some());
+
+        // Brief synthesis failure must also leave session in RunAnalyze with context intact.
+        fail_post.store(false, Ordering::SeqCst);
+        let analyze_out = session.execute_analyze_task(0)?;
+        let brief_err = session.apply_analyze_outputs(vec![analyze_out]);
+        assert!(matches!(
+            brief_err,
+            Err(StageError::Execution { stage: "brief", .. })
+        ));
+        assert!(matches!(session.next_step(), ReviewStep::RunAnalyze(_)));
+        assert!(session.context().is_some());
+
+        // Retry once downstream synthesis succeeds transitions cleanly to Done.
+        fail_brief.store(false, Ordering::SeqCst);
+        let analyze_out = session.execute_analyze_task(0)?;
+        session.apply_analyze_outputs(vec![analyze_out])?;
+        assert!(matches!(session.next_step(), ReviewStep::Done(_)));
+        assert!(session.context().is_some());
+
+        let report = session.into_report()?;
+        assert_eq!(
+            report.brief.as_ref().map(|b| b.summary.as_str()),
+            Some("ok")
+        );
+        Ok(())
     }
 }
