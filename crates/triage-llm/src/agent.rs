@@ -3,8 +3,11 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+use triage_proto::isolation::{
+    Access, AccessDecision, IsolatedCommand, IsolatedOutput, Isolation, IsolationError,
+};
 
 use crate::client::{
     ChatMessage, ChatRequest, LlmClient, ReasoningEffort, SHELL_TOOL_NAME, TokenUsage, ToolCall,
@@ -27,7 +30,7 @@ pub const STEER_WRAP_UP_PROMPT: &str =
 const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
 
 /// Configuration for [`run_shell_agent_loop`] and [`decode_or_repair_json`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
     pub model: String,
     pub max_turns: Option<usize>,
@@ -39,6 +42,7 @@ pub struct AgentLoopConfig {
     pub max_command_output_bytes: Option<usize>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub routine_reasoning_effort: Option<ReasoningEffort>,
+    pub access: Option<Arc<dyn Access>>,
 }
 
 impl AgentLoopConfig {
@@ -56,7 +60,15 @@ impl AgentLoopConfig {
             max_command_output_bytes: None,
             reasoning_effort: None,
             routine_reasoning_effort: None,
+            access: None,
         }
+    }
+
+    /// Sets an optional L0 [`Access`] gate consulted before executing shell commands.
+    #[must_use]
+    pub fn with_access(mut self, access: Option<Arc<dyn Access>>) -> Self {
+        self.access = access;
+        self
     }
 
     /// Overrides the optional cap on tool calls executed within a single model turn.
@@ -399,6 +411,20 @@ fn run_turn_tool_calls(
         if let Some(bytes) = config.max_command_output_bytes {
             isolated_cmd = isolated_cmd.with_max_output_bytes(bytes);
         }
+        if let Some(access) = &config.access {
+            match access.decide("shell.exec", &call.command) {
+                AccessDecision::Allow => {}
+                AccessDecision::Deny { reason } => {
+                    return Err(LlmError::SandboxViolation {
+                        path: String::new(),
+                        reason,
+                    });
+                }
+                AccessDecision::Ask { reason } => {
+                    return Err(LlmError::ApprovalRequired { reason });
+                }
+            }
+        }
         let output = match isolation.exec(&isolated_cmd) {
             Ok(out) => out,
             Err(IsolationError::InvalidCommand(reason)) => {
@@ -558,6 +584,7 @@ mod tests {
             max_command_output_bytes: Some(8_192),
             reasoning_effort: None,
             routine_reasoning_effort: None,
+            access: None,
         };
 
         let result =
@@ -769,6 +796,100 @@ mod tests {
             run_shell_agent_loop(&client, &isolation, "sys", "user", &bad_calls_cap),
             Err(LlmError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn agent_loop_enforces_access_gate_before_isolation_exec() {
+        #[derive(Debug)]
+        struct FixedAccess(AccessDecision);
+
+        impl Access for FixedAccess {
+            fn decide(&self, action: &str, resource: &str) -> AccessDecision {
+                assert_eq!(action, "shell.exec");
+                assert_ne!(resource, "");
+                self.0.clone()
+            }
+        }
+
+        let single_cmd = |id: &str, command: &str| {
+            MockLlmClient::new(vec![ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: id.to_owned(),
+                    name: "shell".to_owned(),
+                    command: command.to_owned(),
+                    raw_arguments: None,
+                }],
+                usage: TokenUsage::default(),
+            }])
+        };
+
+        let deny_iso = MockIsolation::new(Vec::new());
+        let deny_cfg = AgentLoopConfig::new("qwen2.5-coder").with_access(Some(Arc::new(
+            FixedAccess(AccessDecision::Deny {
+                reason: "destructive command blocked".to_owned(),
+            }),
+        )));
+        assert!(matches!(
+            run_shell_agent_loop(
+                &single_cmd("call_deny", "rm -rf /tmp/x"),
+                &deny_iso,
+                "sys",
+                "user",
+                &deny_cfg,
+            ),
+            Err(LlmError::SandboxViolation { ref path, ref reason })
+                if path.is_empty() && reason == "destructive command blocked"
+        ));
+        assert_eq!(deny_iso.recorded_command_strings(), Vec::<String>::new());
+
+        let ask_iso = MockIsolation::new(Vec::new());
+        let ask_cfg = AgentLoopConfig::new("qwen2.5-coder").with_access(Some(Arc::new(
+            FixedAccess(AccessDecision::Ask {
+                reason: "confirm network push".to_owned(),
+            }),
+        )));
+        assert!(matches!(
+            run_shell_agent_loop(
+                &single_cmd("call_approval", "git push"),
+                &ask_iso,
+                "sys",
+                "user",
+                &ask_cfg,
+            ),
+            Err(LlmError::ApprovalRequired { ref reason }) if reason == "confirm network push"
+        ));
+        assert_eq!(ask_iso.recorded_command_strings(), Vec::<String>::new());
+
+        let allow_iso = MockIsolation::new(vec![IsolatedOutput {
+            exit_code: 0,
+            stdout: "ok\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+        }]);
+        let allow_client = MockLlmClient::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_allow".to_owned(),
+                    name: "shell".to_owned(),
+                    command: "git status".to_owned(),
+                    raw_arguments: None,
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]);
+        let allow_cfg = AgentLoopConfig::new("qwen2.5-coder")
+            .with_access(Some(Arc::new(triage_proto::isolation::AllowAllAccess)));
+        let run = run_shell_agent_loop(&allow_client, &allow_iso, "sys", "user", &allow_cfg);
+        assert!(matches!(run, Ok(ref res) if res.content == "done"));
+        assert_eq!(allow_iso.recorded_command_strings(), vec!["git status"]);
     }
 
     #[test]

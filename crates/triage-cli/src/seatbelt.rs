@@ -8,7 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+use triage_proto::isolation::{
+    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
+};
 
 /// Default per-command execution timeout (30 seconds).
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -153,6 +155,13 @@ impl MacOsSeatbeltIsolation {
 }
 
 impl Isolation for MacOsSeatbeltIsolation {
+    fn policy(&self) -> IsolationPolicy {
+        IsolationPolicy {
+            writable_scratch: true,
+            network: NetworkPolicy::Denied,
+        }
+    }
+
     fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
         request.validate()?;
         let effective_cwd = resolve_safe_cwd(&self.repo_root, &self.cwd)?;
@@ -224,6 +233,8 @@ fn run_sandboxed(
     ))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::run_child_bounded;
 #[cfg(target_os = "macos")]
 use macos::run_sandboxed;
 
@@ -333,10 +344,11 @@ mod macos {
             .spawn()
             .map_err(|err| IsolationError::Io(format!("failed to spawn sandbox-exec: {err}")))?;
 
-        run_child_bounded(spawned, timeout, max_bytes)
+        run_child_bounded("sandbox-exec", spawned, timeout, max_bytes)
     }
 
-    fn run_child_bounded(
+    pub(crate) fn run_child_bounded(
+        label: &str,
         spawned: Child,
         timeout: Duration,
         max_bytes: usize,
@@ -347,31 +359,34 @@ mod macos {
             .child
             .as_mut()
             .and_then(|c| c.stdout.take())
-            .ok_or_else(|| IsolationError::Io("missing sandbox-exec stdout pipe".to_owned()))?;
+            .ok_or_else(|| IsolationError::Io(format!("missing {label} stdout pipe")))?;
         let stderr_pipe = child
             .child
             .as_mut()
             .and_then(|c| c.stderr.take())
-            .ok_or_else(|| IsolationError::Io("missing sandbox-exec stderr pipe".to_owned()))?;
+            .ok_or_else(|| IsolationError::Io(format!("missing {label} stderr pipe")))?;
 
         let overflow = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let stdout_thread = format!("{label}-stdout");
+        let stderr_thread = format!("{label}-stderr");
         let (stdout_cap, stdout_done) = spawn_stream_reader(
-            "seatbelt-stdout",
+            &stdout_thread,
             stdout_pipe,
             max_bytes,
             Arc::clone(&overflow),
             Arc::clone(&stop),
         )?;
         let (stderr_cap, stderr_done) = spawn_stream_reader(
-            "seatbelt-stderr",
+            &stderr_thread,
             stderr_pipe,
             max_bytes,
             Arc::clone(&overflow),
             Arc::clone(&stop),
         )?;
 
-        let (exit_code, timed_out) = match wait_with_timeout(&mut child, timeout, &overflow) {
+        let (exit_code, timed_out) = match wait_with_timeout(label, &mut child, timeout, &overflow)
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 stop.store(true, Ordering::Relaxed);
@@ -477,6 +492,7 @@ mod macos {
     }
 
     fn wait_with_timeout(
+        label: &str,
         child: &mut ShellChildGuard,
         timeout: Duration,
         overflow: &AtomicBool,
@@ -485,7 +501,7 @@ mod macos {
         loop {
             if let Some(status) = child
                 .try_wait()
-                .map_err(|err| IsolationError::Io(format!("failed polling sandbox-exec: {err}")))?
+                .map_err(|err| IsolationError::Io(format!("failed polling {label}: {err}")))?
             {
                 return Ok((status.code().unwrap_or(-1), false));
             }
@@ -546,8 +562,12 @@ mod macos {
             let pgid = spawned.id();
 
             let started = Instant::now();
-            let output =
-                run_child_bounded(spawned, Duration::from_secs(5), DEFAULT_MAX_OUTPUT_BYTES)?;
+            let output = run_child_bounded(
+                "seatbelt",
+                spawned,
+                Duration::from_secs(5),
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )?;
             let elapsed = started.elapsed();
 
             assert!(
@@ -572,6 +592,7 @@ mod macos {
 
             let timeout_started = Instant::now();
             let timed_out = run_child_bounded(
+                "seatbelt",
                 slow_spawned,
                 Duration::from_millis(150),
                 DEFAULT_MAX_OUTPUT_BYTES,

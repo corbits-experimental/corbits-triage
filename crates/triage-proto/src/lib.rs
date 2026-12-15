@@ -14,4 +14,6 @@ pub mod stages;
 
 pub use artifact::ContextSection;
 pub use engine::PluginPack;
-pub use isolation::Isolation;
+pub use isolation::{
+    Access, AccessDecision, AllowAllAccess, Isolation, IsolationPolicy, NetworkPolicy,
+};

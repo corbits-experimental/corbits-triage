@@ -17,8 +17,8 @@ use plugin_review_pack::response::{
 };
 use plugin_review_pack::{
     AnalyzerSpec, LlmBriefSynthesizer, LlmSkepticVerifierBackend, PLUGIN_ID_ARCHITECTURE,
-    PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, ReviewPluginPack,
-    default_analyzer_specs, is_security_sensitive_path,
+    PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, ReasoningStrategy,
+    ReviewPluginPack, default_analyzer_specs, is_security_sensitive_path,
 };
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
@@ -38,7 +38,7 @@ use triage_proto::builtin::verifier::SkepticVerifierPostHook;
 use triage_proto::domain::{Finding, GateMode, Policy, RuleMode, RulePolicy};
 use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
-use triage_proto::isolation::IsolatedOutput;
+use triage_proto::isolation::{IsolatedOutput, IsolationPolicy, NetworkPolicy};
 use triage_proto::keys::{
     Fingerprint, KeyError, PluginId, PluginVersion, RevisionKey, RuleId, RunId, SubjectKey,
 };
@@ -926,7 +926,7 @@ fn skeptic_verifier_recovers_via_hot_cache_repair_on_malformed_missing_and_empty
                     "qwen4-35b-a3b",
                 )
                 .with_specs(vec![logic_spec.clone()])
-                .with_reasoning_effort(Some(ReasoningEffort::High)),
+                .with_reasoning_strategy(ReasoningStrategy::Uniform(ReasoningEffort::High)),
             )?;
 
         let trigger = build_pr_trigger(
@@ -1121,7 +1121,7 @@ fn assert_security_adaptive_efforts(trigger: PrTrigger) -> TestResult {
                 "qwen4-35b-a3b",
             )
             .with_specs(vec![security_spec])
-            .with_adaptive_reasoning(true)
+            .with_reasoning_strategy(ReasoningStrategy::Adaptive)
             .without_verifier(),
         )?;
     let _ = sec_engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
@@ -1177,7 +1177,7 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
                 "qwen4-35b-a3b",
             )
             .with_specs(vec![find_spec(PLUGIN_ID_LOGIC)?])
-            .with_adaptive_reasoning(true),
+            .with_reasoning_strategy(ReasoningStrategy::Adaptive),
         )?;
 
     let trigger = build_pr_trigger(
@@ -1338,7 +1338,7 @@ fn analyzer_and_brief_recover_from_invalid_json_via_single_repair_turn() -> Test
                 "qwen4-35b-a3b",
             )
             .with_specs(vec![find_spec(PLUGIN_ID_LOGIC)?])
-            .with_reasoning_effort(Some(ReasoningEffort::Medium))
+            .with_reasoning_strategy(ReasoningStrategy::Uniform(ReasoningEffort::Medium))
             .without_verifier(),
         )?;
 
@@ -1678,5 +1678,60 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
         .find("## Architecture Notes")
         .ok_or("missing Architecture Notes in full prompt")?;
     assert!(dep_pos < graph_pos && graph_pos < docs_pos && docs_pos < full_sec_pos);
+    Ok(())
+}
+
+#[test]
+fn review_plugin_pack_enforces_network_isolation_policy_by_default() -> TestResult {
+    let client: Arc<dyn triage_llm::LlmClient> = Arc::new(MockLlmClient::new(Vec::new()));
+    let public_net_policy = IsolationPolicy {
+        network: NetworkPolicy::PublicNoPrivateIps,
+        ..IsolationPolicy::read_only_offline()
+    };
+    let public_isolation: Arc<dyn triage_proto::Isolation> =
+        Arc::new(MockIsolation::new(Vec::new()).with_policy(public_net_policy));
+
+    let rejected = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router()).with_pack(
+        ReviewPluginPack::new(
+            Arc::clone(&client),
+            Arc::clone(&public_isolation),
+            "qwen4-35b-a3b",
+        ),
+    );
+    match rejected {
+        Err(StageError::InvalidPipelineConfiguration { reason }) => {
+            assert!(reason.contains("NetworkPolicy::Denied"));
+            assert!(reason.contains("PublicNoPrivateIps"));
+        }
+        Ok(_) => return Err("expected PublicNoPrivateIps isolation to be rejected".into()),
+        Err(other) => return Err(format!("unexpected error variant: {other:?}").into()),
+    }
+
+    let allowlist_isolation: Arc<dyn triage_proto::Isolation> =
+        Arc::new(MockIsolation::new(Vec::new()).with_policy(IsolationPolicy {
+            network: NetworkPolicy::Allowlist(vec!["api.github.com".to_owned()]),
+            ..IsolationPolicy::read_only_offline()
+        }));
+    assert!(matches!(
+        TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router()).with_pack(
+            ReviewPluginPack::new(Arc::clone(&client), allowlist_isolation, "qwen4-35b-a3b"),
+        ),
+        Err(StageError::InvalidPipelineConfiguration { .. })
+    ));
+
+    // Explicitly opting into network egress accepts PublicNoPrivateIps.
+    let _allowed_engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(
+            ReviewPluginPack::new(Arc::clone(&client), public_isolation, "qwen4-35b-a3b")
+                .with_allow_network(true),
+        )?;
+
+    // Default read-only offline isolation (NetworkPolicy::Denied) succeeds without opt-in.
+    let offline_isolation: Arc<dyn triage_proto::Isolation> =
+        Arc::new(MockIsolation::new(Vec::new()));
+    let _offline_engine =
+        TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router()).with_pack(
+            ReviewPluginPack::new(client, offline_isolation, "qwen4-35b-a3b"),
+        )?;
     Ok(())
 }

@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
-use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+use triage_proto::isolation::{
+    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
+};
 
 #[derive(Debug)]
 struct MockIsolationState {
@@ -15,6 +17,7 @@ struct MockIsolationState {
 #[derive(Debug)]
 pub struct MockIsolation {
     state: Mutex<MockIsolationState>,
+    policy: IsolationPolicy,
 }
 
 impl MockIsolation {
@@ -32,7 +35,15 @@ impl MockIsolation {
                 scripted: results.into_iter().collect(),
                 recorded: Vec::new(),
             }),
+            policy: IsolationPolicy::read_only_offline(),
         }
+    }
+
+    /// Overrides the [`IsolationPolicy`] returned by [`Isolation::policy`].
+    #[must_use]
+    pub fn with_policy(mut self, policy: IsolationPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Returns a cloned snapshot of all [`IsolatedCommand`] requests dispatched so far.
@@ -66,6 +77,10 @@ impl MockIsolation {
 }
 
 impl Isolation for MockIsolation {
+    fn policy(&self) -> IsolationPolicy {
+        self.policy.clone()
+    }
+
     fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
         request.validate()?;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -139,11 +154,24 @@ mod tests {
     }
 
     #[test]
-    fn mock_isolation_replays_scripted_errors() {
+    fn mock_isolation_replays_scripted_errors_and_reports_policy() {
+        let custom_policy = IsolationPolicy {
+            writable_scratch: true,
+            network: triage_proto::isolation::NetworkPolicy::Allowlist(vec![
+                "api.github.com".to_owned(),
+            ]),
+        };
+        assert_eq!(
+            MockIsolation::new(Vec::new()).policy(),
+            IsolationPolicy::read_only_offline()
+        );
+
         let mock = MockIsolation::from_results(vec![
             Err(IsolationError::Denied("policy denied".to_owned())),
             Err(IsolationError::Io("broken pipe".to_owned())),
-        ]);
+        ])
+        .with_policy(custom_policy.clone());
+        assert_eq!(mock.policy(), custom_policy);
 
         assert!(matches!(
             mock.exec(&IsolatedCommand::new("curl example.com")),

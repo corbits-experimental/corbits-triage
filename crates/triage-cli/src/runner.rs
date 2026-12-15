@@ -37,10 +37,13 @@ use triage_llm::shell::MockIsolation;
 use triage_proto::domain::{GateMode, Policy};
 use triage_proto::engine::{ReviewRunReport, TriageEngine};
 use triage_proto::hooks::StageError;
-use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+use triage_proto::isolation::{
+    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
+};
 use triage_proto::keys::{KeyError, RevisionKey, RunId};
 use triage_proto::stages::{ActionVisibility, Brief, VerificationStatus};
 
+use crate::container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
 use crate::mock::{MOCK_MODEL_NAME, ScriptedMockClient};
 use crate::seatbelt::MacOsSeatbeltIsolation;
 
@@ -60,6 +63,16 @@ pub enum OutputFormat {
     Markdown,
     /// Structured JSON summary report.
     Json,
+}
+
+/// L3 command isolation backend for executing analyzer shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxBackend {
+    /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
+    #[default]
+    Seatbelt,
+    /// Ephemeral Linux microVM managed via Apple's `container` CLI.
+    AppleContainer,
 }
 
 /// Optional Stage 2 gather-pack toggles for [`ReviewConfig`].
@@ -147,6 +160,21 @@ pub struct ReviewConfig {
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
     #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
+    /// Command isolation backend (`seatbelt` or `apple-container`).
+    #[arg(
+        long = "sandbox",
+        default_value = "seatbelt",
+        value_parser = PossibleValuesParser::new(["seatbelt", "apple-container"])
+            .try_map(|raw| parse_sandbox_backend(&raw)),
+    )]
+    pub sandbox: SandboxBackend,
+    /// OCI container image used when `--sandbox apple-container` is selected.
+    #[arg(
+        long = "container-image",
+        value_name = "IMAGE",
+        default_value = DEFAULT_CONTAINER_IMAGE
+    )]
+    pub container_image: String,
     /// Run offline smoke mode with scripted responses and mock isolation.
     #[arg(long)]
     pub mock: bool,
@@ -177,6 +205,8 @@ impl Default for ReviewConfig {
             visibility: ActionVisibility::VisibleOnly,
             enable_verifier: true,
             gather_packs: GatherPacksConfig::default(),
+            sandbox: SandboxBackend::Seatbelt,
+            container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
             mock: false,
             output_format: OutputFormat::Markdown,
         }
@@ -321,6 +351,10 @@ struct CountingIsolation {
 }
 
 impl Isolation for CountingIsolation {
+    fn policy(&self) -> IsolationPolicy {
+        self.inner.policy()
+    }
+
     fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
         let output = self.inner.exec(request)?;
         self.executed_commands.fetch_add(1, Ordering::Relaxed);
@@ -366,12 +400,22 @@ fn parse_delivery_mode(raw: &str) -> Result<PrDeliveryMode, String> {
     }
 }
 
+fn parse_sandbox_backend(raw: &str) -> Result<SandboxBackend, String> {
+    match raw {
+        "seatbelt" => Ok(SandboxBackend::Seatbelt),
+        "apple-container" => Ok(SandboxBackend::AppleContainer),
+        other => Err(format!(
+            "invalid --sandbox '{other}'; expected seatbelt or apple-container"
+        )),
+    }
+}
+
 /// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Args`] on unknown subcommands, unknown flags, missing flag values,
-/// or invalid `--delivery` / `--reasoning-effort` values.
+/// or invalid `--delivery` / `--reasoning-effort` / `--sandbox` values.
 pub fn parse_args<I, S>(args: I) -> Result<CliCommand, CliError>
 where
     I: IntoIterator<Item = S>,
@@ -562,10 +606,10 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             None,
         ));
     }
-    build_live_runtime(repo_root)
+    build_live_runtime(config, repo_root)
 }
 
-fn build_live_runtime(repo_root: &Path) -> Result<RuntimeWiring, CliError> {
+fn build_live_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
     let base_url = env_first(&["TRIAGE_API_BASE_URL", "OPENAI_BASE_URL"]).ok_or_else(|| {
         CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL for live mode".to_owned())
     })?;
@@ -590,12 +634,29 @@ fn build_live_runtime(repo_root: &Path) -> Result<RuntimeWiring, CliError> {
             .with_ca_cert(ca_path)
             .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
     }
-    let isolation = MacOsSeatbeltIsolation::new(repo_root)
-        .map_err(|err| CliError::Runtime(format!("failed to initialize OS sandbox: {err}")))?;
+    let isolation: Arc<dyn Isolation> = match config.sandbox {
+        SandboxBackend::Seatbelt => {
+            Arc::new(MacOsSeatbeltIsolation::new(repo_root).map_err(|err| {
+                CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
+            })?)
+        }
+        SandboxBackend::AppleContainer => Arc::new(
+            AppleContainerIsolation::new(
+                repo_root,
+                &config.container_image,
+                AppleContainerIsolation::default_policy(),
+            )
+            .map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to initialize Apple container sandbox: {err}"
+                ))
+            })?,
+        ),
+    };
 
     Ok(RuntimeWiring::new(
         Arc::new(client),
-        Arc::new(isolation),
+        isolation,
         model,
         max_turns,
         verifier_max_turns,
@@ -1089,6 +1150,28 @@ mod tests {
             parse_args(["review", "--delivery", "invalid"]),
             Err(CliError::Args(_))
         ));
+        assert!(matches!(
+            parse_args([
+                "review",
+                "--sandbox",
+                "apple-container",
+                "--container-image",
+                "rust:slim"
+            ])?,
+            CliCommand::Review(cfg)
+                if cfg.sandbox == SandboxBackend::AppleContainer
+                    && cfg.container_image == "rust:slim"
+        ));
+        assert!(matches!(
+            parse_args(["review", "--sandbox", "seatbelt"])?,
+            CliCommand::Review(cfg)
+                if cfg.sandbox == SandboxBackend::Seatbelt
+                    && cfg.container_image == DEFAULT_CONTAINER_IMAGE
+        ));
+        assert!(matches!(
+            parse_args(["review", "--sandbox", "docker"]),
+            Err(CliError::Args(_))
+        ));
         Ok(())
     }
 
@@ -1198,5 +1281,18 @@ mod tests {
         assert_eq!(ok_res?, "valid body");
         assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
         Ok(())
+    }
+
+    #[test]
+    fn counting_isolation_forwards_inner_policy() {
+        let custom = IsolationPolicy {
+            writable_scratch: true,
+            network: triage_proto::isolation::NetworkPolicy::PublicNoPrivateIps,
+        };
+        let counting = CountingIsolation {
+            inner: Arc::new(MockIsolation::new(Vec::new()).with_policy(custom.clone())),
+            executed_commands: AtomicU64::new(0),
+        };
+        assert_eq!(counting.policy(), custom);
     }
 }

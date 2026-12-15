@@ -16,7 +16,7 @@ use triage_proto::PluginPack;
 use triage_proto::builtin::verifier::SkepticVerifierPostHook;
 use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
-use triage_proto::isolation::Isolation;
+use triage_proto::isolation::{Isolation, NetworkPolicy};
 
 pub use analyzer::ShellAgentAnalyzer;
 pub use brief::LlmBriefSynthesizer;
@@ -83,6 +83,7 @@ pub struct ReviewPluginPack {
     enable_verifier_shell: bool,
     specs: Option<Vec<AnalyzerSpec>>,
     reasoning: ReasoningStrategy,
+    allow_network: bool,
 }
 
 impl ReviewPluginPack {
@@ -105,6 +106,7 @@ impl ReviewPluginPack {
             enable_verifier_shell: true,
             specs: None,
             reasoning: ReasoningStrategy::Explicit,
+            allow_network: false,
         }
     }
 
@@ -166,22 +168,12 @@ impl ReviewPluginPack {
         self
     }
 
+    /// Allows registering an [`Isolation`] backend whose [`NetworkPolicy`] permits egress.
+    ///
+    /// Defaults to `false`, failing closed unless [`NetworkPolicy::Denied`] is reported.
     #[must_use]
-    pub const fn with_adaptive_reasoning(mut self, enabled: bool) -> Self {
-        self.reasoning = if enabled {
-            ReasoningStrategy::Adaptive
-        } else {
-            ReasoningStrategy::Explicit
-        };
-        self
-    }
-
-    #[must_use]
-    pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.reasoning = match effort {
-            Some(level) => ReasoningStrategy::Uniform(level),
-            None => ReasoningStrategy::Explicit,
-        };
+    pub const fn with_allow_network(mut self, allow_network: bool) -> Self {
+        self.allow_network = allow_network;
         self
     }
 
@@ -207,6 +199,15 @@ impl ReasoningStrategy {
 
 impl PluginPack<CodePrDomain> for ReviewPluginPack {
     fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+        let policy = self.isolation.policy();
+        if !self.allow_network && policy.network != NetworkPolicy::Denied {
+            return Err(StageError::InvalidPipelineConfiguration {
+                reason: format!(
+                    "ReviewPluginPack requires NetworkPolicy::Denied unless with_allow_network(true) is set (got {:?})",
+                    policy.network
+                ),
+            });
+        }
         let specs = match self.specs {
             Some(custom) => custom,
             None => default_analyzer_specs()?,

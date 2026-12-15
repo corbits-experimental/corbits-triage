@@ -99,8 +99,27 @@ impl CodeGraphArtifact {
                 None => msg,
             };
         }
-        let mut out = format!(
-            "## Code Graph\n\nLanguages loaded: {}\n",
+        let mut out = String::from("## Code Graph\n\n");
+        self.write_markdown_body(&mut out, max_bytes);
+        match max_bytes {
+            Some(lim) => truncate_markdown_to_budget(out, lim),
+            None => out,
+        }
+    }
+
+    fn render_markdown_body(&self, max_bytes: Option<usize>) -> String {
+        let mut out = String::new();
+        self.write_markdown_body(&mut out, max_bytes);
+        match max_bytes {
+            Some(lim) => truncate_markdown_to_budget(out, lim),
+            None => out,
+        }
+    }
+
+    fn write_markdown_body(&self, out: &mut String, max_bytes: Option<usize>) {
+        let _ = writeln!(
+            out,
+            "Languages loaded: {}",
             if self.languages_loaded.is_empty() {
                 "none".to_owned()
             } else {
@@ -155,10 +174,6 @@ impl CodeGraphArtifact {
                     sanitize_md(&edge.snippet),
                 );
             }
-        }
-        match max_bytes {
-            Some(lim) => truncate_markdown_to_budget(out, lim),
-            None => out,
         }
     }
 }
@@ -303,12 +318,13 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
         if artifact.files.is_empty() && artifact.callers.is_empty() {
             builder.put(&artifact)?;
         } else {
-            let md = artifact.render_markdown_bounded(self.max_markdown_bytes);
-            let body = md
-                .strip_prefix("## ")
-                .and_then(|rest| rest.split_once('\n'))
-                .map_or(md.as_str(), |(_, b)| b.trim_start_matches('\n'));
-            builder.put_with_section(&artifact, ContextSection::new("Code Graph", body))?;
+            builder.put_with_section(
+                &artifact,
+                ContextSection::new(
+                    "Code Graph",
+                    artifact.render_markdown_body(self.max_markdown_bytes),
+                ),
+            )?;
         }
         Ok(builder.finish())
     }

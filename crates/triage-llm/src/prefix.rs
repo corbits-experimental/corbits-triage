@@ -2,8 +2,6 @@
 
 use std::fmt::Write as _;
 
-use crate::client::ChatMessage;
-
 /// Builds a deterministic shared system + context KV-cache prefix from `(heading, body)` sections.
 #[must_use]
 pub fn build_shared_prefix(system_base: &str, sections: &[(String, String)]) -> String {
@@ -20,29 +18,6 @@ pub fn extend_prefix(base_prefix: &str, sections: &[(String, String)]) -> String
         }
     }
     out
-}
-
-/// Appends analyzer-specific instructions strictly at the end of `shared_prefix`.
-#[must_use]
-pub fn finalize_system_prompt(shared_prefix: &str, analyzer_instructions: &str) -> String {
-    let trimmed = analyzer_instructions.trim();
-    if trimmed.is_empty() {
-        return shared_prefix.to_owned();
-    }
-    format!("{shared_prefix}\n\n## Analyzer Instructions\n{trimmed}")
-}
-
-/// Builds a two-turn message list placing `shared_prefix` in the system turn and
-/// analyzer-specific instructions in the trailing user turn.
-#[must_use]
-pub fn build_analyzer_messages(
-    shared_prefix: &str,
-    analyzer_instructions: &str,
-) -> Vec<ChatMessage> {
-    vec![
-        ChatMessage::system(shared_prefix),
-        ChatMessage::user(analyzer_instructions),
-    ]
 }
 
 #[cfg(test)]
@@ -97,31 +72,5 @@ mod tests {
 
         let unchanged = extend_prefix(&full, &[("Empty".to_owned(), "   ".to_owned())]);
         assert_eq!(unchanged, full);
-
-        let finalized_a = finalize_system_prompt(&lean_a, "Audit security invariants.");
-        let finalized_b = finalize_system_prompt(&full, "Audit specification alignment.");
-        assert!(finalized_a.starts_with(&lean_a));
-        assert!(finalized_b.starts_with(&full));
-        assert!(finalized_b.starts_with(&extra));
-        assert!(finalized_b.starts_with(&lean_a));
-        assert_eq!(finalize_system_prompt(&full, "   \n "), full);
-    }
-
-    #[test]
-    fn build_analyzer_messages_places_shared_prefix_in_system_turn() {
-        let shared = build_shared_prefix(
-            "Base system prompt.",
-            &[("Context".to_owned(), "payload".to_owned())],
-        );
-        let msgs = build_analyzer_messages(&shared, "Return JSON findings.");
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(
-            msgs.first().map(|m| m.content.as_str()),
-            Some(shared.as_str())
-        );
-        assert_eq!(
-            msgs.get(1).map(|m| m.content.as_str()),
-            Some("Return JSON findings.")
-        );
     }
 }

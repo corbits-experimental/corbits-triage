@@ -12,7 +12,9 @@ use triage_cli::{
 };
 use triage_git::domain::{PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome};
 use triage_llm::ReasoningEffort;
-use triage_proto::isolation::{IsolatedCommand, Isolation, IsolationError};
+use triage_proto::isolation::{
+    IsolatedCommand, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
+};
 use triage_proto::stages::{ActionVisibility, VerificationStatus};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -366,6 +368,13 @@ fn cli_arg_parsing_and_seatbelt_isolation_enforce_flags_and_cwd_bounds() -> Test
     let repo = TempWorkspace::create("seatbelt-repo")?;
     let outside = TempWorkspace::create("seatbelt-outside")?;
     let isolation = MacOsSeatbeltIsolation::new(repo.path())?;
+    assert_eq!(
+        isolation.policy(),
+        IsolationPolicy {
+            writable_scratch: true,
+            network: NetworkPolicy::Denied,
+        }
+    );
 
     let profile = isolation.build_seatbelt_profile()?;
     assert!(profile.contains("(deny default)"));

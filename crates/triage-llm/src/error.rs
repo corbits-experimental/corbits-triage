@@ -38,6 +38,8 @@ pub enum LlmError {
     SandboxViolation { path: String, reason: String },
     #[error("isolation backend unavailable: {reason}")]
     SandboxUnavailable { reason: String },
+    #[error("human approval required: {reason}")]
+    ApprovalRequired { reason: String },
     #[error("agent loop exceeded maximum of {max_turns} turns")]
     MaxTurnsExceeded { max_turns: usize },
     #[error("{context}: {source}")]

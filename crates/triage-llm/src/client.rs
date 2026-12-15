@@ -434,16 +434,6 @@ impl OpenAiCompatClient {
         &self.endpoint_url
     }
 
-    /// Validates `request` and serializes it to the `OpenAI` chat completion JSON body.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LlmError::InvalidRequest`] or [`LlmError::JsonParse`] on invalid input.
-    pub fn serialize_request_body(request: &ChatRequest) -> Result<String, LlmError> {
-        request.validate()?;
-        encode_chat_request(request, false)
-    }
-
     fn execute_once(&self, body: &str) -> Result<ChatResponse, AttemptError> {
         let mut req = self
             .agent
@@ -1172,7 +1162,8 @@ LP0ZSu7s4eJwhQA=
             enable_shell_tool: false,
             reasoning_effort: None,
         };
-        let body = OpenAiCompatClient::serialize_request_body(&valid_req)?;
+        valid_req.validate()?;
+        let body = encode_chat_request(&valid_req, false)?;
         assert_eq!(
             body,
             "{\"model\":\"qwen2.5-coder-32b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"temperature\":0,\"max_tokens\":256,\"response_format\":{\"type\":\"json_object\"}}"
@@ -1183,7 +1174,7 @@ LP0ZSu7s4eJwhQA=
             ..valid_req.clone()
         };
         assert!(matches!(
-            OpenAiCompatClient::serialize_request_body(&bad_temp),
+            bad_temp.validate(),
             Err(LlmError::InvalidRequest { .. })
         ));
 
@@ -1192,7 +1183,7 @@ LP0ZSu7s4eJwhQA=
             ..valid_req
         };
         assert!(matches!(
-            OpenAiCompatClient::serialize_request_body(&bad_tool_msg),
+            bad_tool_msg.validate(),
             Err(LlmError::InvalidRequest { .. })
         ));
         Ok(())

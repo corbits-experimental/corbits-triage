@@ -21,8 +21,9 @@ pub use json::{
     SseStreamDecoder, decode_chat_response, decode_sse_chat_response, encode_chat_request,
     strip_json_code_fence,
 };
-pub use prefix::{
-    build_analyzer_messages, build_shared_prefix, extend_prefix, finalize_system_prompt,
-};
+pub use prefix::{build_shared_prefix, extend_prefix};
 pub use shell::MockIsolation;
-pub use triage_proto::isolation::{IsolatedCommand, IsolatedOutput, Isolation, IsolationError};
+pub use triage_proto::isolation::{
+    Access, AccessDecision, AllowAllAccess, IsolatedCommand, IsolatedOutput, Isolation,
+    IsolationError, IsolationPolicy, NetworkPolicy,
+};

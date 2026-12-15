@@ -79,9 +79,12 @@ impl DepDeltaArtifact {
         if self.changes.is_empty() {
             return "No dependency changes detected.".to_owned();
         }
+        format!("## Dependency Changes\n\n{}", self.render_markdown_body())
+    }
+
+    fn render_markdown_body(&self) -> String {
         let mut out = String::from(
-            "## Dependency Changes\n\n\
-             | Ecosystem | Manifest | Package | Change | Old | New | Major |\n\
+            "| Ecosystem | Manifest | Package | Change | Old | New | Major |\n\
              | --- | --- | --- | --- | --- | --- | --- |",
         );
         for c in &self.changes {
@@ -185,12 +188,10 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
         if artifact.changes.is_empty() {
             builder.put(&artifact)?;
         } else {
-            let md = artifact.render_markdown();
-            let body = md
-                .strip_prefix("## ")
-                .and_then(|r| r.split_once('\n'))
-                .map_or(md.as_str(), |(_, b)| b.trim_start_matches('\n'));
-            builder.put_with_section(&artifact, ContextSection::new("Dependency Deltas", body))?;
+            builder.put_with_section(
+                &artifact,
+                ContextSection::new("Dependency Deltas", artifact.render_markdown_body()),
+            )?;
         }
         Ok(builder.finish())
     }

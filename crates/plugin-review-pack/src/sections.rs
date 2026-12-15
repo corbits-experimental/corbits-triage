@@ -185,9 +185,7 @@ mod tests {
     use triage_git::artifacts::ChangedFileEntry;
     use triage_git::diff::parse_unified_diff;
     use triage_git::domain::LinkedDoc;
-    use triage_llm::prefix::{
-        build_analyzer_messages, build_shared_prefix, extend_prefix, finalize_system_prompt,
-    };
+    use triage_llm::prefix::{build_shared_prefix, extend_prefix};
 
     use super::*;
 
@@ -302,17 +300,6 @@ diff --git a/src/removed.py b/src/removed.py
             &render_full_sections(&DocsBundleArtifact::default()),
         );
         assert_eq!(empty_full, lean_a);
-
-        let finalized = finalize_system_prompt(&full, "Inspect service contracts.");
-        assert!(finalized.starts_with(&full));
-        assert!(finalized.starts_with(&lean_a));
-
-        let msgs = build_analyzer_messages(&full, "Return JSON.");
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(
-            msgs.first().map(|m| m.content.as_str()),
-            Some(full.as_str())
-        );
         Ok(())
     }
 }
