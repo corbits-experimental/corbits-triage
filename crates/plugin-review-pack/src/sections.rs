@@ -2,11 +2,17 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use triage_git::artifacts::{
     ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
 };
 use triage_git::diff::{DiffFile, DiffLineKind, FileStatus};
+
+/// Maximum byte size of the inlined unified diff before lower-priority files
+/// are deferred to on-demand `git diff` inspection.
+pub const MAX_INLINED_DIFF_BYTES: usize = 128 * 1024;
+const MAX_OMITTED_SUMMARY_FILES: usize = 200;
 
 /// Renders all `Audience::Lean` PR sections plus non-empty extra plugin sections,
 /// preceded by a dynamic `Workspace Resource Map`.
@@ -140,35 +146,172 @@ fn render_diff_body(diff: &DiffArtifact) -> String {
         return "(empty diff)\n".to_owned();
     }
     let mut out = String::new();
+    let mut overflowed = false;
     for (idx, file) in diff.diff.files.iter().enumerate() {
+        if min_diff_file_bytes(file) > MAX_INLINED_DIFF_BYTES.saturating_sub(out.len()) {
+            overflowed = true;
+            break;
+        }
         if idx > 0 {
+            out.push('\n');
+        }
+        write_diff_file(&mut out, file);
+        if out.len() > MAX_INLINED_DIFF_BYTES {
+            overflowed = true;
+            break;
+        }
+    }
+    if !overflowed {
+        return out;
+    }
+    render_budgeted_diff_body(diff)
+}
+
+fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
+    let mut ranked: Vec<(u8, usize, usize, &DiffFile)> = diff
+        .diff
+        .files
+        .iter()
+        .enumerate()
+        .map(|(idx, file)| (diff_file_tier(file), min_diff_file_bytes(file), idx, file))
+        .collect();
+    ranked.sort_unstable_by_key(|&(tier, min_bytes, idx, _)| (tier, min_bytes, idx));
+
+    let mut remaining = MAX_INLINED_DIFF_BYTES;
+    let mut inlined: Vec<(usize, String)> = Vec::new();
+    let mut omitted: Vec<&DiffFile> = Vec::new();
+    for (_, min_bytes, idx, file) in ranked {
+        let sep = usize::from(!inlined.is_empty());
+        if min_bytes.saturating_add(sep) > remaining {
+            omitted.push(file);
+            continue;
+        }
+        let mut block = String::new();
+        write_diff_file(&mut block, file);
+        let needed = block.len().saturating_add(sep);
+        if needed <= remaining {
+            remaining = remaining.saturating_sub(needed);
+            inlined.push((idx, block));
+        } else {
+            omitted.push(file);
+        }
+    }
+    inlined.sort_unstable_by_key(|(idx, _)| *idx);
+
+    let mut out = String::new();
+    for (pos, (_, block)) in inlined.into_iter().enumerate() {
+        if pos > 0 {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    if !omitted.is_empty() {
+        if !out.is_empty() {
             out.push('\n');
         }
         let _ = writeln!(
             out,
-            "### File: {} ({}, +{}/-{})",
-            file.display_path().unwrap_or("<unknown>"),
-            file_status_label(file.status),
-            file.additions,
-            file.deletions
+            "### Omitted Diffs (inspect via git diff {}..{} -- <path>)",
+            diff.base_ref, diff.head_ref
         );
-        for h in &file.hunks {
+        for file in omitted.iter().take(MAX_OMITTED_SUMMARY_FILES) {
             let _ = writeln!(
                 out,
-                "@@ -{},{} +{},{} @@",
-                h.old_start, h.old_count, h.new_start, h.new_count
+                "- {} (+{}/-{})",
+                file.display_path().unwrap_or("<unknown>"),
+                file.additions,
+                file.deletions
             );
-            for line in &h.lines {
-                let marker = match line.kind {
-                    DiffLineKind::Context => ' ',
-                    DiffLineKind::Added => '+',
-                    DiffLineKind::Deleted => '-',
-                };
-                let _ = writeln!(out, "{marker}{}", line.content);
-            }
+        }
+        let extra = omitted.len().saturating_sub(MAX_OMITTED_SUMMARY_FILES);
+        if extra > 0 {
+            let _ = writeln!(
+                out,
+                "- ... and {extra} more files; run git diff --stat {}..{}",
+                diff.base_ref, diff.head_ref
+            );
         }
     }
     out
+}
+
+fn write_diff_file(out: &mut String, file: &DiffFile) {
+    let _ = writeln!(
+        out,
+        "### File: {} ({}, +{}/-{})",
+        file.display_path().unwrap_or("<unknown>"),
+        file_status_label(file.status),
+        file.additions,
+        file.deletions
+    );
+    for h in &file.hunks {
+        let _ = writeln!(
+            out,
+            "@@ -{},{} +{},{} @@",
+            h.old_start, h.old_count, h.new_start, h.new_count
+        );
+        for line in &h.lines {
+            let marker = match line.kind {
+                DiffLineKind::Context => ' ',
+                DiffLineKind::Added => '+',
+                DiffLineKind::Deleted => '-',
+            };
+            let _ = writeln!(out, "{marker}{}", line.content);
+        }
+    }
+}
+
+fn min_diff_file_bytes(file: &DiffFile) -> usize {
+    file.hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .fold(0usize, |acc, line| {
+            acc.saturating_add(line.content.len()).saturating_add(2)
+        })
+}
+
+fn diff_file_tier(file: &DiffFile) -> u8 {
+    let path = file.display_path().unwrap_or("");
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let is_tier2 = dir
+        .split('/')
+        .any(|s| matches!(s, "vendor" | "node_modules" | "generated"))
+        || Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        || matches!(
+            name,
+            "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "go.sum"
+        )
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".pb.go")
+        || name.ends_with(".gen.go")
+        || name.ends_with(".generated.ts");
+    if is_tier2 {
+        return 2;
+    }
+    let is_tier1 = file.status == FileStatus::Deleted
+        || dir.split('/').any(|s| {
+            matches!(
+                s,
+                "test"
+                    | "tests"
+                    | "__tests__"
+                    | "__snapshots__"
+                    | "fixtures"
+                    | "testdata"
+                    | "snapshots"
+            )
+        })
+        || name.starts_with("test_")
+        || Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.contains("_test.");
+    u8::from(is_tier1)
 }
 
 const fn file_status_label(status: FileStatus) -> &'static str {
@@ -183,7 +326,7 @@ const fn file_status_label(status: FileStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use triage_git::artifacts::ChangedFileEntry;
-    use triage_git::diff::parse_unified_diff;
+    use triage_git::diff::{DiffHunk, DiffLine, ParsedDiff, parse_unified_diff};
     use triage_git::domain::LinkedDoc;
     use triage_llm::prefix::{build_shared_prefix, extend_prefix};
 
@@ -301,5 +444,108 @@ diff --git a/src/removed.py b/src/removed.py
         );
         assert_eq!(empty_full, lean_a);
         Ok(())
+    }
+
+    #[test]
+    fn small_diff_renders_verbatim_without_omission_banner() {
+        let (diff, _, _, _) = sample_artifacts();
+        let rendered = render_diff_body(&diff);
+        let expected = "\
+### File: a/src/service.py (modified, +3/-2)
+@@ -42,2 +42,3 @@
+ def load():
+-    return None
++    return {}
++    # note
+@@ -210,1 +211,1 @@
+-TIMEOUT = 5
++TIMEOUT = 10
+
+### File: src/removed.py (deleted, +0/-2)
+@@ -1,2 +0,0 @@
+-old = 1
+-legacy = 2
+";
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("### Omitted Diffs"));
+    }
+
+    fn deleted_diff_file(path: String, line_count: u32, payload: &str) -> DiffFile {
+        let lines = (1..=line_count)
+            .map(|n| DiffLine {
+                kind: DiffLineKind::Deleted,
+                old_line: Some(n),
+                new_line: None,
+                content: format!("{payload}_{n:04}"),
+            })
+            .collect();
+        DiffFile {
+            old_path: Some(path),
+            new_path: None,
+            status: FileStatus::Deleted,
+            additions: 0,
+            deletions: line_count,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_count: line_count,
+                new_start: 0,
+                new_count: 0,
+                lines,
+            }],
+        }
+    }
+
+    #[test]
+    fn oversized_diff_prioritizes_source_hunks_and_bounds_omitted_summary() {
+        let mut files = vec![deleted_diff_file(
+            "vendor/big_bundle.go".to_owned(),
+            4_000,
+            &"x".repeat(64),
+        )];
+        let vendor_line = "v".repeat(64);
+        for idx in 0..280_u32 {
+            files.push(deleted_diff_file(
+                format!("vendor/pkg/mod_{idx:03}.go"),
+                60,
+                &vendor_line,
+            ));
+        }
+        files.extend(
+            parse_unified_diff(
+                "\
+diff --git a/tests/app_test.rs b/tests/app_test.rs
+--- a/tests/app_test.rs
++++ b/tests/app_test.rs
+@@ -1,1 +1,2 @@
+ fn check() {}
++assert!(bounded());
+diff --git a/src/app.rs b/src/app.rs
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -10,1 +10,1 @@
+-let bounded = false;
++let bounded = true;
+",
+            )
+            .files,
+        );
+
+        let diff = DiffArtifact {
+            base_ref: "main".to_owned(),
+            head_ref: "feat/drop-vendor".to_owned(),
+            diff: ParsedDiff { files },
+        };
+        let rendered = render_diff_body(&diff);
+
+        assert!(rendered.contains("### File: src/app.rs (modified, +1/-1)\n"));
+        assert!(rendered.contains("+let bounded = true;\n"));
+        assert!(rendered.contains("### File: tests/app_test.rs (modified, +1/-0)\n"));
+        assert!(!rendered.contains("### File: vendor/big_bundle.go"));
+        assert!(rendered.contains(
+            "### Omitted Diffs (inspect via git diff main..feat/drop-vendor -- <path>)\n"
+        ));
+        assert!(rendered.contains("- vendor/pkg/mod_"));
+        assert!(rendered.contains("more files; run git diff --stat main..feat/drop-vendor\n"));
+        assert!(rendered.len() <= MAX_INLINED_DIFF_BYTES + 32 * 1024);
     }
 }
