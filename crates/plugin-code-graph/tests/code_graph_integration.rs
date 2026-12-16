@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugin_code_graph::{
-    CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID, SymbolDef,
+    CalleeDef, CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID,
+    SymbolDef, UnresolvedImport,
 };
 use triage_git::CodePrDomain;
 use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
@@ -580,11 +581,28 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
             caller_line: 5,
             snippet: "const tax = calculateTax(subtotal);".to_owned(),
         }],
+        callees: vec![CalleeDef {
+            symbol: "roundCents".to_owned(),
+            path: "src/math.ts".to_owned(),
+            line: 1,
+            signature: "export function roundCents(n: number): number".to_owned(),
+        }],
+        unresolved_imports: vec![UnresolvedImport {
+            source_path: "src/tax.ts".to_owned(),
+            symbol: "missingHelper".to_owned(),
+            target_path: "src/math.ts".to_owned(),
+        }],
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
     let decoded: CodeGraphArtifact = serde_json::from_slice(&bytes)?;
     assert_eq!(decoded, artifact);
+
+    // Older v1 JSON payloads without `callees` or `unresolved_imports` still decode cleanly.
+    let legacy_json = r#"{"languages_loaded":["rust"],"files":[],"callers":[]}"#;
+    let legacy: CodeGraphArtifact = serde_json::from_str(legacy_json)?;
+    assert_eq!(legacy.callees, Vec::<CalleeDef>::new());
+    assert_eq!(legacy.unresolved_imports, Vec::<UnresolvedImport>::new());
     Ok(())
 }
 
@@ -726,6 +744,8 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
                 snippet: format!("verify_webhook_signature(payload_{idx}) // 検証—é"),
             })
             .collect(),
+        callees: Vec::new(),
+        unresolved_imports: Vec::new(),
     };
 
     let full = artifact.render_markdown();
@@ -784,6 +804,8 @@ fn large_symbol_list_cannot_starve_one_hop_callers() {
                 snippet: format!("process_request_01(req_{idx})"),
             })
             .collect(),
+        callees: Vec::new(),
+        unresolved_imports: Vec::new(),
     };
 
     let full = artifact.render_markdown();
@@ -852,4 +874,321 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
         "highest-churn file must be kept inside the 64-file cap"
     );
     Ok(())
+}
+
+#[cfg(all(feature = "lang-py", feature = "lang-ts"))]
+fn setup_callee_fixture_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("app"))?;
+    fs::create_dir_all(repo.join("tests"))?;
+    fs::create_dir_all(repo.join("web"))?;
+
+    fs::write(
+        repo.join("app/models.py"),
+        "from typing import Optional\n\n\
+         class InvoiceRecord:\n\
+         \x20   invoice_id: str\n\
+         \x20   customer_email: Optional[str] = None\n\
+         \x20   total_cents: int = 0\n",
+    )?;
+    // Test stub with the same symbol name must rank below the real imported model.
+    fs::write(
+        repo.join("tests/test_models.py"),
+        "class InvoiceRecord:\n    fake: bool = True\n",
+    )?;
+    fs::write(
+        repo.join("app/pricing.py"),
+        "def compute_discount(\n\
+         \x20   amount_cents: int,\n\
+         \x20   rate_bps: int,\n\
+         ) -> int:\n\
+         \x20   return (amount_cents * rate_bps) // 10_000\n",
+    )?;
+    fs::write(
+        repo.join("app/checkout.py"),
+        "from typing import Optional\n\
+         from app.models import InvoiceRecord\n\
+         from app.pricing import compute_discount\n\n\
+         def build_receipt(record: InvoiceRecord) -> Optional[int]:\n\
+         \x20   return record.total_cents\n",
+    )?;
+    fs::write(
+        repo.join("web/types.ts"),
+        "export interface PaymentIntent {\n\
+         \x20 intentId: string;\n\
+         \x20 customerEmail: string | null;\n\
+         }\n",
+    )?;
+    fs::write(
+        repo.join("web/format.ts"),
+        "export const formatCurrency = (cents: number, currency = 'USD'): string => `${currency} ${cents}`;\n",
+    )?;
+    fs::write(
+        repo.join("web/view.ts"),
+        "import type { PaymentIntent } from './types';\n\
+         import { formatCurrency } from './format';\n\n\
+         export function renderTotal(intent: PaymentIntent): string {\n\
+         \x20 return intent.intentId;\n\
+         }\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("app/checkout.py"),
+        "from typing import Optional\n\
+         from app.models import InvoiceRecord\n\
+         from app.pricing import compute_discount\n\n\
+         def build_receipt(record: InvoiceRecord) -> Optional[int]:\n\
+         \x20   return compute_discount(record.total_cents, 500)\n",
+    )?;
+    fs::write(
+        repo.join("web/view.ts"),
+        "import type { PaymentIntent } from './types';\n\
+         import { formatCurrency } from './format';\n\n\
+         export function renderTotal(intent: PaymentIntent): string {\n\
+         \x20 return formatCurrency(1200, 'EUR');\n\
+         }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "call helpers"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(all(feature = "lang-py", feature = "lang-ts"))]
+#[test]
+fn extracts_callee_signatures_and_referenced_type_definitions_across_files() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-callees")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_callee_fixture_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-callees", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    let invoice_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "InvoiceRecord")
+        .ok_or("expected InvoiceRecord callee definition")?;
+    assert_eq!(invoice_def.path, "app/models.py");
+    assert_eq!(invoice_def.line, 3);
+    assert!(
+        invoice_def
+            .signature
+            .contains("customer_email: Optional[str] = None"),
+        "expected nullable field in signature, got: {}",
+        invoice_def.signature
+    );
+
+    let discount_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "compute_discount")
+        .ok_or("expected compute_discount callee definition")?;
+    assert_eq!(discount_def.path, "app/pricing.py");
+    assert!(discount_def.signature.contains("amount_cents: int"));
+    assert!(discount_def.signature.contains("rate_bps: int"));
+
+    let intent_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "PaymentIntent")
+        .ok_or("expected PaymentIntent callee definition")?;
+    assert_eq!(intent_def.path, "web/types.ts");
+    assert!(
+        intent_def
+            .signature
+            .contains("customerEmail: string | null")
+    );
+
+    let format_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "formatCurrency")
+        .ok_or("expected formatCurrency callee definition")?;
+    assert_eq!(format_def.path, "web/format.ts");
+    assert!(format_def.signature.contains("currency = 'USD'"));
+
+    assert!(
+        artifact
+            .callees
+            .iter()
+            .all(|c| c.symbol != "Optional" && c.symbol != "build_receipt")
+    );
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("### Referenced Callee & Type Definitions"));
+    assert!(md.contains("InvoiceRecord"));
+    assert!(md.contains("customer_email: Optional[str] = None"));
+    assert!(md.contains("compute_discount"));
+    Ok(())
+}
+
+#[cfg(all(feature = "lang-py", feature = "lang-ts", feature = "lang-rust"))]
+#[test]
+fn flags_unresolved_local_imports_with_zero_false_positives() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-unresolved")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("app"))?;
+    fs::create_dir_all(repo.join("web"))?;
+    fs::create_dir_all(repo.join("src"))?;
+
+    fs::write(
+        repo.join("app/paginator.py"),
+        "class PageCursor:\n    page: int = 1\n",
+    )?;
+    fs::write(
+        repo.join("app/real_exports.py"),
+        "class ExportedViaStar:\n    pass\n",
+    )?;
+    fs::write(
+        repo.join("app/barrel.py"),
+        "from app.real_exports import *\n",
+    )?;
+    fs::write(
+        repo.join("web/math.ts"),
+        "export function roundCents(n: number): number { return Math.round(n); }\n",
+    )?;
+    fs::write(repo.join("web/reexport.ts"), "export * from './math';\n")?;
+    fs::write(
+        repo.join("src/billing.rs"),
+        "pub fn valid_tax(amount: i64) -> i64 { amount }\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("app/views.py"),
+        "from app.paginator import MissingPaginator, PageCursor\n\
+         from app.barrel import ExportedViaStar\n\n\
+         def list_items():\n\
+         \x20   return PageCursor()\n",
+    )?;
+    fs::write(
+        repo.join("web/checkout.ts"),
+        "import { missingHelper, roundCents } from './math';\n\
+         import { roundCents as starRound } from './reexport';\n\n\
+         export const total = () => roundCents(starRound(10));\n",
+    )?;
+    fs::write(
+        repo.join("src/service.rs"),
+        "use crate::billing::{missing_tax, valid_tax};\n\n\
+         pub fn charge() -> i64 { valid_tax(100) }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "add imports"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-unresolved", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    assert_eq!(
+        artifact.unresolved_imports,
+        vec![
+            UnresolvedImport {
+                source_path: "app/views.py".to_owned(),
+                symbol: "MissingPaginator".to_owned(),
+                target_path: "app/paginator.py".to_owned(),
+            },
+            UnresolvedImport {
+                source_path: "src/service.rs".to_owned(),
+                symbol: "missing_tax".to_owned(),
+                target_path: "src/billing.rs".to_owned(),
+            },
+            UnresolvedImport {
+                source_path: "web/checkout.ts".to_owned(),
+                symbol: "missingHelper".to_owned(),
+                target_path: "web/math.ts".to_owned(),
+            },
+        ]
+    );
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("### Potentially Unresolved Imports"));
+    assert!(md.contains("MissingPaginator"));
+    assert!(md.contains("app/paginator.py"));
+    Ok(())
+}
+
+#[test]
+fn budget_cap_preserves_callers_callees_and_unresolved_imports() {
+    let artifact = CodeGraphArtifact {
+        languages_loaded: vec!["python".to_owned()],
+        files: (1..=30)
+            .map(|idx| FileSymbolSummary {
+                path: format!("app/module_{idx:02}.py"),
+                language: "python".to_owned(),
+                definitions: vec![SymbolDef {
+                    name: format!("handle_request_{idx:02}"),
+                    kind: "function".to_owned(),
+                    line: 10,
+                }],
+                imports: vec![format!("app.models_{idx:02}")],
+            })
+            .collect(),
+        callers: (1..=20)
+            .map(|idx| CallerEdge {
+                symbol: "handle_request_01".to_owned(),
+                defined_in: "app/module_01.py".to_owned(),
+                caller_path: format!("app/router_{idx:02}.py"),
+                caller_line: idx * 3,
+                snippet: format!("handle_request_01(payload_{idx})"),
+            })
+            .collect(),
+        callees: (1..=20)
+            .map(|idx| CalleeDef {
+                symbol: format!("InvoiceRecord{idx:02}"),
+                path: format!("app/models_{idx:02}.py"),
+                line: 4,
+                signature: format!("class InvoiceRecord{idx:02}: email: Optional[str] = None"),
+            })
+            .collect(),
+        unresolved_imports: vec![UnresolvedImport {
+            source_path: "app/module_01.py".to_owned(),
+            symbol: "MissingPaginator".to_owned(),
+            target_path: "app/paginator.py".to_owned(),
+        }],
+    };
+
+    let budget = 2_000;
+    let bounded = artifact.render_markdown_bounded(Some(budget));
+    assert!(bounded.len() <= budget);
+    assert!(bounded.contains("### Changed Symbols"));
+    assert!(bounded.contains("more changed files omitted"));
+    assert!(bounded.contains("### 1-Hop Callers"));
+    assert!(bounded.contains("app/router_01.py"));
+    assert!(bounded.contains("### Referenced Callee & Type Definitions"));
+    assert!(bounded.contains("InvoiceRecord01"));
+    assert!(bounded.contains("### Potentially Unresolved Imports"));
+    assert!(bounded.contains("MissingPaginator"));
 }
