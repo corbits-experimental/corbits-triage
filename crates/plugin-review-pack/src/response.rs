@@ -1,11 +1,12 @@
 //! Structured JSON response schema and codec for [`triage_git::CodePrDomain`] analyzers.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Number;
+use serde_json::{Map, Number, Value};
 use triage_git::domain::{CodeAnchor, CodeFix, PrSeverity, PrSignalKind};
 use triage_llm::error::LlmError;
 
 const DEFAULT_CONFIDENCE_BPS: u16 = 8_000;
+const DEFAULT_RULED_OUT_RULE: &str = "ruled-out";
 const MAX_CONFIDENCE_BPS: u16 = 10_000;
 
 /// Strongly typed finding decoded from a structured LLM analyzer JSON response.
@@ -78,19 +79,8 @@ impl OneOrMany {
 #[derive(Deserialize)]
 struct RawResponse {
     findings: Vec<RawFinding>,
-    ruled_out: Option<Vec<RawRuledOut>>,
+    ruled_out: Option<Value>,
     notes: Option<OneOrMany>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawRuledOut {
-    Reason(String),
-    Full {
-        rule: String,
-        anchor: Option<RawAnchor>,
-        reason: Option<String>,
-    },
 }
 
 #[derive(Deserialize)]
@@ -158,32 +148,63 @@ pub fn decode_analyzer_response(raw: &str) -> Result<StructuredAnalyzerResponse,
         .into_iter()
         .map(convert_finding)
         .collect::<Result<Vec<_>, _>>()?;
-    let ruled_out = wire
-        .ruled_out
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| match item {
-            RawRuledOut::Reason(reason) => Ok(StructuredRuledOut {
-                rule: "ruled-out".to_owned(),
-                anchor: None,
-                reason,
-            }),
-            RawRuledOut::Full {
-                rule,
-                anchor,
-                reason,
-            } => Ok(StructuredRuledOut {
-                rule,
-                anchor: anchor.as_ref().map(convert_anchor).transpose()?,
-                reason: reason.unwrap_or_default(),
-            }),
-        })
-        .collect::<Result<Vec<_>, LlmError>>()?;
+    let ruled_out = wire.ruled_out.map_or_else(Vec::new, convert_ruled_out);
     Ok(StructuredAnalyzerResponse {
         findings,
         ruled_out,
         notes: wire.notes.map_or_else(Vec::new, OneOrMany::into_vec),
     })
+}
+
+fn convert_ruled_out(value: Value) -> Vec<StructuredRuledOut> {
+    match value {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(convert_ruled_out_item)
+            .collect(),
+        other => convert_ruled_out_item(other).into_iter().collect(),
+    }
+}
+
+fn convert_ruled_out_item(value: Value) -> Option<StructuredRuledOut> {
+    match value {
+        Value::String(reason) => {
+            let trimmed = reason.trim();
+            (!trimmed.is_empty()).then(|| StructuredRuledOut {
+                rule: DEFAULT_RULED_OUT_RULE.to_owned(),
+                anchor: None,
+                reason: trimmed.to_owned(),
+            })
+        }
+        Value::Object(mut map) => {
+            let explicit_rule = take_non_empty_str(&mut map, "rule");
+            let anchor = map
+                .remove("anchor")
+                .and_then(|v| serde_json::from_value::<RawAnchor>(v).ok())
+                .and_then(|raw| convert_anchor(&raw).ok());
+            let reason = take_non_empty_str(&mut map, "reason")
+                .or_else(|| take_non_empty_str(&mut map, "summary"))
+                .or_else(|| take_non_empty_str(&mut map, "title"))
+                .unwrap_or_default();
+            if explicit_rule.is_none() && anchor.is_none() && reason.is_empty() {
+                return None;
+            }
+            Some(StructuredRuledOut {
+                rule: explicit_rule.unwrap_or_else(|| DEFAULT_RULED_OUT_RULE.to_owned()),
+                anchor,
+                reason,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn take_non_empty_str(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+    let Value::String(raw) = map.remove(key)? else {
+        return None;
+    };
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn parse_signal_kind(raw: Option<&str>) -> Option<PrSignalKind> {
@@ -533,6 +554,63 @@ mod tests {
                 r#"{"findings":[{"rule":"r","title":"t","summary":"s","severity":"low","anchor":{"path":"  ./  ","start_line":1}}]}"#,
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_analyzer_response_tolerates_flexible_and_malformed_ruled_out_entries() -> TestResult {
+        let raw = r#"{
+            "findings": [
+                {
+                    "kind": "churn_bloat",
+                    "rule": "dead-wrapper",
+                    "title": "Single-caller pass-through wrapper",
+                    "summary": "Wrapper only forwards arguments once.",
+                    "severity": "medium",
+                    "anchor": {"path": "src/lib.rs", "start_line": 12}
+                }
+            ],
+            "ruled_out": [
+                {
+                    "anchor": {"path": "src/helper.rs", "start_line": 8},
+                    "reason": "Helper is shared across three handlers."
+                },
+                {
+                    "anchor": "src/adapter.rs:42",
+                    "summary": "Adapter isolates third-party trait bounds."
+                },
+                {
+                    "title": "Explicit error enum",
+                    "anchor": {"path": "src/error.rs", "start_line": 0}
+                },
+                {"unexpected": 123},
+                42,
+                null
+            ]
+        }"#;
+
+        let decoded = decode_analyzer_response(raw)?;
+        assert_eq!(decoded.findings.len(), 1);
+        assert_eq!(
+            decoded.ruled_out,
+            vec![
+                StructuredRuledOut {
+                    rule: DEFAULT_RULED_OUT_RULE.to_owned(),
+                    anchor: Some(CodeAnchor::single_line("src/helper.rs", 8)),
+                    reason: "Helper is shared across three handlers.".to_owned(),
+                },
+                StructuredRuledOut {
+                    rule: DEFAULT_RULED_OUT_RULE.to_owned(),
+                    anchor: None,
+                    reason: "Adapter isolates third-party trait bounds.".to_owned(),
+                },
+                StructuredRuledOut {
+                    rule: DEFAULT_RULED_OUT_RULE.to_owned(),
+                    anchor: None,
+                    reason: "Explicit error enum".to_owned(),
+                },
+            ]
         );
         Ok(())
     }
