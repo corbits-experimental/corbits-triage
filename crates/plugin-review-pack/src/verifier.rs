@@ -41,16 +41,16 @@ pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 const MAX_PEER_RULED_OUT_ENTRIES: usize = 12;
 const MAX_PEER_RULED_OUT_REASON_CHARS: usize = 320;
 
-const VERIFIER_DISMISSAL_CRITERIA: &str = "\
-Dismiss a finding when concrete evidence:
-- disproves the claim via surrounding guards, types, schemas, control flow, diff history, linked specs, or runtime output;
-- proves the code path is unreachable, the trigger is impossible, or the claim is speculative noise;
-- shows it duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines across lenses or kinds (keep the single strongest copy with the highest severity and most precise anchor and evidence, and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\"); or
-- shows it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate or a minor style nitpick whose fix adds more complexity than real-world risk.";
+const VERIFIER_DISMISSAL_GATES: &str = "\
+Dismiss a finding ONLY when concrete evidence proves one of these four gates:
+1. Surrounding guards, types, schemas, control flow, diff history, linked specs, or runtime output disprove the claim.
+2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible.
+3. It is speculative noise, a cosmetic nitpick, a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
+4. It duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines across lenses or kinds (keep the single strongest copy with the highest severity and most precise anchor and evidence, and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
 
-const VERIFIER_KEEP_BAR: &str = "\
-Keep a finding ONLY when concrete code, runtime, diff, or linked-spec evidence proves a real issue whose real-world impact justifies the fix complexity, evaluated by `kind`:
-- `defect`: a reachable execution path with a concrete, realistic failure mode on disk.
+const VERIFIER_KINDS_GUIDE: &str = "\
+Verify each candidate against concrete code, runtime, diff, or linked-spec evidence according to its `kind`:
+- `defect`: a reachable execution path with a concrete failure mode on disk.
 - `intent_drift`: a concrete contradiction against stated pull request claims, linked specs, or explicit invariants (does not require a runtime crash).
 - `product_risk`: a real user-facing, default, migration, boundary, or operational hazard verified on disk (does not require a runtime crash).
 - `churn_bloat`: concrete dead code, repository duplication, test-only hooks, unrequested scaffolding, or maintenance drag verified on disk (does not require a runtime crash).";
@@ -204,8 +204,8 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
         "### Skeptic Verifier Task\n\
          You are now acting as the Triage Skeptic Verifier.\n\
          Verify every candidate finding below against {sources}.\n\
-         {VERIFIER_KEEP_BAR}\n\
-         {VERIFIER_DISMISSAL_CRITERIA}\n\
+         {VERIFIER_KINDS_GUIDE}\n\
+         {VERIFIER_DISMISSAL_GATES}\n\
          Apply these six verification rules:\n\
          - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
          - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
