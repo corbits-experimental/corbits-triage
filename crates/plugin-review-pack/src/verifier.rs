@@ -46,8 +46,10 @@ Evaluate each finding according to its `kind`:
 - `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
 - `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
 - `defect`: verify against a reachable execution path and concrete failure mode on disk.
-Apply these four verification rules:
+Apply these six verification rules:
 - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff; dismiss if base code already behaved identically.
+- Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation — read the full enclosing function in the diff or excerpt (especially lines immediately before the cited range) to check whether an earlier lock check, early return, or cleanup call already prevents the claimed failure.
+- Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.
 - Sibling `*.test.*` check: before keeping a behavioral `defect`, check sibling `*.test.*` files in the diff or context; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
 - Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — verify against the actual startup/auth code in the diff and excerpts whether existing installs or invariance claims are actually affected.
 - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
@@ -68,8 +70,10 @@ Evaluate each finding according to its `kind`:
 - `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
 - `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
 - `defect`: verify against a reachable execution path and concrete failure mode on disk.
-Apply these four verification rules:
+Apply these six verification rules:
 - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff (or `git show <base>:<path>`); dismiss if base code already behaved identically.
+- Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation — read the full enclosing function in the excerpt or repo (especially lines immediately before the cited range) to check whether an earlier lock check, early return, or cleanup call already prevents the claimed failure.
+- Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.
 - Sibling `*.test.*` check: before keeping a behavioral `defect`, inspect sibling `*.test.*` files via `shell` (tests may be omitted on large diffs); dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
 - Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — trace the real startup/auth code on disk to verify whether existing installs or invariance claims are actually affected.
 - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
@@ -232,6 +236,19 @@ fn truncate_peer_reason(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn normalize_peer_path(path: &str) -> &str {
+    let mut trimmed = path.trim();
+    loop {
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            trimmed = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            trimmed = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
 fn append_peer_ruled_out_section(
     out: &mut String,
     candidates: &[(usize, &Finding<CodePrDomain>)],
@@ -239,7 +256,12 @@ fn append_peer_ruled_out_section(
 ) {
     let candidate_paths: BTreeSet<&str> = candidates
         .iter()
-        .filter_map(|(_, f)| f.anchor.as_ref().map(|a| a.path.as_str()))
+        .filter_map(|(_, f)| {
+            f.anchor
+                .as_ref()
+                .map(|a| normalize_peer_path(&a.path))
+                .filter(|path| !path.is_empty())
+        })
         .collect();
     if candidate_paths.is_empty() || ruled_out.is_empty() {
         return;
@@ -250,7 +272,8 @@ fn append_peer_ruled_out_section(
         let Some(anchor) = &entry.anchor else {
             continue;
         };
-        if !candidate_paths.contains(anchor.path.as_str()) {
+        let norm_path = normalize_peer_path(&anchor.path);
+        if !candidate_paths.contains(norm_path) {
             continue;
         }
         let reason = truncate_peer_reason(&entry.reason, MAX_PEER_RULED_OUT_REASON_CHARS);
@@ -258,7 +281,7 @@ fn append_peer_ruled_out_section(
             continue;
         }
         let key = (
-            anchor.path.as_str(),
+            norm_path,
             anchor.start_line,
             anchor.end_line,
             entry.rule_id.as_str(),
@@ -268,8 +291,8 @@ fn append_peer_ruled_out_section(
             continue;
         }
         lines.push(format!(
-            "- {}:{}..={} ({}): {reason}",
-            anchor.path, anchor.start_line, anchor.end_line, entry.rule_id
+            "- {norm_path}:{}..={} ({}): {reason}",
+            anchor.start_line, anchor.end_line, entry.rule_id
         ));
         if lines.len() >= MAX_PEER_RULED_OUT_ENTRIES {
             break;
@@ -693,6 +716,57 @@ mod tests {
         // Entry #12..=#14 must be dropped by the 12-entry cap (1 long entry + entries #1..=#11 = 12).
         assert!(out.contains("verified safe path #11"));
         assert!(!out.contains("verified safe path #12"));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_ruled_out_section_normalizes_leading_prefixes_and_whitespace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use triage_git::domain::{PrFindingExt, PrSeverity, PrSignalKind};
+        use triage_proto::keys::RuleId;
+
+        let rule = RuleId::parse("triage.review.logic/guard-check")?;
+        let finding = Finding {
+            rule_id: rule.clone(),
+            fingerprint: Fingerprint::derive(&rule, "foo/bar.ts", "12"),
+            title: "Guard check".to_owned(),
+            summary: "Claims missing guard".to_owned(),
+            anchor: Some(CodeAnchor::single_line("foo/bar.ts", 12)),
+            confidence_bps: 8_500,
+            ext: PrFindingExt {
+                kind: PrSignalKind::Defect,
+                severity: PrSeverity::Medium,
+                evidence: String::new(),
+                fixes: Vec::new(),
+            },
+        };
+        let candidates = vec![(1usize, &finding)];
+        let peer_rule = RuleId::parse("triage.review.contracts/earlier-guard")?;
+        let ruled_out = vec![
+            RuledOut {
+                rule_id: peer_rule.clone(),
+                anchor: Some(CodeAnchor::single_line("  ./foo/bar.ts  ", 10)),
+                reason: "Earlier lock check at line 10 prevents race".to_owned(),
+            },
+            // Same normalized path with leading `/` should dedup against `./foo/bar.ts`.
+            RuledOut {
+                rule_id: peer_rule,
+                anchor: Some(CodeAnchor::single_line("/foo/bar.ts", 10)),
+                reason: "Earlier lock check at line 10 prevents race".to_owned(),
+            },
+        ];
+
+        let mut out = String::new();
+        append_peer_ruled_out_section(&mut out, &candidates, &ruled_out);
+
+        let bullets: Vec<&str> = out.lines().filter(|line| line.starts_with("- ")).collect();
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(
+            bullets.first().copied(),
+            Some(
+                "- foo/bar.ts:10..=10 (triage.review.contracts/earlier-guard): Earlier lock check at line 10 prevents race"
+            )
+        );
         Ok(())
     }
 }
