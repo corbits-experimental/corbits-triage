@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugin_dep_delta::{
-    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaPluginPack, PLUGIN_ID, RuntimePin,
-    extract_dep_deltas, extract_runtime_pins,
+    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaGatherer, DepDeltaPluginPack, PLUGIN_ID,
+    RuntimePin, extract_dep_deltas, extract_runtime_pins,
 };
 use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
@@ -765,5 +765,134 @@ fn gather_emits_runtime_section_even_without_dependency_diff_changes() -> TestRe
     assert!(sec.body.contains("### Runtime & Toolchain Versions"));
     assert!(sec.body.contains("- python: 3.13.1 (from .python-version"));
     assert!(!sec.body.contains("| Ecosystem |"));
+    Ok(())
+}
+
+#[test]
+fn gather_reads_runtime_files_from_head_ref_git_blob_ignoring_working_tree_and_symlinks()
+-> TestResult {
+    let tmp = TempDir::new("plugin-dep-delta-git-blob")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.12.0\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join(".python-version"), "3.13.2\n")?;
+    fs::write(repo.join("app.py"), "x = 2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "head"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Replace working-tree `.python-version` with a symlink to an external secret file
+    // and add an uncommitted `.node-version` file that does not exist at `head_sha`.
+    let secret_dir = TempDir::new("plugin-dep-delta-secret")?;
+    let secret_file = secret_dir.path().join("outside-secret");
+    fs::write(&secret_file, "9.9.9-secret\n")?;
+    fs::remove_file(repo.join(".python-version"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret_file, repo.join(".python-version"))?;
+    #[cfg(not(unix))]
+    fs::write(repo.join(".python-version"), "9.9.9-secret\n")?;
+    fs::write(repo.join(".node-version"), "99.0.0\n")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let pack = DepDeltaPluginPack::new().with_probe_host_runtimes(false);
+    assert!(!pack.probe_host_runtimes());
+    engine.register_pack(pack)?;
+    engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    engine.handle_trigger(
+        make_trigger("run-blob", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing DepDeltaArtifact")?;
+
+    assert_eq!(
+        artifact.runtimes,
+        vec![RuntimePin {
+            ecosystem: "python".to_owned(),
+            version: "3.13.2".to_owned(),
+            source: ".python-version".to_owned(),
+            host_version: None,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_input_hash_reflects_committed_runtime_files_and_probe_flag() -> TestResult {
+    use triage_proto::stages::GatherPlugin as _;
+
+    let tmp = TempDir::new("plugin-dep-delta-cache-hash")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.12.0\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join(".python-version"), "3.13.2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "bump python"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let make_meta = |head: &str| -> Result<RunMeta<CodePrDomain>, KeyError> {
+        Ok(RunMeta {
+            run_id: RunId::parse("run-hash")?,
+            subject: SubjectKey::parse("github:acme/deps#7")?,
+            revision: RevisionKey::parse(head)?,
+            policy: Policy::<CodePrDomain>::new(GateMode::Active).snapshot(),
+            review: PrReviewContext {
+                repo_root: repo.to_path_buf(),
+                base_ref: base_sha.clone(),
+                head_ref: head.to_owned(),
+                pr_title: "Check hash".to_owned(),
+                pr_body: String::new(),
+                linked_docs: Vec::new(),
+                changed_paths_override: None,
+                review_round: 1,
+            },
+        })
+    };
+
+    let no_probe = DepDeltaGatherer::new()?.with_probe_host_runtimes(false);
+    let with_probe = DepDeltaGatherer::new()?.with_probe_host_runtimes(true);
+    let hash_base = no_probe
+        .cache_input_hash(&make_meta(&base_sha)?)
+        .ok_or("missing base hash")?;
+    let hash_head = no_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing head hash")?;
+    let hash_head_probed = with_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing probed head hash")?;
+
+    assert_ne!(hash_base, hash_head);
+    assert_ne!(hash_head, hash_head_probed);
+
+    // Dirty working-tree edits must not perturb the committed revision cache hash.
+    fs::write(repo.join(".python-version"), "9.9.9-dirty\n")?;
+    let hash_head_after_dirty = no_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing head hash after dirty edit")?;
+    assert_eq!(hash_head, hash_head_after_dirty);
     Ok(())
 }

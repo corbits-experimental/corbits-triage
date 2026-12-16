@@ -11,7 +11,9 @@ use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
 use triage_git::diff::{DiffFile, DiffLineKind, ParsedDiff};
 #[cfg(feature = "native")]
-use triage_git::git::{GitError, git_diff_bounded_paths, git_resolve_diff_base, git_rev_parse};
+use triage_git::git::{
+    GitError, git_diff_bounded_paths, git_resolve_diff_base, git_rev_parse, git_show_bounded,
+};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
@@ -27,7 +29,9 @@ pub const PLUGIN_ID: &str = "triage.dep_delta";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "native")]
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v3";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v4";
+#[cfg(feature = "native")]
+const HOST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(feature = "native")]
 const MANIFEST_PATHSPECS: &[&str] = &[
     "*package.json",
@@ -41,7 +45,7 @@ const MANIFEST_PATHSPECS: &[&str] = &[
 #[cfg(feature = "native")]
 const MAX_PROBE_OUTPUT_BYTES: u64 = 4096;
 #[cfg(feature = "native")]
-const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
+const MAX_RUNTIME_FILE_BYTES: usize = 1024 * 1024;
 const NPM_IGNORED: &str = "author description engines license main module name node npm packageManager pnpm private type types version yarn";
 const ROOT_RUNTIME_FILES: &[&str] = &[
     ".python-version",
@@ -181,10 +185,11 @@ pub struct DepDeltaGatherer {
     plugin_id: PluginId,
     version: PluginVersion,
     max_changes: Option<usize>,
+    probe_host_runtimes: bool,
 }
 
 impl DepDeltaGatherer {
-    /// Creates a validated [`DepDeltaGatherer`] with unlimited defaults.
+    /// Creates a validated [`DepDeltaGatherer`] with unlimited defaults and host runtime probing enabled.
     ///
     /// # Errors
     /// Returns [`KeyError`] if the static plugin identifier or package version is invalid.
@@ -193,6 +198,7 @@ impl DepDeltaGatherer {
             plugin_id: PluginId::parse(PLUGIN_ID)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
             max_changes: None,
+            probe_host_runtimes: true,
         })
     }
 
@@ -205,6 +211,18 @@ impl DepDeltaGatherer {
     #[must_use]
     pub const fn max_changes(&self) -> Option<usize> {
         self.max_changes
+    }
+
+    /// Enables or disables probing host runtime binaries for sandbox version mismatch warnings.
+    #[must_use]
+    pub const fn with_probe_host_runtimes(mut self, probe: bool) -> Self {
+        self.probe_host_runtimes = probe;
+        self
+    }
+
+    #[must_use]
+    pub const fn probe_host_runtimes(&self) -> bool {
+        self.probe_host_runtimes
     }
 
     /// Builds the [`ArtifactBatch`] for `diff` without invoking a local `git` subprocess.
@@ -264,21 +282,41 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
             let lim = self
                 .max_changes
                 .map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
-            let mut file_hashes: Vec<(&'static str, ContentHash)> = Vec::new();
-            for &filename in ROOT_RUNTIME_FILES {
-                if let Some(content) = read_root_file_bounded(&meta.review.repo_root, filename) {
-                    file_hashes.push((filename, ContentHash::from_bytes(content.as_bytes())));
-                }
-            }
+            let probe_flag = [u8::from(self.probe_host_runtimes)];
+            let loaded = load_root_runtime_files(&meta.review.repo_root, &head);
+            let file_hashes: Vec<(&'static str, ContentHash)> = loaded
+                .iter()
+                .map(|(name, content)| (*name, ContentHash::from_bytes(content.as_bytes())))
+                .collect();
+            let refs: Vec<(&str, &str)> = loaded
+                .iter()
+                .map(|(name, body)| (*name, body.as_str()))
+                .collect();
+            let probed_hosts: Vec<(String, Option<String>)> = if self.probe_host_runtimes {
+                extract_runtime_pins(&refs)
+                    .into_iter()
+                    .map(|pin| {
+                        let host = probe_host_version(&pin.ecosystem);
+                        (pin.ecosystem, host)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut parts: Vec<&[u8]> = vec![
                 CACHE_INPUT_DOMAIN,
                 diff_base.as_bytes(),
                 head.as_bytes(),
                 lim.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice),
+                &probe_flag,
             ];
             for (name, hash) in &file_hashes {
                 parts.push(name.as_bytes());
                 parts.push(hash.as_str().as_bytes());
+            }
+            for (eco, host) in &probed_hosts {
+                parts.push(eco.as_bytes());
+                parts.push(host.as_deref().unwrap_or("none").as_bytes());
             }
             Some(ContentHash::from_parts(&parts))
         }
@@ -309,7 +347,11 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
                 Err(GitError::OutputLimitExceeded { .. }) => ParsedDiff::default(),
                 Err(e) => return Err(StageError::execution("gather", e.to_string())),
             };
-            let runtimes = detect_repo_runtimes(&meta.review.repo_root);
+            let runtimes = detect_repo_runtimes(
+                &meta.review.repo_root,
+                &meta.review.head_ref,
+                self.probe_host_runtimes,
+            );
             self.gather_from_diff_with_runtimes(&parsed, runtimes)
         }
         #[cfg(not(feature = "native"))]
@@ -324,15 +366,25 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
 }
 
 /// [`PluginPack`] registering [`DepDeltaGatherer`] onto a [`TriageEngine`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepDeltaPluginPack {
     max_changes: Option<usize>,
+    probe_host_runtimes: bool,
+}
+
+impl Default for DepDeltaPluginPack {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DepDeltaPluginPack {
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_changes: None }
+        Self {
+            max_changes: None,
+            probe_host_runtimes: true,
+        }
     }
 
     #[must_use]
@@ -340,11 +392,27 @@ impl DepDeltaPluginPack {
         self.max_changes = max_changes;
         self
     }
+
+    /// Enables or disables probing host runtime binaries for sandbox version mismatch warnings.
+    #[must_use]
+    pub const fn with_probe_host_runtimes(mut self, probe: bool) -> Self {
+        self.probe_host_runtimes = probe;
+        self
+    }
+
+    #[must_use]
+    pub const fn probe_host_runtimes(&self) -> bool {
+        self.probe_host_runtimes
+    }
 }
 
 impl PluginPack<CodePrDomain> for DepDeltaPluginPack {
     fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
-        engine.add_gather_plugin(DepDeltaGatherer::new()?.with_max_changes(self.max_changes));
+        engine.add_gather_plugin(
+            DepDeltaGatherer::new()?
+                .with_max_changes(self.max_changes)
+                .with_probe_host_runtimes(self.probe_host_runtimes),
+        );
         Ok(())
     }
 }
@@ -982,44 +1050,111 @@ fn is_host_older(host_ver: &str, repo_ver: &str) -> bool {
 }
 
 #[cfg(feature = "native")]
-fn detect_repo_runtimes(repo_root: &Path) -> Vec<RuntimePin> {
-    let mut loaded: Vec<(&'static str, String)> = Vec::new();
+fn load_root_runtime_files(repo_root: &Path, head_ref: &str) -> Vec<(&'static str, String)> {
+    let mut loaded = Vec::new();
     for &filename in ROOT_RUNTIME_FILES {
-        if let Some(content) = read_root_file_bounded(repo_root, filename) {
+        if let Some(content) = read_root_file_bounded(repo_root, head_ref, filename) {
             loaded.push((filename, content));
         }
     }
+    loaded
+}
+
+#[cfg(feature = "native")]
+fn detect_repo_runtimes(
+    repo_root: &Path,
+    head_ref: &str,
+    probe_host_runtimes: bool,
+) -> Vec<RuntimePin> {
+    let loaded = load_root_runtime_files(repo_root, head_ref);
     let refs: Vec<(&str, &str)> = loaded
         .iter()
         .map(|(name, body)| (*name, body.as_str()))
         .collect();
     let mut pins = extract_runtime_pins(&refs);
-    for pin in &mut pins {
-        if let Some(host_ver) = probe_host_version(&pin.ecosystem)
-            && is_host_older(&host_ver, &pin.version)
-        {
-            pin.host_version = Some(host_ver);
+    if probe_host_runtimes {
+        for pin in &mut pins {
+            if let Some(host_ver) = probe_host_version(&pin.ecosystem)
+                && is_host_older(&host_ver, &pin.version)
+            {
+                pin.host_version = Some(host_ver);
+            }
         }
     }
     pins
 }
 
 #[cfg(feature = "native")]
-fn read_root_file_bounded(repo_root: &Path, filename: &str) -> Option<String> {
-    use std::fs::File;
+fn read_root_file_bounded(repo_root: &Path, head_ref: &str, filename: &str) -> Option<String> {
+    // Expected: missing, non-UTF-8, or oversized root runtime files degrade cleanly to None.
+    git_show_bounded(repo_root, head_ref, filename, MAX_RUNTIME_FILE_BYTES).ok()
+}
+
+#[cfg(feature = "native")]
+struct ProbeChildGuard(Option<std::process::Child>);
+
+#[cfg(feature = "native")]
+impl ProbeChildGuard {
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_with_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let child = self.0.as_mut()?;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.0 = None;
+                    return Some(status);
+                }
+                Ok(None) => {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        self.kill_and_reap();
+                        return None;
+                    };
+                    if remaining.is_zero() {
+                        self.kill_and_reap();
+                        return None;
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                }
+                Err(_) => {
+                    self.kill_and_reap();
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+impl Drop for ProbeChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+#[cfg(feature = "native")]
+fn read_capped_and_drain<R: std::io::Read>(mut reader: R, limit: u64) -> Vec<u8> {
     use std::io::Read as _;
 
-    let file = File::open(repo_root.join(filename)).ok()?;
     let mut buf = Vec::new();
-    file.take(MAX_RUNTIME_FILE_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    let _ = reader.by_ref().take(limit).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    buf
 }
 
 #[cfg(feature = "native")]
 fn probe_host_version(ecosystem: &str) -> Option<String> {
-    use std::io::Read as _;
     use std::process::{Command, Stdio};
 
     let (bin, args): (&str, &[&str]) = match ecosystem {
@@ -1031,31 +1166,31 @@ fn probe_host_version(ecosystem: &str) -> Option<String> {
         "rust" => ("rustc", &["--version"]),
         _ => return None,
     };
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    // Run in temp_dir so repo-local rust-toolchain.toml or go.mod overrides never execute or download.
+    cmd.args(args)
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut stdout_buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout
-            .take(MAX_PROBE_OUTPUT_BYTES)
-            .read_to_end(&mut stdout_buf);
+        .stderr(Stdio::piped());
+    if ecosystem == "go" {
+        cmd.env("GOTOOLCHAIN", "local");
     }
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr
-            .take(MAX_PROBE_OUTPUT_BYTES)
-            .read_to_end(&mut stderr_buf);
-    }
-    let Ok(status) = child.wait() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    if !status.success() {
+    let mut guard = ProbeChildGuard(Some(cmd.spawn().ok()?));
+    let stdout_pipe = guard.0.as_mut().and_then(|c| c.stdout.take())?;
+    let stderr_pipe = guard.0.as_mut().and_then(|c| c.stderr.take())?;
+
+    let (status, stdout_buf, stderr_buf) = std::thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(move || read_capped_and_drain(stdout_pipe, MAX_PROBE_OUTPUT_BYTES));
+        let stderr_handle =
+            scope.spawn(move || read_capped_and_drain(stderr_pipe, MAX_PROBE_OUTPUT_BYTES));
+        let status = guard.wait_with_timeout(HOST_PROBE_TIMEOUT);
+        let stdout_buf = stdout_handle.join().unwrap_or_default();
+        let stderr_buf = stderr_handle.join().unwrap_or_default();
+        (status, stdout_buf, stderr_buf)
+    });
+    if !status?.success() {
         return None;
     }
     let stdout_str = String::from_utf8_lossy(&stdout_buf);

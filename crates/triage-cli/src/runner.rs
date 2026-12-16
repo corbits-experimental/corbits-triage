@@ -569,7 +569,9 @@ fn build_engine(
         ))?
         .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
     if config.gather_packs.dep_delta {
-        engine = engine.with_pack(DepDeltaPluginPack::new())?;
+        let probe_host = matches!(config.sandbox, SandboxBackend::Seatbelt);
+        engine =
+            engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }
     if config.gather_packs.code_graph {
         engine = engine.with_pack(

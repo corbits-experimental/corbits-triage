@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use plugin_code_graph::{
     CalleeDef, CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID,
-    SymbolDef, UnresolvedImport,
+    SymbolDef,
 };
 use triage_git::CodePrDomain;
 use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
@@ -587,22 +587,16 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
             line: 1,
             signature: "export function roundCents(n: number): number".to_owned(),
         }],
-        unresolved_imports: vec![UnresolvedImport {
-            source_path: "src/tax.ts".to_owned(),
-            symbol: "missingHelper".to_owned(),
-            target_path: "src/math.ts".to_owned(),
-        }],
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
     let decoded: CodeGraphArtifact = serde_json::from_slice(&bytes)?;
     assert_eq!(decoded, artifact);
 
-    // Older v1 JSON payloads without `callees` or `unresolved_imports` still decode cleanly.
+    // Older v1 JSON payloads without `callees` still decode cleanly.
     let legacy_json = r#"{"languages_loaded":["rust"],"files":[],"callers":[]}"#;
     let legacy: CodeGraphArtifact = serde_json::from_str(legacy_json)?;
     assert_eq!(legacy.callees, Vec::<CalleeDef>::new());
-    assert_eq!(legacy.unresolved_imports, Vec::<UnresolvedImport>::new());
     Ok(())
 }
 
@@ -745,7 +739,6 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
             })
             .collect(),
         callees: Vec::new(),
-        unresolved_imports: Vec::new(),
     };
 
     let full = artifact.render_markdown();
@@ -805,7 +798,6 @@ fn large_symbol_list_cannot_starve_one_hop_callers() {
             })
             .collect(),
         callees: Vec::new(),
-        unresolved_imports: Vec::new(),
     };
 
     let full = artifact.render_markdown();
@@ -1039,61 +1031,51 @@ fn extracts_callee_signatures_and_referenced_type_definitions_across_files() -> 
     Ok(())
 }
 
-#[cfg(all(feature = "lang-py", feature = "lang-ts", feature = "lang-rust"))]
+#[cfg(feature = "lang-ts")]
 #[test]
-fn flags_unresolved_local_imports_with_zero_false_positives() -> TestResult {
-    let tmp = TempDir::new("plugin-code-graph-unresolved")?;
+fn explicitly_imported_callee_beats_fifty_method_calls_for_grep_budget() -> TestResult {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new("plugin-code-graph-tier-budget")?;
     let repo = tmp.path();
     init_repo(repo)?;
-    fs::create_dir_all(repo.join("app"))?;
-    fs::create_dir_all(repo.join("web"))?;
     fs::create_dir_all(repo.join("src"))?;
 
     fs::write(
-        repo.join("app/paginator.py"),
-        "class PageCursor:\n    page: int = 1\n",
+        repo.join("src/billing.ts"),
+        "export function zebraCharge(cents: number): number {\n  return cents;\n}\n",
     )?;
+    let mut service_src = String::from("export class MethodNoiseService {\n");
+    for idx in 0..50_usize {
+        let _ = writeln!(service_src, "  public aaaMethod{idx:02}(): void {{}}");
+    }
+    service_src.push_str("}\n");
+    fs::write(repo.join("src/service.ts"), service_src)?;
     fs::write(
-        repo.join("app/real_exports.py"),
-        "class ExportedViaStar:\n    pass\n",
-    )?;
-    fs::write(
-        repo.join("app/barrel.py"),
-        "from app.real_exports import *\n",
-    )?;
-    fs::write(
-        repo.join("web/math.ts"),
-        "export function roundCents(n: number): number { return Math.round(n); }\n",
-    )?;
-    fs::write(repo.join("web/reexport.ts"), "export * from './math';\n")?;
-    fs::write(
-        repo.join("src/billing.rs"),
-        "pub fn valid_tax(amount: i64) -> i64 { amount }\n",
+        repo.join("src/checkout.ts"),
+        "import { zebraCharge } from './billing';\n\
+         export function runCheckout(svc: any): number {\n\
+         \x20 return zebraCharge(0);\n\
+         }\n",
     )?;
     run_git(repo, &["add", "."])?;
     run_git(repo, &["commit", "-q", "-m", "base"])?;
     let base_sha = git_rev_parse(repo, "HEAD")?;
 
-    fs::write(
-        repo.join("app/views.py"),
-        "from app.paginator import MissingPaginator, PageCursor\n\
-         from app.barrel import ExportedViaStar\n\n\
-         def list_items():\n\
-         \x20   return PageCursor()\n",
-    )?;
-    fs::write(
-        repo.join("web/checkout.ts"),
-        "import { missingHelper, roundCents } from './math';\n\
-         import { roundCents as starRound } from './reexport';\n\n\
-         export const total = () => roundCents(starRound(10));\n",
-    )?;
-    fs::write(
-        repo.join("src/service.rs"),
-        "use crate::billing::{missing_tax, valid_tax};\n\n\
-         pub fn charge() -> i64 { valid_tax(100) }\n",
-    )?;
+    let mut checkout_head = String::from(
+        "import { zebraCharge } from './billing';\n\
+         export function runCheckout(svc: any): number {\n",
+    );
+    for idx in 0..50_usize {
+        let _ = writeln!(checkout_head, "  svc.aaaMethod{idx:02}();");
+    }
+    checkout_head.push_str("  return zebraCharge(500);\n}\n");
+    fs::write(repo.join("src/checkout.ts"), checkout_head)?;
     run_git(repo, &["add", "-A"])?;
-    run_git(repo, &["commit", "-q", "-m", "add imports"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "add 50 method calls and zebraCharge"],
+    )?;
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
@@ -1102,7 +1084,7 @@ fn flags_unresolved_local_imports_with_zero_false_positives() -> TestResult {
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
     engine.handle_trigger(
-        make_trigger("run-unresolved", repo, &base_sha, &head_sha)?,
+        make_trigger("run-tier-budget", repo, &base_sha, &head_sha)?,
         &policy,
     )?;
 
@@ -1112,36 +1094,84 @@ fn flags_unresolved_local_imports_with_zero_false_positives() -> TestResult {
         .clone()
         .ok_or("missing CodeGraphArtifact")?;
 
-    assert_eq!(
-        artifact.unresolved_imports,
-        vec![
-            UnresolvedImport {
-                source_path: "app/views.py".to_owned(),
-                symbol: "MissingPaginator".to_owned(),
-                target_path: "app/paginator.py".to_owned(),
-            },
-            UnresolvedImport {
-                source_path: "src/service.rs".to_owned(),
-                symbol: "missing_tax".to_owned(),
-                target_path: "src/billing.rs".to_owned(),
-            },
-            UnresolvedImport {
-                source_path: "web/checkout.ts".to_owned(),
-                symbol: "missingHelper".to_owned(),
-                target_path: "web/math.ts".to_owned(),
-            },
-        ]
-    );
+    let zebra = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "zebraCharge")
+        .ok_or("explicitly imported zebraCharge must win a slot in the 48-grep callee budget")?;
+    assert_eq!(zebra.path, "src/billing.ts");
+    assert!(zebra.signature.contains("zebraCharge(cents: number)"));
+    Ok(())
+}
 
-    let md = artifact.render_markdown();
-    assert!(md.contains("### Potentially Unresolved Imports"));
-    assert!(md.contains("MissingPaginator"));
-    assert!(md.contains("app/paginator.py"));
+#[cfg(feature = "lang-ts")]
+#[test]
+fn bracketed_route_paths_extract_hunks_and_callees_cleanly() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-bracket-path")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("app/users/[id]"))?;
+    fs::create_dir_all(repo.join("lib"))?;
+
+    fs::write(
+        repo.join("lib/users.ts"),
+        "export function loadUserProfile(userId: string): string {\n  return `user:${userId}`;\n}\n",
+    )?;
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "import { loadUserProfile } from '../../../lib/users';\n\n\
+         export function handleGet(id: string): string {\n  return id;\n}\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "import { loadUserProfile } from '../../../lib/users';\n\n\
+         export function handleGet(id: string): string {\n  return loadUserProfile(id);\n}\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "call loadUserProfile in [id] route"],
+    )?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-bracket", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    assert!(
+        artifact
+            .files
+            .iter()
+            .any(|f| f.path == "app/users/[id]/route.ts")
+    );
+    let callee = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "loadUserProfile")
+        .ok_or("expected loadUserProfile callee from bracketed [id] route hunk")?;
+    assert_eq!(callee.path, "lib/users.ts");
+    assert!(callee.signature.contains("loadUserProfile(userId: string)"));
     Ok(())
 }
 
 #[test]
-fn budget_cap_preserves_callers_callees_and_unresolved_imports() {
+fn budget_cap_preserves_callers_and_callees() {
     let artifact = CodeGraphArtifact {
         languages_loaded: vec!["python".to_owned()],
         files: (1..=30)
@@ -1173,11 +1203,6 @@ fn budget_cap_preserves_callers_callees_and_unresolved_imports() {
                 signature: format!("class InvoiceRecord{idx:02}: email: Optional[str] = None"),
             })
             .collect(),
-        unresolved_imports: vec![UnresolvedImport {
-            source_path: "app/module_01.py".to_owned(),
-            symbol: "MissingPaginator".to_owned(),
-            target_path: "app/paginator.py".to_owned(),
-        }],
     };
 
     let budget = 2_000;
@@ -1189,6 +1214,4 @@ fn budget_cap_preserves_callers_callees_and_unresolved_imports() {
     assert!(bounded.contains("app/router_01.py"));
     assert!(bounded.contains("### Referenced Callee & Type Definitions"));
     assert!(bounded.contains("InvoiceRecord01"));
-    assert!(bounded.contains("### Potentially Unresolved Imports"));
-    assert!(bounded.contains("MissingPaginator"));
 }
