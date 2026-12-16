@@ -9,10 +9,9 @@ pub mod shell;
 
 pub use agent::{
     AgentLoopConfig, AgentRunResult, AgentStep, AgentToolCall, AgentToolResult,
-    BUDGET_COUNTDOWN_PROMPT, CONVERGENCE_STEER_PROMPT, DUPLICATE_COMMAND_FEEDBACK,
-    DUPLICATE_LOOP_WRAP_UP_PROMPT, ExecutedCommand, FINAL_TURN_WRAP_UP_PROMPT,
-    PROGRESS_STEER_PROMPT, STEER_WRAP_UP_PROMPT, ShellAgentSession, decode_or_repair_json,
-    run_shell_agent_loop,
+    DUPLICATE_COMMAND_FEEDBACK, DUPLICATE_LOOP_WRAP_UP_PROMPT, ExecutedCommand,
+    FINAL_TURN_WRAP_UP_PROMPT, SOFT_STEER_PROMPT, STEER_WRAP_UP_PROMPT, ShellAgentSession,
+    decode_or_repair_json, run_shell_agent_loop, wrap_up_warning_prompt,
 };
 #[cfg(feature = "native")]
 pub use client::OpenAiCompatClient;

@@ -62,6 +62,7 @@ impl ScriptedTestClient {
         );
         let logic_payload = StructuredAnalyzerResponse {
             findings: vec![StructuredFinding {
+                kind: None,
                 rule: "test-edge-case".to_owned(),
                 title: "Verify boundary handling on modified path".to_owned(),
                 summary: "Test logic analyzer flagged the changed hunk for verification."
@@ -412,6 +413,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
         ("/outcome", "AuthorFix"),
         ("/verification_status", "verified"),
         ("/verification/status", "verified"),
+        ("/findings/0/kind", "defect"),
         ("/findings/0/rule", "triage.review.logic/test-edge-case"),
         ("/findings/0/plugin", "triage.review.logic"),
         ("/findings/0/severity", "medium"),
@@ -497,6 +499,16 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
     assert_eq!(
         v.pointer("/findings_count").and_then(Value::as_u64),
         Some(1)
+    );
+    assert_eq!(
+        v.pointer("/findings_by_kind/defect")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        v.pointer("/findings_by_kind/intent_drift")
+            .and_then(Value::as_u64),
+        Some(0)
     );
     assert_eq!(
         v.pointer("/metrics/executed_commands")

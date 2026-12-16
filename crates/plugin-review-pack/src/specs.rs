@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
-use triage_git::domain::PrSeverity;
+use triage_git::domain::{PrSeverity, PrSignalKind};
 use triage_llm::client::ReasoningEffort;
 use triage_proto::artifact::{ArtifactSpec, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
@@ -24,17 +24,17 @@ const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors c
 const INTENT_INSTRUCTIONS: &str = "\
 ### Intent, Necessity & Scope
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Verify that the implementation satisfies every stated requirement, explicit constraint, and negative or invariance claim in the pull request and linked specs (for example, claims that an existing deployment, API, or behavior is unchanged).
-2. Inspect full changed files, callers, configs, and `git log` history in the workspace when needed to confirm concrete intent gaps, broken user-facing behavior, undeclared behavioral shifts, or forced environment/config overrides that mutate shared state or defaults.
-3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral or requirement defects.
+1. Emit `kind: \"intent_drift\"` when the implementation diverges from stated requirements, explicit constraints, or negative and invariance claims in the pull request or linked specs (for example, claiming an existing deployment, API, or behavior is unchanged while forcing environment or config overrides such as single-user flags that alter shared state or defaults).
+2. Emit `kind: \"intent_drift\"` for undeclared behavioral changes or unfulfilled spec goals, and emit `kind: \"product_risk\"` when the diff introduces user-facing, UX, or operational behavior regressions.
+3. Inspect full changed files, callers, configs, and `git log` history in the workspace when needed to confirm concrete intent drift or product risk. Place minor scope or documentation remarks in `notes`.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const ARCHITECTURE_INSTRUCTIONS: &str = "\
 ### Architecture, Patterns & Ownership Boundaries
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Inspect full changed modules and sibling implementations in the workspace to verify layer boundaries, repository conventions, and single sources of truth for state or policy.
-2. Report concrete defects such as logic placed in the wrong layer, duplicated control paths, broken public exports, leaky abstractions, or resource teardown bugs.
-3. Report code changes that leave documented invariants, schemas, or module contracts stale.
+1. Inspect full changed modules, migrations, schemas, and sibling implementations in the workspace to verify layer boundaries, data migrations, and single sources of truth for state or policy.
+2. Emit `kind: \"product_risk\"` for breaking migrations, deleted or mutated tables without safe replay or backfill, boundary violations, coupling or ownership drift, broken public exports, or resource teardown bugs.
+3. Emit `kind: \"intent_drift\"` when code changes leave documented invariants, schemas, or module contracts stale.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const LOGIC_INSTRUCTIONS: &str = "\
@@ -43,7 +43,7 @@ Review changed production code line by line for concrete correctness defects:
 1. Read full changed functions and callers in the workspace to verify null, empty, zero, and boundary handling on realistic inputs from callers or external data.
 2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, and reachability.
 3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
-4. Focus strictly on concrete correctness defects in `findings`, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+4. Emit `kind: \"defect\"` for concrete correctness bugs (or `kind: \"product_risk\"` when altered defaults or overrides silently shift user-facing behavior), and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const CONTRACTS_INSTRUCTIONS: &str = "\
 ### Cross-File Contracts, State & Concurrency
@@ -51,31 +51,31 @@ Review changed code for concrete cross-file contract, state-transition, and conc
 1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
 2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
 3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.
-4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+4. Emit `kind: \"defect\"` for concrete cross-file contract or concurrency defects (or `kind: \"product_risk\"` when wire or data contract shifts break existing deployments or callers), and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const SECURITY_INSTRUCTIONS: &str = "\
 ### Systems & Security Audit
-Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities:
+Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities and auth/default shifts:
 1. Verify effective authentication, authorization, auth-mode reachability before versus after the diff, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
 2. Verify protections against SQL, command, template, and header injection, XSS, CSRF, SSRF, path traversal, and unsafe deserialization.
 3. Verify secret handling, cryptography, constant-time secret comparisons, sandbox boundaries, repo-wide lint or architecture boundary exemptions, and CI or deployment workflow safety.
-4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+4. Emit `kind: \"defect\"` for concrete security vulnerabilities and `kind: \"product_risk\"` when authentication, authorization, or security defaults silently shift for users or deployments. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const SIMPLICITY_INSTRUCTIONS: &str = "\
 ### Simplicity & Deletion Discipline
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Inspect sibling modules and existing helpers to identify parallel wrappers or reimplementations duplicating existing repository primitives or upstream library APIs.
+1. Inspect sibling modules and existing helpers to identify duplicate mechanisms or parallel wrappers reimplementing existing repository primitives or upstream library APIs.
 2. Flag speculative single-caller abstractions, unnecessary indirection layers, and compatibility shims that add complexity without a real second caller or contract requirement.
-3. Flag dead code, obsolete helpers, or superseded paths left behind instead of being deleted when a replacement path is introduced.
-4. Report only concrete simplification burdens backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+3. Flag dead exports, dead code, obsolete helpers, or superseded paths left behind instead of being deleted when a replacement path is introduced.
+4. Emit `kind: \"churn_bloat\"` for concrete duplication or deletion burdens backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const BUSYWORK_INSTRUCTIONS: &str = "\
 ### Busywork & Maintenance Drag
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Flag unrequested helper scripts, speculative configuration knobs, or feature flags that no requirement or caller asks for.
+1. Flag unrequested helper scripts, speculative configuration knobs, test-only production hooks, or feature flags that no requirement or caller asks for.
 2. Flag defensive boilerplate around impossible states already prevented by types, schemas, or upstream invariants.
 3. Flag ceremonial documentation, internal memos, redundant comments restating obvious code, and non-load-bearing test scaffolding that does not protect real behavior.
-4. Report only concrete maintenance drag backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+4. Emit `kind: \"churn_bloat\"` for concrete agent busywork or maintenance drag backed by exact code evidence, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 /// Declarative specification parameterizing a [`crate::ShellAgentAnalyzer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +99,17 @@ impl AnalyzerSpec {
         } else {
             (ReasoningEffort::Medium, None)
         }
+    }
+}
+
+/// Returns the default [`PrSignalKind`] used when a lens omits `"kind"` in its JSON output.
+#[must_use]
+pub fn default_signal_kind_for_plugin(plugin_id: &str) -> PrSignalKind {
+    match plugin_id {
+        PLUGIN_ID_INTENT => PrSignalKind::IntentDrift,
+        PLUGIN_ID_ARCHITECTURE => PrSignalKind::ProductRisk,
+        PLUGIN_ID_SIMPLICITY | PLUGIN_ID_BUSYWORK => PrSignalKind::ChurnBloat,
+        _ => PrSignalKind::Defect,
     }
 }
 
@@ -195,7 +206,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: SIMPLICITY_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: Some(12),
+            max_turns: None,
             max_severity: Some(PrSeverity::Low),
         },
         AnalyzerSpec {
@@ -205,7 +216,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: BUSYWORK_INSTRUCTIONS,
             requires: vec![diff, files],
             only_when_security_paths: false,
-            max_turns: Some(10),
+            max_turns: None,
             max_severity: Some(PrSeverity::Low),
         },
     ])

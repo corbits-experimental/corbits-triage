@@ -30,11 +30,11 @@ pub use sections::{
 pub use specs::{
     AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS,
     PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, PLUGIN_ID_SIMPLICITY,
-    default_analyzer_specs, has_security_sensitive_paths, is_security_sensitive_path,
+    default_analyzer_specs, default_signal_kind_for_plugin, has_security_sensitive_paths,
+    is_security_sensitive_path,
 };
 pub use verifier::{
-    LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, VERIFIER_STEER_EVERY_TURNS,
-    build_verifier_evidence_pack,
+    LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, build_verifier_evidence_pack,
 };
 
 /// Semantic version reported by all analyzers in this review pack.
@@ -42,13 +42,14 @@ pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default shared base system prompt placed at the start of every analyzer's KV-cache prefix.
 pub const SYSTEM_BASE_PROMPT: &str = "\
-You are Triage, a precision pull-request code reviewer.
+You are Triage, a precision pull-request engineering triage reviewer.
+Triage prioritizes intent and spec drift (`intent_drift`), product, UX, and migration risk (`product_risk`), and churn, duplication, and agent busywork (`churn_bloat`) ahead of code defects (`defect`).
 The full repository and git history are checked out read-only in your workspace.
-Use the read-only `shell` tool freely to read full changed files beyond diff hunks, inspect callers and sibling modules, check `git log` history, and run concise read-only reproductions (`python3 -c` or the repository's native runtime) to confirm defects.
-Batch independent read-only checks into parallel shell calls, stop exploring once your evidence converges to confirm or rule out defects, and return your final JSON immediately.
+Use the read-only `shell` tool freely to read full changed files beyond diff hunks, inspect callers and sibling modules, check `git log` history, and run concise read-only reproductions (`python3 -c` or the repository's native runtime) to confirm findings.
+Batch independent read-only checks into parallel shell calls, stop exploring once your evidence converges, and return your final JSON immediately.
 Return one valid JSON object matching this exact schema:
-{\"findings\":[{\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code or diff quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":null,\"reason\":\"<why dismissed>\"}],\"notes\":[]}
-Report findings backed by exact code or runtime evidence with a concrete failure mode, violated requirement, or concrete maintenance burden, and return an empty `findings` array when every checked path is sound.";
+{\"findings\":[{\"kind\":\"intent_drift|product_risk|churn_bloat|defect\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":null,\"reason\":\"<why dismissed>\"}],\"notes\":[]}
+Report findings backed by exact code, diff, runtime, or spec evidence with concrete human or system impact, and return an empty `findings` array when every checked path is sound.";
 
 /// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,11 +247,13 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             }
             match self.verifier_max_turns {
                 VerifierMaxTurns::Inherit => {}
-                VerifierMaxTurns::Bounded(limit) => vcfg.max_turns = Some(limit),
-                VerifierMaxTurns::Unlimited => vcfg.max_turns = None,
+                VerifierMaxTurns::Bounded(limit) => {
+                    vcfg = vcfg.with_turn_budget(Some(limit), None, None);
+                }
+                VerifierMaxTurns::Unlimited => {
+                    vcfg = vcfg.with_turn_budget(None, None, None);
+                }
             }
-            vcfg.progressive_steering = false;
-            vcfg.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
             vcfg.reasoning_effort = effort;
             vcfg.routine_reasoning_effort = routine;
             let mut backend =

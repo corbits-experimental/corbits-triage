@@ -16,32 +16,14 @@ use crate::client::{
 use crate::error::LlmError;
 use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
 
-/// Trailing user budget notice appended once when two tool turns remain.
-pub const BUDGET_COUNTDOWN_PROMPT: &str = "Budget update: 2 tool turns remain. Run any final targeted check now, then prepare your final JSON response.";
-/// Trailing user convergence steer appended three-quarters through a bounded run (`limit >= 16`).
-pub const CONVERGENCE_STEER_PROMPT: &str = "Convergence check: finish verifying open hypotheses and prepare your final structured JSON response.";
-/// Tool feedback returned when the model repeats a previously executed shell command.
-pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
-/// Trailing user wrap-up prompt appended after consecutive all-duplicate tool turns.
-pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
-/// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
-pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
-/// Trailing user mid-run steer appended halfway through a bounded run (`limit >= 16`).
-pub const PROGRESS_STEER_PROMPT: &str = "Progress check: cover remaining unexamined changed files and clusters, follow cross-file callers, and move on rather than looping on one file. If you have already audited all relevant changed files and callers, stop exploring and return your final JSON now.";
-/// Trailing user wrap-up nudge appended when [`AgentLoopConfig::steer_every_turns`] fires.
-pub const STEER_WRAP_UP_PROMPT: &str =
-    "Wrap up your investigation and return the final structured JSON now.";
-
-const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
-const PROGRESSIVE_STEER_MIN_TURNS: usize = 16;
-
 /// Configuration for [`run_shell_agent_loop`] and [`decode_or_repair_json`].
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
     pub model: String,
     pub max_turns: Option<usize>,
+    pub soft_steer_turn: Option<usize>,
+    pub wrap_up_turn: Option<usize>,
     pub max_tool_calls_per_turn: Option<usize>,
-    pub progressive_steering: bool,
     pub steer_every_turns: Option<usize>,
     pub temperature_milli: u16,
     pub max_output_tokens: Option<u32>,
@@ -59,8 +41,9 @@ impl AgentLoopConfig {
         Self {
             model: model.into(),
             max_turns: None,
+            soft_steer_turn: None,
+            wrap_up_turn: None,
             max_tool_calls_per_turn: None,
-            progressive_steering: true,
             steer_every_turns: Some(25),
             temperature_milli: 0,
             max_output_tokens: None,
@@ -89,13 +72,6 @@ impl AgentLoopConfig {
         self
     }
 
-    /// Enables or disables progressive analyzer steering prompts on long bounded runs.
-    #[must_use]
-    pub const fn with_progressive_steering(mut self, enabled: bool) -> Self {
-        self.progressive_steering = enabled;
-        self
-    }
-
     /// Overrides the primary [`ReasoningEffort`] hint.
     #[must_use]
     pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
@@ -110,6 +86,53 @@ impl AgentLoopConfig {
         self
     }
 
+    /// Overrides the completed-turn milestone where [`SOFT_STEER_PROMPT`] is appended.
+    #[must_use]
+    pub const fn with_soft_steer_turn(mut self, turn: Option<usize>) -> Self {
+        self.soft_steer_turn = turn;
+        self
+    }
+
+    /// Configures `max_turns`, `soft_steer_turn`, and `wrap_up_turn` with scaled defaults.
+    ///
+    /// When `max_turns` is `Some(limit)` and milestones are `None`:
+    /// - `soft_steer_turn` defaults to `Some(limit / 2)` for `limit >= 10` (`25` on `50`, `12` on `25`).
+    /// - `wrap_up_turn` defaults to `Some(limit - 5)` for `limit >= 10` (`45` on `50`, `20` on `25`),
+    ///   or `Some(limit - 2)` for `4..=9`.
+    #[must_use]
+    pub const fn with_turn_budget(
+        mut self,
+        max_turns: Option<usize>,
+        soft_steer: Option<usize>,
+        wrap_up: Option<usize>,
+    ) -> Self {
+        self.max_turns = max_turns;
+        if let Some(limit) = max_turns {
+            self.soft_steer_turn = match soft_steer {
+                Some(turn) => Some(turn),
+                None if limit >= 10 => Some(limit / 2),
+                None => None,
+            };
+            self.wrap_up_turn = match wrap_up {
+                Some(turn) => Some(turn),
+                None if limit >= 10 => Some(limit.saturating_sub(5)),
+                None if limit >= 4 => Some(limit.saturating_sub(2)),
+                None => None,
+            };
+        } else {
+            self.soft_steer_turn = soft_steer;
+            self.wrap_up_turn = wrap_up;
+        }
+        self
+    }
+
+    /// Overrides the completed-turn milestone where [`wrap_up_warning_prompt`] is appended.
+    #[must_use]
+    pub const fn with_wrap_up_turn(mut self, turn: Option<usize>) -> Self {
+        self.wrap_up_turn = turn;
+        self
+    }
+
     fn validate(&self) -> Result<(), LlmError> {
         if self.model.trim().is_empty() {
             return Err(LlmError::invalid_request(
@@ -118,6 +141,8 @@ impl AgentLoopConfig {
         }
         for (name, is_zero) in [
             ("max_turns", self.max_turns == Some(0)),
+            ("soft_steer_turn", self.soft_steer_turn == Some(0)),
+            ("wrap_up_turn", self.wrap_up_turn == Some(0)),
             (
                 "max_tool_calls_per_turn",
                 self.max_tool_calls_per_turn == Some(0),
@@ -223,9 +248,30 @@ pub struct ShellAgentSession {
     consecutive_dups: usize,
     prev_had_error: bool,
     steered: bool,
-    countdown_sent: bool,
     pending_turn: Option<PendingToolTurn>,
     step: AgentStep,
+}
+
+/// Tool feedback returned when the model repeats a previously executed shell command.
+pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
+/// Trailing user wrap-up prompt appended after consecutive all-duplicate tool turns.
+pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
+/// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
+pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
+/// Trailing user check-in appended once at [`AgentLoopConfig::soft_steer_turn`].
+pub const SOFT_STEER_PROMPT: &str = "Check-in: if you have finished chasing your leads and have nothing else to verify, start wrapping up and return your final JSON. If you are still investigating concrete leads, keep exploring.";
+/// Trailing user wrap-up nudge appended on unbounded runs when [`AgentLoopConfig::steer_every_turns`] fires.
+pub const STEER_WRAP_UP_PROMPT: &str =
+    "Wrap up your investigation and return the final structured JSON now.";
+
+const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
+
+/// Formats the wrap-up warning prompt appended at [`AgentLoopConfig::wrap_up_turn`].
+#[must_use]
+pub fn wrap_up_warning_prompt(remaining_turns: usize) -> String {
+    format!(
+        "You have {remaining_turns} turn(s) left. Start wrapping up your final JSON now. If there are unresolved leads you are still chasing, flag them in your notes so the human reviewer sees them."
+    )
 }
 
 impl ShellAgentSession {
@@ -249,7 +295,6 @@ impl ShellAgentSession {
             consecutive_dups: 0,
             prev_had_error: false,
             steered: false,
-            countdown_sent: false,
             pending_turn: None,
             step: AgentStep::CallLlm(first_request),
         })
@@ -449,12 +494,7 @@ impl ShellAgentSession {
         self.steered = if self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS {
             false
         } else {
-            append_next_turn_nudge(
-                &self.config,
-                self.turn,
-                &mut self.countdown_sent,
-                &mut self.messages,
-            )
+            append_next_turn_nudge(&self.config, self.turn, &mut self.messages)
         };
         self.prev_had_error = had_error;
         self.turn = next_turn;
@@ -622,7 +662,6 @@ fn add_usage(total: &mut TokenUsage, delta: TokenUsage) {
 fn append_next_turn_nudge(
     config: &AgentLoopConfig,
     completed_turn: usize,
-    countdown_sent: &mut bool,
     messages: &mut Vec<ChatMessage>,
 ) -> bool {
     let next_turn = completed_turn.saturating_add(1);
@@ -630,25 +669,23 @@ fn append_next_turn_nudge(
         if next_turn >= limit {
             return false;
         }
-        if !*countdown_sent && limit >= 4 && limit.saturating_sub(next_turn) == 2 {
-            messages.push(ChatMessage::user(BUDGET_COUNTDOWN_PROMPT));
-            *countdown_sent = true;
+        let max_nudge_turn = limit.saturating_sub(1);
+        if let Some(wrap_up) = config.wrap_up_turn
+            && completed_turn == wrap_up
+            && wrap_up < max_nudge_turn
+        {
+            let remaining = limit.saturating_sub(completed_turn);
+            messages.push(ChatMessage::user(wrap_up_warning_prompt(remaining)));
             return true;
         }
-        if config.progressive_steering && limit >= PROGRESSIVE_STEER_MIN_TURNS {
-            let prompt = if completed_turn == limit / 2 {
-                Some(PROGRESS_STEER_PROMPT)
-            } else if completed_turn == limit.saturating_mul(3) / 4 {
-                Some(CONVERGENCE_STEER_PROMPT)
-            } else {
-                None
-            };
-            if let Some(prompt) = prompt {
-                messages.push(ChatMessage::user(prompt));
-                return true;
-            }
-            return false;
+        if let Some(soft_steer) = config.soft_steer_turn
+            && completed_turn == soft_steer
+            && soft_steer < max_nudge_turn
+        {
+            messages.push(ChatMessage::user(SOFT_STEER_PROMPT));
+            return true;
         }
+        return false;
     }
     if config
         .steer_every_turns
@@ -926,9 +963,10 @@ mod tests {
 
         let config = AgentLoopConfig {
             model: "qwen2.5-coder-32b".to_owned(),
-            max_turns: Some(6),
+            max_turns: None,
+            soft_steer_turn: None,
+            wrap_up_turn: None,
             max_tool_calls_per_turn: None,
-            progressive_steering: true,
             steer_every_turns: Some(2),
             temperature_milli: 0,
             max_output_tokens: Some(1024),
@@ -1148,6 +1186,16 @@ mod tests {
             run_shell_agent_loop(&client, &isolation, "sys", "user", &bad_calls_cap),
             Err(LlmError::InvalidRequest { .. })
         ));
+
+        for bad_milestone in [
+            AgentLoopConfig::new("qwen2.5-coder").with_soft_steer_turn(Some(0)),
+            AgentLoopConfig::new("qwen2.5-coder").with_wrap_up_turn(Some(0)),
+        ] {
+            assert!(matches!(
+                run_shell_agent_loop(&client, &isolation, "sys", "user", &bad_milestone),
+                Err(LlmError::InvalidRequest { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1600,11 +1648,11 @@ mod tests {
             out(0, false),
         ]);
 
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
             .with_reasoning_effort(Some(ReasoningEffort::Medium))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
-        config.steer_every_turns = Some(6);
-        config.max_turns = Some(9);
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(9), Some(6), None)
+            .with_wrap_up_turn(None);
 
         let result = run_shell_agent_loop(&client, &isolation, "sys", "user", &config)?;
         assert_eq!(result.turns, 9);
@@ -1709,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn countdown_notice_fires_once_at_two_tool_turns_remaining_before_final_turn() -> TestResult {
+    fn small_turn_budget_emits_wrap_up_warning_once_before_final_turn() -> TestResult {
         let shell_turn = |id: &str, cmd: &str| ChatResponse {
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -1746,11 +1794,12 @@ mod tests {
             clean_out("fn c() {}\n"),
         ]);
 
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
             .with_reasoning_effort(Some(ReasoningEffort::Medium))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
-        config.max_turns = Some(5);
-        config.steer_every_turns = None;
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(5), None, None);
+        assert_eq!(config.soft_steer_turn, None);
+        assert_eq!(config.wrap_up_turn, Some(3));
 
         let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "task", &config)?;
         assert_eq!(result.turns, 5);
@@ -1763,24 +1812,18 @@ mod tests {
         let req4 = recorded.get(3).ok_or("missing req 4")?;
         let req5 = recorded.get(4).ok_or("missing req 5")?;
 
+        let expected_wrap_up = wrap_up_warning_prompt(2);
         assert!(
-            req2.messages
+            req3.messages
                 .iter()
-                .all(|m| m.content != BUDGET_COUNTDOWN_PROMPT)
+                .all(|m| m.content != expected_wrap_up && m.content != SOFT_STEER_PROMPT)
         );
+        assert_eq!(req3.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(
-            req3.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
+            req4.messages.last().map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
         );
-        assert_eq!(req3.reasoning_effort, Some(ReasoningEffort::Medium));
-        assert_eq!(
-            req4.messages
-                .iter()
-                .filter(|m| m.content == BUDGET_COUNTDOWN_PROMPT)
-                .count(),
-            1
-        );
-        assert_eq!(req4.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req4.reasoning_effort, Some(ReasoningEffort::Medium));
         assert!(!req5.enable_shell_tool);
         assert_eq!(
             req5.messages.last().map(|m| m.content.as_str()),
@@ -2057,8 +2100,8 @@ mod tests {
             Some("call_2")
         );
         assert_eq!(
-            req2.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
+            req2.messages.last().and_then(|m| m.tool_call_id.as_deref()),
+            Some("call_2")
         );
 
         // Duplicate command resolves internally without emitting RunTools.
@@ -2101,9 +2144,8 @@ mod tests {
     }
 
     #[test]
-    fn progressive_steering_triggers_mid_run_convergence_countdown_and_final_on_25_turn_cap()
-    -> TestResult {
-        let mut responses: Vec<ChatResponse> = (1..=24)
+    fn turn_budget_25_45_50_emits_only_soft_steer_wrap_up_and_final_prompts() -> TestResult {
+        let mut responses: Vec<ChatResponse> = (1..=49)
             .map(|turn| {
                 test_chat_response(
                     "",
@@ -2121,7 +2163,7 @@ mod tests {
             Vec::new(),
             (120, 20, 100),
         ));
-        let outputs: Vec<IsolatedOutput> = (1..=24)
+        let outputs: Vec<IsolatedOutput> = (1..=49)
             .map(|turn| IsolatedOutput {
                 exit_code: 0,
                 stdout: format!("line {turn}\n"),
@@ -2133,70 +2175,108 @@ mod tests {
 
         let client = MockLlmClient::new(responses);
         let isolation = MockIsolation::new(outputs);
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
             .with_reasoning_effort(Some(ReasoningEffort::Medium))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
-        config.max_turns = Some(25);
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(50), None, None);
+        assert_eq!(config.soft_steer_turn, Some(25));
+        assert_eq!(config.wrap_up_turn, Some(45));
 
         let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "task", &config)?;
-        assert_eq!(result.turns, 25);
-        assert_eq!(result.commands.len(), 24);
+        assert_eq!(result.turns, 50);
+        assert_eq!(result.commands.len(), 49);
 
         let recorded = client.recorded_requests();
-        assert_eq!(recorded.len(), 25);
+        assert_eq!(recorded.len(), 50);
 
-        // Turn 13 (index 12, after completed_turn 12 == 25 / 2): mid-run progress steer.
-        let req13 = recorded.get(12).ok_or("missing turn 13")?;
-        assert!(req13.enable_shell_tool);
-        assert_eq!(req13.reasoning_effort, Some(ReasoningEffort::Medium));
+        // Turn 26 (index 25, after completed_turn 25): non-pushy soft check-in.
+        let req26 = recorded.get(25).ok_or("missing turn 26")?;
+        assert!(req26.enable_shell_tool);
+        assert_eq!(req26.reasoning_effort, Some(ReasoningEffort::Medium));
         assert_eq!(
-            req13.messages.last().map(|m| m.content.as_str()),
-            Some(PROGRESS_STEER_PROMPT)
+            req26.messages.last().map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
         );
 
-        // Routine turn 14 stays at routine effort without a steer message.
-        let req14 = recorded.get(13).ok_or("missing turn 14")?;
-        assert_eq!(req14.reasoning_effort, Some(ReasoningEffort::Low));
+        // Routine turn 27 stays at routine effort without extra nudges.
+        let req27 = recorded.get(26).ok_or("missing turn 27")?;
+        assert_eq!(req27.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req27.messages.last().map(|m| m.role), Some(ChatRole::Tool));
 
-        // Turn 19 (index 18, after completed_turn 18 == (25 * 3) / 4): convergence steer.
-        let req19 = recorded.get(18).ok_or("missing turn 19")?;
-        assert!(req19.enable_shell_tool);
-        assert_eq!(req19.reasoning_effort, Some(ReasoningEffort::Medium));
+        // Turn 46 (index 45, after completed_turn 45): 5-turn wrap-up warning.
+        let req46 = recorded.get(45).ok_or("missing turn 46")?;
+        let expected_wrap_up = wrap_up_warning_prompt(5);
+        assert!(req46.enable_shell_tool);
+        assert_eq!(req46.reasoning_effort, Some(ReasoningEffort::Medium));
         assert_eq!(
-            req19.messages.last().map(|m| m.content.as_str()),
-            Some(CONVERGENCE_STEER_PROMPT)
+            req46.messages.last().map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
         );
 
-        // Turn 23 (index 22, 25 - 23 == 2): countdown notice.
-        let req23 = recorded.get(22).ok_or("missing turn 23")?;
-        assert!(req23.enable_shell_tool);
-        assert_eq!(req23.reasoning_effort, Some(ReasoningEffort::Medium));
+        // Turn 50 (index 49): final wrap-up with shell disabled.
+        let req50 = recorded.get(49).ok_or("missing turn 50")?;
+        assert!(!req50.enable_shell_tool);
+        assert_eq!(req50.reasoning_effort, Some(ReasoningEffort::Medium));
         assert_eq!(
-            req23.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
-        );
-
-        // Turn 25 (index 24): final wrap-up with shell disabled.
-        let req25 = recorded.get(24).ok_or("missing turn 25")?;
-        assert!(!req25.enable_shell_tool);
-        assert_eq!(req25.reasoning_effort, Some(ReasoningEffort::Medium));
-        assert_eq!(
-            req25.messages.last().map(|m| m.content.as_str()),
+            req50.messages.last().map(|m| m.content.as_str()),
             Some(FINAL_TURN_WRAP_UP_PROMPT)
         );
-        assert!(
-            req25
-                .messages
-                .iter()
-                .all(|m| m.content != STEER_WRAP_UP_PROMPT)
+
+        // Exactly 4 user messages total across 50 turns: initial task + 25 + 45 + 50.
+        let user_messages: Vec<&str> = req50
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            user_messages,
+            vec![
+                "task",
+                SOFT_STEER_PROMPT,
+                expected_wrap_up.as_str(),
+                FINAL_TURN_WRAP_UP_PROMPT,
+            ]
         );
         Ok(())
     }
 
     #[test]
-    fn disabled_progressive_steering_on_12_turn_cap_emits_wrap_up_steer_after_turn_6() -> TestResult
-    {
-        let mut responses: Vec<ChatResponse> = (1..=11)
+    fn turn_budget_scales_for_large_verifier_and_small_limits() -> TestResult {
+        let large = AgentLoopConfig::new("m").with_turn_budget(Some(100), None, None);
+        assert_eq!(
+            (large.max_turns, large.soft_steer_turn, large.wrap_up_turn),
+            (Some(100), Some(50), Some(95))
+        );
+
+        let custom = AgentLoopConfig::new("m").with_turn_budget(Some(100), Some(40), Some(90));
+        assert_eq!(
+            (
+                custom.max_turns,
+                custom.soft_steer_turn,
+                custom.wrap_up_turn
+            ),
+            (Some(100), Some(40), Some(90))
+        );
+
+        let verifier = AgentLoopConfig::new("m").with_turn_budget(Some(25), None, None);
+        assert_eq!(
+            (
+                verifier.max_turns,
+                verifier.soft_steer_turn,
+                verifier.wrap_up_turn
+            ),
+            (Some(25), Some(12), Some(20))
+        );
+
+        let tiny = AgentLoopConfig::new("m").with_turn_budget(Some(3), None, None);
+        assert_eq!(
+            (tiny.max_turns, tiny.soft_steer_turn, tiny.wrap_up_turn),
+            (Some(3), None, None)
+        );
+
+        // Run a 25-turn verifier loop and verify 12 / 20 / 25 milestones fire accurately.
+        let mut responses: Vec<ChatResponse> = (1..=24)
             .map(|turn| {
                 test_chat_response(
                     "",
@@ -2214,7 +2294,7 @@ mod tests {
             Vec::new(),
             (120, 20, 100),
         ));
-        let outputs: Vec<IsolatedOutput> = (1..=11)
+        let outputs: Vec<IsolatedOutput> = (1..=24)
             .map(|turn| IsolatedOutput {
                 exit_code: 0,
                 stdout: format!("line {turn}\n"),
@@ -2226,41 +2306,33 @@ mod tests {
 
         let client = MockLlmClient::new(responses);
         let isolation = MockIsolation::new(outputs);
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
-            .with_progressive_steering(false)
-            .with_reasoning_effort(Some(ReasoningEffort::High))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Medium));
-        config.max_turns = Some(12);
-        config.steer_every_turns = Some(6);
-
-        let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "verify", &config)?;
-        assert_eq!(result.turns, 12);
+        let result =
+            run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "verify", &verifier)?;
+        assert_eq!(result.turns, 25);
 
         let recorded = client.recorded_requests();
-        assert_eq!(recorded.len(), 12);
-
-        // Turn 7 (index 6, after completed_turn 6) emits STEER_WRAP_UP_PROMPT, never analyzer steering.
-        let req7 = recorded.get(6).ok_or("missing turn 7")?;
         assert_eq!(
-            req7.messages.last().map(|m| m.content.as_str()),
-            Some(STEER_WRAP_UP_PROMPT)
+            recorded
+                .get(12)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
         );
-        assert_eq!(req7.reasoning_effort, Some(ReasoningEffort::High));
-
-        let req10 = recorded.get(9).ok_or("missing turn 10")?;
+        let expected_wrap_up = wrap_up_warning_prompt(5);
         assert_eq!(
-            req10.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
+            recorded
+                .get(20)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
         );
-
-        let req12 = recorded.get(11).ok_or("missing turn 12")?;
         assert_eq!(
-            req12.messages.last().map(|m| m.content.as_str()),
+            recorded
+                .get(24)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
             Some(FINAL_TURN_WRAP_UP_PROMPT)
         );
-        assert!(req12.messages.iter().all(|m| {
-            m.content != PROGRESS_STEER_PROMPT && m.content != CONVERGENCE_STEER_PROMPT
-        }));
         Ok(())
     }
 }

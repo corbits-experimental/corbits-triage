@@ -11,7 +11,7 @@ use triage_git::diff::parse_unified_diff;
 use triage_git::domain::{
     ChatMentionEvent, CiConclusion, CodeAnchor, CodeFix, CronTickEvent, PrBlockingPolicy,
     PrDeliveryMode, PrEvent, PrFindingExt, PrOutboundAction, PrOutcome, PrPolicyExt,
-    PrReviewContext, PrSeverity, PrTrigger, PrWorkflowRequest, ReviewCommentEvent,
+    PrReviewContext, PrSeverity, PrSignalKind, PrTrigger, PrWorkflowRequest, ReviewCommentEvent,
 };
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextScope,
@@ -329,6 +329,7 @@ fn make_finding(
         anchor,
         confidence_bps: 9_000,
         ext: PrFindingExt {
+            kind: PrSignalKind::Defect,
             severity,
             evidence: format!("evidence:{title}"),
             fixes: vec![CodeFix {

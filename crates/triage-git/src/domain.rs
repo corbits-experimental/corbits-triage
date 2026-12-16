@@ -150,9 +150,48 @@ pub struct CodeFix {
     pub replacement: String,
 }
 
+/// Priority-ordered signal classification attached to pull-request review findings.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrSignalKind {
+    IntentDrift,
+    ProductRisk,
+    ChurnBloat,
+    #[default]
+    Defect,
+}
+
+impl PrSignalKind {
+    /// Returns the canonical `snake_case` wire label for this signal kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IntentDrift => "intent_drift",
+            Self::ProductRisk => "product_risk",
+            Self::ChurnBloat => "churn_bloat",
+            Self::Defect => "defect",
+        }
+    }
+
+    /// Returns the human-readable report section heading for this signal kind.
+    #[must_use]
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::IntentDrift => "Intent & Drift",
+            Self::ProductRisk => "Product & Migration Risk",
+            Self::ChurnBloat => "Churn & Bloat Flags",
+            Self::Defect => "Verified Defects",
+        }
+    }
+}
+
 /// Domain extension payload carried by each [`triage_proto::domain::Finding`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrFindingExt {
+    #[serde(default)]
+    pub kind: PrSignalKind,
     pub severity: PrSeverity,
     pub evidence: String,
     pub fixes: Vec<CodeFix>,

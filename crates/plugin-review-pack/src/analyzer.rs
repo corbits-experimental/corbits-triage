@@ -17,7 +17,7 @@ use triage_proto::stages::{Analyzer, RunMeta};
 
 use crate::response::{StructuredFinding, decode_analyzer_response};
 use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
-use crate::specs::{AnalyzerSpec, has_security_sensitive_paths};
+use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
 const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed defects)";
@@ -48,7 +48,10 @@ impl ShellAgentAnalyzer {
         isolation: Arc<dyn Isolation>,
         mut config: AgentLoopConfig,
     ) -> Result<Self, KeyError> {
-        config.max_turns = effective_max_turns(config.max_turns, spec.max_turns);
+        let effective = effective_max_turns(config.max_turns, spec.max_turns);
+        if effective != config.max_turns {
+            config = config.with_turn_budget(effective, None, None);
+        }
         Ok(Self {
             plugin_id: PluginId::parse(spec.plugin_id)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
@@ -231,6 +234,9 @@ fn map_finding(
         ),
         None => ("<unanchored>", item.title.clone()),
     };
+    let kind = item
+        .kind
+        .unwrap_or_else(|| default_signal_kind_for_plugin(plugin_id.as_str()));
     Ok(Finding {
         fingerprint: Fingerprint::derive(&rule_id, scope, &location),
         rule_id,
@@ -239,6 +245,7 @@ fn map_finding(
         anchor: item.anchor,
         confidence_bps: item.confidence_bps,
         ext: PrFindingExt {
+            kind,
             severity,
             evidence: item.evidence,
             fixes: item.fixes,

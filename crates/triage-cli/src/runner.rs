@@ -27,7 +27,7 @@ use serde_json::json;
 use triage_git::CodePrDomain;
 use triage_git::domain::{
     LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt,
-    PrReviewContext, PrTrigger,
+    PrReviewContext, PrSignalKind, PrTrigger,
 };
 use triage_git::git::git_rev_parse;
 use triage_llm::agent::AgentLoopConfig;
@@ -43,12 +43,12 @@ use triage_proto::isolation::{
 };
 use triage_proto::keys::{KeyError, PolicyHash, RevisionKey, RunId};
 use triage_proto::stages::{
-    ActionGateOutput, ActionVisibility, AnalyzeStageOutput, Brief, GatherStageOutput,
+    ActionGateOutput, ActionVisibility, AnalyzeStageOutput, Brief, BriefFinding, GatherStageOutput,
     SuppressedAction, VerificationStatus,
 };
 
-const DEFAULT_MAX_TURNS: usize = 25;
-const DEFAULT_VERIFIER_MAX_TURNS: usize = 12;
+const DEFAULT_MAX_TURNS: usize = 50;
+const DEFAULT_VERIFIER_MAX_TURNS: usize = 25;
 const MAX_CODE_GRAPH_CALLERS: usize = 60;
 const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
 const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
@@ -186,6 +186,18 @@ pub struct ReviewConfig {
     /// Maximum automatic review rounds before human handoff (`0` = unlimited).
     #[arg(long = "max-review-rounds", value_name = "N", default_value = "2")]
     pub max_review_rounds: Option<u32>,
+    /// Maximum shell tool turns per analyzer run (`0` = unlimited, default `50`).
+    #[arg(long = "max-turns", value_name = "N")]
+    pub max_turns: Option<u32>,
+    /// Completed-turn milestone for the soft check-in prompt (`0` = disabled, default `25` on `50`).
+    #[arg(long = "steer-turn", value_name = "N")]
+    pub steer_turn: Option<u32>,
+    /// Completed-turn milestone for the wrap-up warning prompt (`0` = disabled, default `45` on `50`).
+    #[arg(long = "wrap-up-turn", value_name = "N")]
+    pub wrap_up_turn: Option<u32>,
+    /// Maximum shell tool turns for the skeptic verifier (`0` = unlimited, default `25`).
+    #[arg(long = "verifier-max-turns", value_name = "N")]
+    pub verifier_max_turns: Option<u32>,
     /// Emit structured JSON report instead of Markdown.
     #[arg(
         long = "json",
@@ -217,6 +229,10 @@ impl Default for ReviewConfig {
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
             review_round: 1,
             max_review_rounds: Some(2),
+            max_turns: None,
+            steer_turn: None,
+            wrap_up_turn: None,
+            verifier_max_turns: None,
             output_format: OutputFormat::Markdown,
         }
     }
@@ -555,7 +571,9 @@ pub fn run_review_with_clients(
     let reasoning = config
         .reasoning_effort
         .unwrap_or(ReasoningStrategy::Adaptive);
-    let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning);
+    let turn_budget = resolve_turn_budget(config, None, None, None, None)?;
+    let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning)
+        .with_turn_budget(turn_budget);
     execute_review(config, repo_root, &runtime, started)
 }
 
@@ -632,12 +650,39 @@ fn execute_review(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnBudget {
+    max_turns: Option<usize>,
+    soft_steer_turn: Option<usize>,
+    wrap_up_turn: Option<usize>,
+    verifier_max_turns: Option<usize>,
+}
+
+impl Default for TurnBudget {
+    fn default() -> Self {
+        let defaults =
+            AgentLoopConfig::new("_").with_turn_budget(Some(DEFAULT_MAX_TURNS), None, None);
+        Self {
+            max_turns: defaults.max_turns,
+            soft_steer_turn: defaults.soft_steer_turn,
+            wrap_up_turn: defaults.wrap_up_turn,
+            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOverride {
+    Unset,
+    Disabled,
+    Value(usize),
+}
+
 struct RuntimeWiring {
     llm: Arc<CountingLlmClient>,
     isolation: Arc<CountingIsolation>,
     model: String,
-    max_turns: Option<usize>,
-    verifier_max_turns: Option<usize>,
+    turn_budget: TurnBudget,
     reasoning: ReasoningStrategy,
 }
 
@@ -655,19 +700,13 @@ impl RuntimeWiring {
                 executed_commands: AtomicU64::new(0),
             }),
             model,
-            max_turns: Some(DEFAULT_MAX_TURNS),
-            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
+            turn_budget: TurnBudget::default(),
             reasoning,
         }
     }
 
-    const fn with_turn_limits(
-        mut self,
-        max_turns: Option<usize>,
-        verifier_max_turns: Option<usize>,
-    ) -> Self {
-        self.max_turns = max_turns;
-        self.verifier_max_turns = verifier_max_turns;
+    const fn with_turn_budget(mut self, turn_budget: TurnBudget) -> Self {
+        self.turn_budget = turn_budget;
         self
     }
 
@@ -689,8 +728,13 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             .map_err(|_| CliError::Config(format!("invalid TRIAGE_TIMEOUT_SECS '{raw}'")))?,
         None => DEFAULT_TIMEOUT_SECS,
     };
-    let (max_turns, verifier_max_turns) =
-        resolve_max_turns(env::var("TRIAGE_MAX_TURNS").ok().as_deref())?;
+    let turn_budget = resolve_turn_budget(
+        config,
+        env::var("TRIAGE_MAX_TURNS").ok().as_deref(),
+        env::var("TRIAGE_STEER_TURN").ok().as_deref(),
+        env::var("TRIAGE_WRAP_UP_TURN").ok().as_deref(),
+        env::var("TRIAGE_VERIFIER_MAX_TURNS").ok().as_deref(),
+    )?;
     let reasoning = resolve_reasoning_strategy(
         config.reasoning_effort,
         env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
@@ -726,7 +770,7 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
 
     Ok(
         RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
-            .with_turn_limits(max_turns, verifier_max_turns),
+            .with_turn_budget(turn_budget),
     )
 }
 
@@ -734,15 +778,21 @@ fn build_engine(
     config: &ReviewConfig,
     runtime: &RuntimeWiring,
 ) -> Result<TriageEngine<CodePrDomain>, CliError> {
-    let mut agent_config = AgentLoopConfig::new(runtime.model.clone());
-    agent_config.max_turns = runtime.max_turns;
+    let agent_config = AgentLoopConfig::new(runtime.model.clone())
+        .with_turn_budget(
+            runtime.turn_budget.max_turns,
+            runtime.turn_budget.soft_steer_turn,
+            runtime.turn_budget.wrap_up_turn,
+        )
+        .with_soft_steer_turn(runtime.turn_budget.soft_steer_turn)
+        .with_wrap_up_turn(runtime.turn_budget.wrap_up_turn);
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
         runtime.model.clone(),
     )
     .with_agent_config(agent_config)
-    .with_verifier_max_turns(runtime.verifier_max_turns)
+    .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
     .with_reasoning_strategy(runtime.reasoning);
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
@@ -858,17 +908,71 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
     })))
 }
 
-fn resolve_max_turns(raw: Option<&str>) -> Result<(Option<usize>, Option<usize>), CliError> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)));
+fn parse_turn_override(
+    cli: Option<u32>,
+    env_raw: Option<&str>,
+    env_name: &str,
+) -> Result<TurnOverride, CliError> {
+    if let Some(value) = cli {
+        return Ok(if value == 0 {
+            TurnOverride::Disabled
+        } else {
+            TurnOverride::Value(usize::try_from(value).unwrap_or(usize::MAX))
+        });
+    }
+    let Some(raw) = env_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(TurnOverride::Unset);
     };
     let parsed = raw
         .parse::<usize>()
-        .map_err(|_| CliError::Config(format!("invalid TRIAGE_MAX_TURNS '{raw}'")))?;
-    if parsed == 0 {
-        return Ok((None, None));
-    }
-    Ok((Some(parsed), Some(parsed)))
+        .map_err(|_| CliError::Config(format!("invalid {env_name} '{raw}'")))?;
+    Ok(if parsed == 0 {
+        TurnOverride::Disabled
+    } else {
+        TurnOverride::Value(parsed)
+    })
+}
+
+fn resolve_turn_budget(
+    config: &ReviewConfig,
+    env_max: Option<&str>,
+    env_steer: Option<&str>,
+    env_wrap_up: Option<&str>,
+    env_verifier: Option<&str>,
+) -> Result<TurnBudget, CliError> {
+    let max_turns = match parse_turn_override(config.max_turns, env_max, "TRIAGE_MAX_TURNS")? {
+        TurnOverride::Unset => Some(DEFAULT_MAX_TURNS),
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(limit) => Some(limit),
+    };
+    let defaults = AgentLoopConfig::new("_").with_turn_budget(max_turns, None, None);
+    let soft_steer_turn =
+        match parse_turn_override(config.steer_turn, env_steer, "TRIAGE_STEER_TURN")? {
+            TurnOverride::Unset => defaults.soft_steer_turn,
+            TurnOverride::Disabled => None,
+            TurnOverride::Value(turn) => Some(turn),
+        };
+    let wrap_up_turn =
+        match parse_turn_override(config.wrap_up_turn, env_wrap_up, "TRIAGE_WRAP_UP_TURN")? {
+            TurnOverride::Unset => defaults.wrap_up_turn,
+            TurnOverride::Disabled => None,
+            TurnOverride::Value(turn) => Some(turn),
+        };
+    let verifier_max_turns = match parse_turn_override(
+        config.verifier_max_turns,
+        env_verifier,
+        "TRIAGE_VERIFIER_MAX_TURNS",
+    )? {
+        TurnOverride::Unset => max_turns.map(|_| DEFAULT_VERIFIER_MAX_TURNS),
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(limit) => Some(limit),
+    };
+    Ok(TurnBudget {
+        max_turns,
+        soft_steer_turn,
+        wrap_up_turn,
+        verifier_max_turns,
+    })
 }
 
 fn env_first(keys: &[&str]) -> Option<String> {
@@ -993,6 +1097,27 @@ struct ActionCounts {
     auto_merge: usize,
 }
 
+#[derive(Default, Serialize)]
+struct FindingKindCounts {
+    intent_drift: usize,
+    product_risk: usize,
+    churn_bloat: usize,
+    defect: usize,
+}
+
+fn count_finding_kinds(findings: &[BriefFinding<CodePrDomain>]) -> FindingKindCounts {
+    let mut counts = FindingKindCounts::default();
+    for bf in findings {
+        match bf.finding.ext.kind {
+            PrSignalKind::IntentDrift => counts.intent_drift += 1,
+            PrSignalKind::ProductRisk => counts.product_risk += 1,
+            PrSignalKind::ChurnBloat => counts.churn_bloat += 1,
+            PrSignalKind::Defect => counts.defect += 1,
+        }
+    }
+    counts
+}
+
 fn count_actions(report: &ReviewRunReport<CodePrDomain>) -> ActionCounts {
     let mut counts = ActionCounts::default();
     let Some(gate) = &report.action_gate else {
@@ -1016,6 +1141,35 @@ fn outcome_label(brief: Option<&Brief<CodePrDomain>>) -> &'static str {
         Some(PrOutcome::AuthorFix) => "AuthorFix",
         Some(PrOutcome::RouteToPerson { .. }) => "RouteToPerson",
         None => "NoBrief",
+    }
+}
+
+fn append_markdown_finding_section(
+    out: &mut String,
+    findings: &[BriefFinding<CodePrDomain>],
+    kind: PrSignalKind,
+) {
+    let mut matching = findings
+        .iter()
+        .filter(|bf| bf.finding.ext.kind == kind)
+        .peekable();
+    if matching.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "\n## {}", kind.heading());
+    for bf in matching {
+        let anchor = bf.finding.anchor.as_ref().map_or_else(
+            || "unanchored".to_owned(),
+            |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
+        );
+        let _ = writeln!(
+            out,
+            "- [{}] {} ({anchor}) {}: {}",
+            bf.finding.ext.severity.as_str(),
+            bf.finding.rule_id,
+            bf.finding.title,
+            bf.finding.summary
+        );
     }
 }
 
@@ -1066,23 +1220,9 @@ fn render_markdown_report(
         let _ = writeln!(out, "- Summary: {}", b.summary);
     }
 
-    if !findings.is_empty() {
-        let _ = writeln!(out, "\n## Findings");
-        for bf in findings {
-            let anchor = bf.finding.anchor.as_ref().map_or_else(
-                || "unanchored".to_owned(),
-                |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
-            );
-            let _ = writeln!(
-                out,
-                "- [{}] {} ({anchor}) {}: {}",
-                bf.finding.ext.severity.as_str(),
-                bf.finding.rule_id,
-                bf.finding.title,
-                bf.finding.summary
-            );
-        }
-    }
+    append_markdown_finding_section(&mut out, findings, PrSignalKind::IntentDrift);
+    append_markdown_finding_section(&mut out, findings, PrSignalKind::ProductRisk);
+    append_markdown_finding_section(&mut out, findings, PrSignalKind::ChurnBloat);
 
     if let Some(b) = brief
         && !b.open_questions.is_empty()
@@ -1092,6 +1232,8 @@ fn render_markdown_report(
             let _ = writeln!(out, "- {question}");
         }
     }
+
+    append_markdown_finding_section(&mut out, findings, PrSignalKind::Defect);
 
     let _ = writeln!(
         out,
@@ -1186,6 +1328,7 @@ fn render_json_report(
                 .as_ref()
                 .map_or(("", 0, 0), |a| (a.path.as_str(), a.start_line, a.end_line));
             json!({
+                "kind": bf.finding.ext.kind.as_str(),
                 "rule": bf.finding.rule_id.as_str(),
                 "plugin": bf.finding.rule_id.plugin_prefix(),
                 "severity": bf.finding.ext.severity.as_str(),
@@ -1243,6 +1386,7 @@ fn render_json_report(
         "route_to_person": route_to_person,
         "open_questions": brief.map_or(&[][..], |b| b.open_questions.as_slice()),
         "findings_count": findings_slice.len(),
+        "findings_by_kind": count_finding_kinds(findings_slice),
         "findings": findings,
         "per_analyzer": per_analyzer,
         "ruled_out": ruled_out,
@@ -1267,20 +1411,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_max_turns_defaults_to_25_and_12_treats_zero_as_unlimited_and_rejects_garbage() {
-        assert_eq!(DEFAULT_MAX_TURNS, 25);
-        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 12);
+    fn resolve_turn_budget_defaults_to_25_45_50_and_25_honors_cli_env_zero_and_rejects_garbage() {
+        assert_eq!(DEFAULT_MAX_TURNS, 50);
+        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 25);
+        let cfg = ReviewConfig::default();
         assert_eq!(
-            resolve_max_turns(None),
-            Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)))
+            resolve_turn_budget(&cfg, None, None, None, None),
+            Ok(TurnBudget {
+                max_turns: Some(50),
+                soft_steer_turn: Some(25),
+                wrap_up_turn: Some(45),
+                verifier_max_turns: Some(25),
+            })
         );
         assert_eq!(
-            resolve_max_turns(Some("   ")),
-            Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)))
+            resolve_turn_budget(&cfg, Some("   "), None, None, None),
+            Ok(TurnBudget::default())
         );
-        assert_eq!(resolve_max_turns(Some("0")), Ok((None, None)));
-        assert_eq!(resolve_max_turns(Some("20")), Ok((Some(20), Some(20))));
-        assert!(resolve_max_turns(Some("abc")).is_err());
+        assert_eq!(
+            resolve_turn_budget(&cfg, Some("0"), None, None, None),
+            Ok(TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            })
+        );
+        assert_eq!(
+            resolve_turn_budget(&cfg, Some("100"), None, None, Some("40")),
+            Ok(TurnBudget {
+                max_turns: Some(100),
+                soft_steer_turn: Some(50),
+                wrap_up_turn: Some(95),
+                verifier_max_turns: Some(40),
+            })
+        );
+        let cli_override = ReviewConfig {
+            max_turns: Some(80),
+            steer_turn: Some(0),
+            wrap_up_turn: Some(72),
+            verifier_max_turns: Some(30),
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            resolve_turn_budget(
+                &cli_override,
+                Some("100"),
+                Some("40"),
+                Some("90"),
+                Some("20")
+            ),
+            Ok(TurnBudget {
+                max_turns: Some(80),
+                soft_steer_turn: None,
+                wrap_up_turn: Some(72),
+                verifier_max_turns: Some(30),
+            })
+        );
+        assert!(resolve_turn_budget(&cfg, Some("abc"), None, None, None).is_err());
+        assert!(resolve_turn_budget(&cfg, None, Some("abc"), None, None).is_err());
+        assert!(resolve_turn_budget(&cfg, None, None, Some("abc"), None).is_err());
+        assert!(resolve_turn_budget(&cfg, None, None, None, Some("abc")).is_err());
     }
 
     #[test]
@@ -1378,6 +1569,24 @@ mod tests {
         assert!(matches!(
             parse_args(["review", "--review-round", "0"]),
             Err(CliError::Args(_))
+        ));
+        assert!(matches!(
+            parse_args([
+                "review",
+                "--max-turns",
+                "100",
+                "--steer-turn",
+                "50",
+                "--wrap-up-turn",
+                "95",
+                "--verifier-max-turns",
+                "40",
+            ])?,
+            CliCommand::Review(cfg)
+                if cfg.max_turns == Some(100)
+                    && cfg.steer_turn == Some(50)
+                    && cfg.wrap_up_turn == Some(95)
+                    && cfg.verifier_max_turns == Some(40)
         ));
         Ok(())
     }
@@ -1522,9 +1731,150 @@ mod tests {
             "test-model".to_owned(),
             ReasoningStrategy::Adaptive,
         );
-        assert_eq!(wiring.max_turns, Some(DEFAULT_MAX_TURNS));
-        assert_eq!(wiring.verifier_max_turns, Some(DEFAULT_VERIFIER_MAX_TURNS));
+        assert_eq!(wiring.turn_budget.max_turns, Some(DEFAULT_MAX_TURNS));
+        assert_eq!(wiring.turn_budget.soft_steer_turn, Some(25));
+        assert_eq!(wiring.turn_budget.wrap_up_turn, Some(45));
+        assert_eq!(
+            wiring.turn_budget.verifier_max_turns,
+            Some(DEFAULT_VERIFIER_MAX_TURNS)
+        );
         assert_eq!(wiring.reasoning, ReasoningStrategy::Adaptive);
+    }
+
+    fn make_test_brief_finding(
+        rule: &str,
+        kind: PrSignalKind,
+        title: &str,
+    ) -> Result<BriefFinding<CodePrDomain>, Box<dyn std::error::Error>> {
+        use triage_git::domain::{PrFindingExt, PrSeverity};
+        use triage_proto::domain::{Finding, RuleMode};
+        use triage_proto::keys::{Fingerprint, RuleId};
+        use triage_proto::stages::AnchorPlacement;
+
+        let rule_id = RuleId::parse(rule)?;
+        Ok(BriefFinding {
+            finding: Finding {
+                fingerprint: Fingerprint::derive(&rule_id, "src/lib.rs", title),
+                rule_id,
+                title: title.to_owned(),
+                summary: format!("detail for {title}"),
+                anchor: None,
+                confidence_bps: 8_500,
+                ext: PrFindingExt {
+                    kind,
+                    severity: PrSeverity::Medium,
+                    evidence: String::new(),
+                    fixes: Vec::new(),
+                },
+            },
+            effective_mode: RuleMode::Comment,
+            weight_bps: 10_000,
+            placement: AnchorPlacement::Unanchored,
+        })
+    }
+
+    #[test]
+    fn render_reports_order_signal_sections_and_emit_findings_by_kind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy_hash = Policy::<CodePrDomain>::new(GateMode::Active)
+            .snapshot()
+            .hash;
+        let report = ReviewRunReport {
+            run_id: RunId::parse("run-signal-order")?,
+            subject: triage_proto::keys::SubjectKey::parse("github:acme/repo#2")?,
+            revision: RevisionKey::parse("deadbeef")?,
+            policy_hash,
+            gather: GatherStageOutput { calls: Vec::new() },
+            analyze: AnalyzeStageOutput {
+                per_analyzer: Vec::new(),
+                findings: Vec::new(),
+                ruled_out: Vec::new(),
+                verification: VerificationStatus::Verified {
+                    kept: 4,
+                    dismissed: 0,
+                },
+            },
+            brief: Some(Brief {
+                blocking: false,
+                outcome: PrOutcome::AuthorFix,
+                summary: "Drift and risk detected.".to_owned(),
+                findings: vec![
+                    make_test_brief_finding(
+                        "triage.review.logic/nil",
+                        PrSignalKind::Defect,
+                        "Null bug",
+                    )?,
+                    make_test_brief_finding(
+                        "triage.review.busywork/knob",
+                        PrSignalKind::ChurnBloat,
+                        "Unused knob",
+                    )?,
+                    make_test_brief_finding(
+                        "triage.review.architecture/mig",
+                        PrSignalKind::ProductRisk,
+                        "Drops table",
+                    )?,
+                    make_test_brief_finding(
+                        "triage.review.intent/claim",
+                        PrSignalKind::IntentDrift,
+                        "Breaks web mode",
+                    )?,
+                ],
+                open_questions: vec!["Confirm single-user default?".to_owned()],
+                renderable_keys: Vec::new(),
+            }),
+            action_gate: None,
+            artifacts: Vec::new(),
+        };
+
+        let md = render_markdown_report(
+            &report,
+            Duration::from_millis(10),
+            InferenceMetrics::default(),
+            0,
+        );
+        let idx_intent = md
+            .find("## Intent & Drift")
+            .ok_or("missing Intent & Drift")?;
+        let idx_product = md
+            .find("## Product & Migration Risk")
+            .ok_or("missing Product & Migration Risk")?;
+        let idx_churn = md
+            .find("## Churn & Bloat Flags")
+            .ok_or("missing Churn & Bloat Flags")?;
+        let idx_questions = md
+            .find("## Open Questions")
+            .ok_or("missing Open Questions")?;
+        let idx_defects = md
+            .find("## Verified Defects")
+            .ok_or("missing Verified Defects")?;
+        assert!(idx_intent < idx_product);
+        assert!(idx_product < idx_churn);
+        assert!(idx_churn < idx_questions);
+        assert!(idx_questions < idx_defects);
+
+        let json_raw = render_json_report(
+            &report,
+            Duration::from_millis(10),
+            InferenceMetrics::default(),
+            0,
+        )?;
+        let parsed: serde_json::Value = serde_json::from_str(&json_raw)?;
+        for kind in ["intent_drift", "product_risk", "churn_bloat", "defect"] {
+            assert_eq!(
+                parsed
+                    .pointer(&format!("/findings_by_kind/{kind}"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
+        }
+        assert_eq!(
+            parsed
+                .pointer("/findings/0/kind")
+                .and_then(serde_json::Value::as_str),
+            Some("defect")
+        );
+        Ok(())
     }
 
     #[test]

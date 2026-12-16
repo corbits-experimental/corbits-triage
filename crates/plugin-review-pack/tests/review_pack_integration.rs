@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
 use triage_git::domain::{
     CodeAnchor, LinkedDoc, PrBlockingPolicy, PrEvent, PrFindingExt, PrOutboundAction, PrOutcome,
-    PrPolicyExt, PrReviewContext, PrSeverity, PrTrigger,
+    PrPolicyExt, PrReviewContext, PrSeverity, PrSignalKind, PrTrigger,
 };
 use triage_llm::client::{
     ChatRequest, ChatResponse, ChatRole, MockLlmClient, ReasoningEffort, TokenUsage, ToolCall,
@@ -259,6 +259,7 @@ fn build_verifier_fixture_repo(label: &str) -> Result<VerifierFixture, Box<dyn s
     let payload = StructuredAnalyzerResponse {
         findings: vec![
             StructuredFinding {
+                kind: None,
                 rule: "zero-port-fallback".to_owned(),
                 title: "Invalid port falls back to zero".to_owned(),
                 summary: "Malformed port strings silently bind port 0.".to_owned(),
@@ -269,6 +270,7 @@ fn build_verifier_fixture_repo(label: &str) -> Result<VerifierFixture, Box<dyn s
                 fixes: Vec::new(),
             },
             StructuredFinding {
+                kind: None,
                 rule: "empty-input-panic".to_owned(),
                 title: "Empty input unhandled".to_owned(),
                 summary: "Empty string causes unexpected parse path.".to_owned(),
@@ -1003,6 +1005,7 @@ fn build_sorting_findings() -> Result<Vec<Finding<CodePrDomain>>, Box<dyn std::e
             anchor: Some(CodeAnchor::single_line("src/app.rs", idx + 1)),
             confidence_bps: 8_500,
             ext: PrFindingExt {
+                kind: PrSignalKind::Defect,
                 severity,
                 evidence: format!("line {idx}"),
                 fixes: Vec::new(),
@@ -1309,6 +1312,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
             anchor: Some(CodeAnchor::single_line("src/billing.rs", 12)),
             confidence_bps: 9_000,
             ext: PrFindingExt {
+                kind: PrSignalKind::IntentDrift,
                 severity: PrSeverity::High,
                 evidence: "const RETENTION_DAYS: u32 = 7;".to_owned(),
                 fixes: Vec::new(),
@@ -1969,13 +1973,14 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     let fixture = build_verifier_fixture_repo("advisory-clamp")?;
     let simplicity = find_spec(PLUGIN_ID_SIMPLICITY)?;
     let busywork = find_spec(PLUGIN_ID_BUSYWORK)?;
-    assert_eq!(simplicity.max_turns, Some(12));
+    assert_eq!(simplicity.max_turns, None);
     assert_eq!(simplicity.max_severity, Some(PrSeverity::Low));
-    assert_eq!(busywork.max_turns, Some(10));
+    assert_eq!(busywork.max_turns, None);
     assert_eq!(busywork.max_severity, Some(PrSeverity::Low));
 
     let critical_payload = StructuredAnalyzerResponse {
         findings: vec![StructuredFinding {
+            kind: None,
             rule: "parallel-wrapper".to_owned(),
             title: "Duplicates existing helper".to_owned(),
             summary: "Adds a wrapper duplicating an existing helper.".to_owned(),
@@ -1990,6 +1995,7 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     };
     let high_payload = StructuredAnalyzerResponse {
         findings: vec![StructuredFinding {
+            kind: None,
             rule: "speculative-knob".to_owned(),
             title: "Unused speculative knob".to_owned(),
             summary: "Introduces an unrequested config toggle.".to_owned(),
@@ -2041,6 +2047,7 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     assert_eq!(report.analyze.findings.len(), 2);
     for finding in &report.analyze.findings {
         assert_eq!(finding.ext.severity, PrSeverity::Low);
+        assert_eq!(finding.ext.kind, PrSignalKind::ChurnBloat);
     }
     let brief = report.brief.as_ref().ok_or("missing brief")?;
     assert!(!brief.blocking);

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use triage_git::domain::{CodeAnchor, CodeFix, PrSeverity};
+use triage_git::domain::{CodeAnchor, CodeFix, PrSeverity, PrSignalKind};
 use triage_llm::error::LlmError;
 
 const DEFAULT_CONFIDENCE_BPS: u16 = 8_000;
@@ -11,6 +11,7 @@ const MAX_CONFIDENCE_BPS: u16 = 10_000;
 /// Strongly typed finding decoded from a structured LLM analyzer JSON response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredFinding {
+    pub kind: Option<PrSignalKind>,
     pub rule: String,
     pub title: String,
     pub summary: String,
@@ -39,6 +40,8 @@ pub struct StructuredAnalyzerResponse {
 
 #[derive(Serialize)]
 struct OutFinding<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     rule: &'a str,
     title: &'a str,
     summary: &'a str,
@@ -92,6 +95,7 @@ enum RawRuledOut {
 
 #[derive(Deserialize)]
 struct RawFinding {
+    kind: Option<String>,
     rule: String,
     title: String,
     summary: String,
@@ -124,6 +128,7 @@ pub fn encode_analyzer_response(response: &StructuredAnalyzerResponse) -> String
             .findings
             .iter()
             .map(|f| OutFinding {
+                kind: f.kind.map(PrSignalKind::as_str),
                 rule: &f.rule,
                 title: &f.title,
                 summary: &f.summary,
@@ -181,7 +186,30 @@ pub fn decode_analyzer_response(raw: &str) -> Result<StructuredAnalyzerResponse,
     })
 }
 
+fn parse_signal_kind(raw: Option<&str>) -> Result<Option<PrSignalKind>, LlmError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = raw.to_ascii_lowercase().replace('-', "_");
+    let kind = match normalized.as_str() {
+        "intent_drift" => PrSignalKind::IntentDrift,
+        "product_risk" => PrSignalKind::ProductRisk,
+        "churn_bloat" => PrSignalKind::ChurnBloat,
+        "defect" => PrSignalKind::Defect,
+        _ => {
+            return Err(LlmError::json_parse(
+                0,
+                format!(
+                    "invalid kind '{raw}'; expected intent_drift, product_risk, churn_bloat, or defect"
+                ),
+            ));
+        }
+    };
+    Ok(Some(kind))
+}
+
 fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
+    let kind = parse_signal_kind(raw.kind.as_deref())?;
     let severity = match raw.severity.trim().to_ascii_lowercase().as_str() {
         "info" => PrSeverity::Info,
         "low" => PrSeverity::Low,
@@ -219,6 +247,7 @@ fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
         })
         .collect();
     Ok(StructuredFinding {
+        kind,
         rule: raw.rule,
         title: raw.title,
         summary: raw.summary,
@@ -284,6 +313,7 @@ mod tests {
     fn structured_analyzer_response_round_trips_losslessly() -> TestResult {
         let original = StructuredAnalyzerResponse {
             findings: vec![StructuredFinding {
+                kind: Some(PrSignalKind::Defect),
                 rule: "triage.security/sql-injection".to_owned(),
                 title: "Unsanitized query interpolation".to_owned(),
                 summary: "User input reaches SQL format string directly.".to_owned(),
@@ -328,6 +358,9 @@ mod tests {
 
         let bad_float_confidence = r#"{"findings":[{"rule":"r","title":"t","summary":"s","severity":"low","confidence_bps":1.5}]}"#;
         assert!(decode_analyzer_response(bad_float_confidence).is_err());
+
+        let bad_kind = r#"{"findings":[{"kind":"nitpick","rule":"r","title":"t","summary":"s","severity":"low"}]}"#;
+        assert!(decode_analyzer_response(bad_kind).is_err());
     }
 
     #[test]
@@ -363,6 +396,7 @@ mod tests {
         assert_eq!(decoded.findings.len(), 2);
 
         let first = decoded.findings.first().ok_or("missing first finding")?;
+        assert_eq!(first.kind, None);
         assert_eq!(first.severity, PrSeverity::Medium);
         assert_eq!(first.confidence_bps, DEFAULT_CONFIDENCE_BPS);
         assert_eq!(first.evidence, "");
@@ -416,6 +450,19 @@ mod tests {
         let with_preamble = "Here are my findings:\n```json\n{\"findings\":[],\"ruled_out\":[],\"notes\":[\"clean\"]}\n```\nDone.";
         let parsed = decode_analyzer_response(strip_json_code_fence(with_preamble))?;
         assert_eq!(parsed.notes, vec!["clean"]);
+
+        let typed = decode_analyzer_response(
+            r#"{"findings":[{"kind":"intent_drift","rule":"drift","title":"t","summary":"s","severity":"high"},{"kind":"product-risk","rule":"risk","title":"t2","summary":"s2","severity":"medium"},{"kind":"churn_bloat","rule":"bloat","title":"t3","summary":"s3","severity":"low"}]}"#,
+        )?;
+        let kinds: Vec<Option<PrSignalKind>> = typed.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Some(PrSignalKind::IntentDrift),
+                Some(PrSignalKind::ProductRisk),
+                Some(PrSignalKind::ChurnBloat),
+            ]
+        );
         Ok(())
     }
 }

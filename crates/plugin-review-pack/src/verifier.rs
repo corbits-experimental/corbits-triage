@@ -33,18 +33,21 @@ const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
 pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
-/// Default steering nudge interval for shell-enabled verifier runs.
-pub const VERIFIER_STEER_EVERY_TURNS: usize = 6;
 
 const VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS: &str = "\
 ### Skeptic Verifier Task
 You are now acting as the Triage Skeptic Verifier.
 Verify every candidate finding below against the shared diff, linked context documents, and pre-loaded source excerpts.
-Keep every code-evidenced finding by default. Dismiss a finding ONLY when one of these four gates is proved:
+Evaluate each finding according to its `kind`:
+- `intent_drift`: verify against the pull request description, linked specs, and actual diff (does not require a runtime crash).
+- `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
+- `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
+- `defect`: verify against a reachable execution path and concrete failure mode on disk.
+Keep every evidenced finding by default. Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
-2. The code path is unreachable or the caller trigger is impossible under existing types, schemas, or guards.
-3. It is a purely speculative or cosmetic nitpick, or defensive boilerplate around impossible states, with no concrete failure mode, violated requirement, or concrete simplicity/busywork burden.
-4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same defect>\").
+2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
+3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
+4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").
 Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
@@ -52,12 +55,17 @@ const VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL: &str = "\
 ### Skeptic Verifier Task
 You are now acting as the Triage Skeptic Verifier.
 Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, and the full read-only repository checkout in your workspace.
-Keep every code-evidenced finding by default. When a candidate depends on callers, definitions, schemas, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
+Evaluate each finding according to its `kind`:
+- `intent_drift`: verify against the pull request description, linked specs, and actual diff or workspace files (does not require a runtime crash).
+- `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
+- `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
+- `defect`: verify against a reachable execution path and concrete failure mode on disk.
+Keep every evidenced finding by default. When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
 Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
-2. The code path is unreachable or the caller trigger is impossible under existing types, schemas, or guards.
-3. It is a purely speculative or cosmetic nitpick, or defensive boilerplate around impossible states, with no concrete failure mode, violated requirement, or concrete simplicity/busywork burden.
-4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same defect>\").
+2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
+3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
+4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").
 Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:
 {\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
@@ -76,9 +84,7 @@ impl LlmSkepticVerifierBackend {
     /// Creates an [`LlmSkepticVerifierBackend`] using `client` and `model`.
     #[must_use]
     pub fn new(client: Arc<dyn LlmClient>, model: impl Into<String>) -> Self {
-        let mut agent_config = AgentLoopConfig::new(model).with_progressive_steering(false);
-        agent_config.steer_every_turns = Some(VERIFIER_STEER_EVERY_TURNS);
-        Self::from_agent_config(client, agent_config)
+        Self::from_agent_config(client, AgentLoopConfig::new(model))
     }
 
     /// Creates an [`LlmSkepticVerifierBackend`] using `client` and an explicit [`AgentLoopConfig`].
@@ -214,9 +220,14 @@ fn render_verifier_evidence_pack(
     for &(id, f) in candidates {
         let _ = write!(
             out,
-            "\n## Candidate #{id}\n- id: {id}\n- rule_id: {}\n- severity: {:?}\n\
+            "\n## Candidate #{id}\n- id: {id}\n- kind: {}\n- rule_id: {}\n- severity: {:?}\n\
              - confidence_bps: {}\n- title: {}\n- summary: {}\n",
-            f.rule_id, f.ext.severity, f.confidence_bps, f.title, f.summary
+            f.ext.kind.as_str(),
+            f.rule_id,
+            f.ext.severity,
+            f.confidence_bps,
+            f.title,
+            f.summary
         );
         if !f.ext.evidence.is_empty() {
             let _ = writeln!(out, "- evidence: {}", f.ext.evidence);
