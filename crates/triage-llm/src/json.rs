@@ -694,7 +694,8 @@ fn scan_json_candidates(trimmed: &str) -> ScannedJsonCandidates<'_> {
 }
 
 /// Returns valid JSON candidates extracted from `raw` in preference order
-/// (whole response, `json`-tagged fenced blocks, other fenced blocks, top-level objects).
+/// (whole response, `json`-tagged fenced blocks, other fenced blocks, top-level objects),
+/// ordered newest-first within each tier so final revisions win while trailing examples are skipped.
 #[must_use]
 pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
     let trimmed = raw.trim();
@@ -712,8 +713,9 @@ pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
     for slice in scanned
         .tagged_valid
         .into_iter()
-        .chain(scanned.other_valid)
-        .chain(scanned.objects)
+        .rev()
+        .chain(scanned.other_valid.into_iter().rev())
+        .chain(scanned.objects.into_iter().rev())
     {
         if !candidates.contains(&slice) {
             candidates.push(slice);
@@ -1219,6 +1221,54 @@ mod tests {
             Some(2)
         );
         Ok(())
+    }
+
+    #[test]
+    fn extract_json_candidates_prefers_last_matching_block_and_skips_trailing_example() {
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct ReviewOutput {
+            findings: Vec<String>,
+        }
+
+        let pick_matching = |raw: &str| -> Option<ReviewOutput> {
+            extract_json_candidates(raw)
+                .into_iter()
+                .find_map(|c| serde_json::from_str::<ReviewOutput>(c).ok())
+        };
+
+        // Draft matching block followed by a revised matching block must select the LAST block.
+        let draft_then_final = "\
+Draft:
+```json
+{\"findings\":[\"draft-bug\"]}
+```
+Revised final output:
+```json
+{\"findings\":[\"final-bug\"]}
+```";
+        assert_eq!(
+            pick_matching(draft_then_final),
+            Some(ReviewOutput {
+                findings: vec!["final-bug".to_owned()],
+            })
+        );
+
+        // Matching block followed by a trailing non-matching example skips the trailing example.
+        let matching_then_example = "\
+Review output:
+```json
+{\"findings\":[\"real-bug\"]}
+```
+Example config:
+```json
+{\"port\":8080}
+```";
+        assert_eq!(
+            pick_matching(matching_then_example),
+            Some(ReviewOutput {
+                findings: vec!["real-bug".to_owned()],
+            })
+        );
     }
 
     #[test]

@@ -208,7 +208,7 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
         String::new()
     } else {
         let mut s = String::from(
-            "Already kept higher-priority findings (read-only; dismiss any `churn_bloat` candidate that overlaps one of these):\n",
+            "Already kept higher-priority findings (read-only; dismiss any `churn_bloat` candidate that overlaps one of these with reason \"Overlaps kept core finding: <title>\"):\n",
         );
         for item in kept_pass_a {
             let _ = writeln!(s, "- {item}");
@@ -221,7 +221,7 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
          You are acting as the Triage Skeptic Verifier reviewing `churn_bloat` candidates.\n\
          Verify each candidate on disk against {sources} for concrete dead code, real duplication of existing helpers, test-only production hooks, or unrequested scaffolding.\n\
          {kept_block}\
-         Dismiss any candidate that is disproved on disk, overlaps a kept finding listed above, duplicates a stronger kept churn finding (dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\"), or is subjective style or nitpicking.\n\
+         Dismiss any candidate that is disproved on disk, overlaps a kept core finding listed above (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is subjective style or nitpicking.\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
@@ -272,12 +272,12 @@ fn format_kept_core_findings(
     core_candidates
         .iter()
         .filter(|(_, f)| kept_fps.contains(&f.fingerprint))
-        .map(|(id, f)| {
+        .map(|(_, f)| {
             let loc = f.anchor.as_ref().map_or_else(
                 || "unanchored".to_owned(),
                 |a| format!("{}:{}", a.path, a.start_line),
             );
-            format!("#{id} [{}] {loc} {}", f.ext.severity.as_str(), f.title)
+            format!("[{}] {loc} {}", f.ext.severity.as_str(), f.title)
         })
         .collect()
 }
@@ -894,7 +894,8 @@ mod tests {
         assert!(core_user.contains("Disproved drift"));
         assert!(!core_user.contains("Unused legacy helper"));
         assert!(churn_user.contains("Unused legacy helper"));
-        assert!(churn_user.contains("- #1 [high] src/auth.rs:42 Missing token expiry check"));
+        assert!(churn_user.contains("- [high] src/auth.rs:42 Missing token expiry check"));
+        assert!(!churn_user.contains("- #1 [high] src/auth.rs:42 Missing token expiry check"));
         assert!(!churn_user.contains("Disproved drift"));
 
         let by_fp: BTreeMap<&Fingerprint, &VerifierDecision> = verdicts

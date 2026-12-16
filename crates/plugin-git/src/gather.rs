@@ -367,9 +367,19 @@ fn is_default_branch_ref(
     default_name: &str,
     default_full_ref: Option<&str>,
 ) -> bool {
-    default_full_ref == Some(base_full_ref)
-        || base_full_ref == format!("refs/heads/{default_name}")
-        || base_full_ref == format!("refs/remotes/origin/{default_name}")
+    if default_full_ref == Some(base_full_ref) {
+        return true;
+    }
+    if base_full_ref
+        .strip_prefix("refs/heads/")
+        .is_some_and(|name| name == default_name)
+    {
+        return true;
+    }
+    base_full_ref
+        .strip_prefix("refs/remotes/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(remote, branch)| !remote.is_empty() && branch == default_name)
 }
 
 fn list_lineage_commits(repo_root: &Path, from_ref: &str, to_ref: &str) -> Vec<LineageCommit> {
@@ -482,4 +492,44 @@ const fn commit_word(count: usize) -> &'static str {
 
 fn sanitize_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_default_branch_ref;
+
+    #[test]
+    fn is_default_branch_ref_matches_any_remote_default_branch() {
+        assert!(is_default_branch_ref(
+            "refs/heads/main",
+            "main",
+            Some("refs/remotes/origin/main"),
+        ));
+        assert!(is_default_branch_ref(
+            "refs/remotes/origin/main",
+            "main",
+            Some("refs/heads/main"),
+        ));
+        assert!(is_default_branch_ref(
+            "refs/remotes/upstream/main",
+            "main",
+            Some("refs/remotes/origin/main"),
+        ));
+        assert!(is_default_branch_ref(
+            "refs/remotes/upstream/release/v1",
+            "release/v1",
+            None,
+        ));
+        assert!(!is_default_branch_ref(
+            "refs/remotes/upstream/feature/main",
+            "main",
+            Some("refs/remotes/origin/main"),
+        ));
+        assert!(!is_default_branch_ref(
+            "refs/heads/feature/stack",
+            "main",
+            Some("refs/remotes/origin/main"),
+        ));
+        assert!(!is_default_branch_ref("refs/remotes//main", "main", None));
+    }
 }

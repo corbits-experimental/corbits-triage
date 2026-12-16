@@ -2655,6 +2655,31 @@ For example, a fixed config looks like:
             }
         );
         assert!(repair_usage.is_none());
+
+        let draft_then_revised = "\
+Initial draft:
+```json
+{\"findings\":[\"draft-bug\"]}
+```
+Final output:
+```json
+{\"findings\":[\"final-bug\"]}
+```";
+        let (revised, revised_usage) = decode_or_repair_json(
+            &client,
+            &[],
+            draft_then_revised,
+            &cfg,
+            "{\"findings\":[]}",
+            |raw| serde_json::from_str::<TargetPayload>(raw).map_err(|e| e.to_string()),
+        )?;
+        assert_eq!(
+            revised,
+            TargetPayload {
+                findings: vec!["final-bug".to_owned()]
+            }
+        );
+        assert!(revised_usage.is_none());
         assert_eq!(client.recorded_requests().len(), 0);
         Ok(())
     }
