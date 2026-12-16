@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::FlowchartArtifact;
-use triage_git::domain::{CiConclusion, CodeAnchor, PrDeliveryMode, PrOutboundAction, PrOutcome};
+use triage_git::domain::{
+    CiConclusion, CodeAnchor, PrDeliveryMode, PrOutboundAction, PrOutcome, PrPolicyExt,
+};
 use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
@@ -24,6 +26,12 @@ const DEFAULT_CHECK_NAME: &str = "Triage Review";
 pub struct GitHubActionPlanner {
     visibility: ActionVisibility,
     check_name: String,
+}
+
+#[derive(Clone, Copy)]
+struct PrTarget<'a> {
+    repo: &'a str,
+    pr_number: u64,
 }
 
 impl Default for GitHubActionPlanner {
@@ -177,14 +185,13 @@ fn push_candidate(
 }
 
 fn inline_action(
-    repo: &str,
-    pr_number: u64,
+    target: PrTarget<'_>,
     anchor: CodeAnchor,
     bf: &BriefFinding<CodePrDomain>,
 ) -> PrOutboundAction {
     PrOutboundAction::InlineComment {
-        repo: repo.to_owned(),
-        pr_number,
+        repo: target.repo.to_owned(),
+        pr_number: target.pr_number,
         anchor,
         rule_id: bf.finding.rule_id.clone(),
         body: format_inline_body(bf),
@@ -192,14 +199,16 @@ fn inline_action(
 }
 
 fn plan_comment_delivery(
-    repo: &str,
-    pr_number: u64,
+    target: PrTarget<'_>,
     brief: &Brief<CodePrDomain>,
-    mode: PrDeliveryMode,
-    max_inline: Option<usize>,
+    ext: &PrPolicyExt,
     flowchart: Option<&FlowchartArtifact>,
-    plan: &mut ActionPlan<CodePrDomain>,
-) {
+) -> ActionPlan<CodePrDomain> {
+    let mut plan = ActionPlan::new();
+    let mode = ext.delivery_mode;
+    let max_inline = ext
+        .max_inline_comments
+        .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
     let emits_inline = matches!(mode, PrDeliveryMode::InlineOnly | PrDeliveryMode::Both);
     let emits_summary = matches!(mode, PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both);
     let (mut inline_emitted, mut summary_items) = (0_usize, Vec::new());
@@ -210,8 +219,8 @@ fn plan_comment_delivery(
             && max_inline.is_none_or(|lim| inline_emitted < lim)
         {
             push_candidate(
-                plan,
-                inline_action(repo, pr_number, anchor.clone(), bf),
+                &mut plan,
+                inline_action(target, anchor.clone(), bf),
                 vec![bf.finding.rule_id.clone()],
             );
             inline_emitted += 1;
@@ -249,13 +258,13 @@ fn plan_comment_delivery(
             };
             let action = bf.finding.anchor.clone().map_or_else(
                 || PrOutboundAction::SummaryComment {
-                    repo: repo.to_owned(),
-                    pr_number,
+                    repo: target.repo.to_owned(),
+                    pr_number: target.pr_number,
                     outcome: brief.outcome.clone(),
                     body: format_summary_finding(bf, None),
                     include_flowchart: false,
                 },
-                |anchor| inline_action(repo, pr_number, anchor, bf),
+                |anchor| inline_action(target, anchor, bf),
             );
             plan.dropped.push(SuppressedAction {
                 action,
@@ -273,10 +282,10 @@ fn plan_comment_delivery(
             .map(|bf| bf.finding.rule_id.clone())
             .collect();
         push_candidate(
-            plan,
+            &mut plan,
             PrOutboundAction::SummaryComment {
-                repo: repo.to_owned(),
-                pr_number,
+                repo: target.repo.to_owned(),
+                pr_number: target.pr_number,
                 outcome: brief.outcome.clone(),
                 body: format_summary_body(brief, &summary_items, inline_emitted, flowchart),
                 include_flowchart: flowchart.is_some(),
@@ -284,6 +293,7 @@ fn plan_comment_delivery(
             rules,
         );
     }
+    plan
 }
 
 fn count_visible_and_actionable(
@@ -338,9 +348,6 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
     ) -> Result<ActionPlan<CodePrDomain>, StageError> {
         let (repo, pr_number) = parse_pr_subject(ctx.subject())?;
         let ext = &ctx.policy().policy.ext;
-        let max_inline = ext
-            .max_inline_comments
-            .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
         let emits_summary = matches!(
             ext.delivery_mode,
             PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both
@@ -351,15 +358,15 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             None
         };
 
-        let mut plan = ActionPlan::new();
-        plan_comment_delivery(
-            &repo,
+        let target = PrTarget {
+            repo: &repo,
             pr_number,
+        };
+        let mut plan = plan_comment_delivery(
+            target,
             brief,
-            ext.delivery_mode,
-            max_inline,
+            ext,
             flowchart_rec.as_ref().map(|r| &r.payload),
-            &mut plan,
         );
 
         let (visible_count, actionable_count) =

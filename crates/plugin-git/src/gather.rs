@@ -37,24 +37,6 @@ const MAX_STACK_FILES: usize = 40;
 const MIN_CLUSTERS_TO_EMIT: usize = 2;
 const MIN_FILES_FOR_CLUSTERS: usize = 6;
 
-/// Extracts a deterministic [`ChangedFilesArtifact`] manifest from `diff`.
-#[must_use]
-pub fn extract_changed_files(diff: &ParsedDiff) -> ChangedFilesArtifact {
-    let files = diff
-        .files
-        .iter()
-        .filter_map(|file| {
-            Some(ChangedFileEntry {
-                path: file.display_path()?.to_owned(),
-                status: file.status,
-                additions: file.additions,
-                deletions: file.deletions,
-            })
-        })
-        .collect();
-    ChangedFilesArtifact { files }
-}
-
 /// Optional resource limits for [`GitContextGatherPlugin`] (`max_diff_bytes: None` defaults to
 /// [`DEFAULT_MAX_DIFF_BYTES`]; `max_flowchart_nodes: None` = unlimited).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +185,24 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         }
         Ok(builder.finish())
     }
+}
+
+/// Extracts a deterministic [`ChangedFilesArtifact`] manifest from `diff`.
+#[must_use]
+pub fn extract_changed_files(diff: &ParsedDiff) -> ChangedFilesArtifact {
+    let files = diff
+        .files
+        .iter()
+        .filter_map(|file| {
+            Some(ChangedFileEntry {
+                path: file.display_path()?.to_owned(),
+                status: file.status,
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+        })
+        .collect();
+    ChangedFilesArtifact { files }
 }
 
 fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSection> {

@@ -57,52 +57,6 @@ Keep a finding ONLY when concrete code, runtime, diff, or linked-spec evidence p
 
 const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
-fn build_verifier_task_instructions(with_shell: bool) -> String {
-    let sources = if with_shell {
-        "the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace"
-    } else {
-        "the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs"
-    };
-    let baseline_hint = if with_shell {
-        " (or `git show <base>:<path>`)"
-    } else {
-        ""
-    };
-    let test_hint = if with_shell {
-        "inspect sibling test files via `shell` (tests may be omitted on large diffs)"
-    } else {
-        "check sibling test files in the diff or context"
-    };
-    let shell_guidance = if with_shell {
-        "When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output.\n"
-    } else {
-        ""
-    };
-    let closing = if with_shell {
-        "Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:"
-    } else {
-        "Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:"
-    };
-
-    format!(
-        "### Skeptic Verifier Task\n\
-         You are now acting as the Triage Skeptic Verifier.\n\
-         Verify every candidate finding below against {sources}.\n\
-         {VERIFIER_KEEP_BAR}\n\
-         {VERIFIER_DISMISSAL_CRITERIA}\n\
-         Apply these six verification rules:\n\
-         - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
-         - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
-         - Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.\n\
-         - Sibling test check (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`): before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
-         - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
-         - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
-         {shell_guidance}\
-         {closing}\n\
-         {VERIFIER_OUTPUT_SCHEMA}"
-    )
-}
-
 /// LLM-backed [`VerifierBackend`] paired with L0's [`triage_proto::builtin::verifier::SkepticVerifierPostHook`].
 #[derive(Debug, Clone)]
 pub struct LlmSkepticVerifierBackend {
@@ -112,6 +66,36 @@ pub struct LlmSkepticVerifierBackend {
     system_base: String,
     excerpt_radius: u32,
     max_file_bytes: usize,
+}
+
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct ExcerptSource<'a> {
+    repo_root: &'a Path,
+    head_ref: Option<&'a str>,
+    base_ref: Option<&'a str>,
+    radius: u32,
+    max_file_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct RawVerdicts {
+    verdicts: Vec<RawVerdict>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CandidateIdField {
+    Int(u64),
+    Str(String),
+}
+
+#[derive(Deserialize)]
+struct RawVerdict {
+    id: Option<CandidateIdField>,
+    fingerprint: Option<String>,
+    decision: String,
+    reason: Option<String>,
 }
 
 impl LlmSkepticVerifierBackend {
@@ -189,6 +173,52 @@ impl LlmSkepticVerifierBackend {
     }
 }
 
+fn build_verifier_task_instructions(with_shell: bool) -> String {
+    let sources = if with_shell {
+        "the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace"
+    } else {
+        "the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs"
+    };
+    let baseline_hint = if with_shell {
+        " (or `git show <base>:<path>`)"
+    } else {
+        ""
+    };
+    let test_hint = if with_shell {
+        "inspect sibling test files via `shell` (tests may be omitted on large diffs)"
+    } else {
+        "check sibling test files in the diff or context"
+    };
+    let shell_guidance = if with_shell {
+        "When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output.\n"
+    } else {
+        ""
+    };
+    let closing = if with_shell {
+        "Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:"
+    } else {
+        "Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:"
+    };
+
+    format!(
+        "### Skeptic Verifier Task\n\
+         You are now acting as the Triage Skeptic Verifier.\n\
+         Verify every candidate finding below against {sources}.\n\
+         {VERIFIER_KEEP_BAR}\n\
+         {VERIFIER_DISMISSAL_CRITERIA}\n\
+         Apply these six verification rules:\n\
+         - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
+         - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
+         - Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.\n\
+         - Sibling test check (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`): before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
+         - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
+         - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
+         {shell_guidance}\
+         {closing}\n\
+         {VERIFIER_OUTPUT_SCHEMA}"
+    )
+}
+
 fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding<CodePrDomain>)> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(findings.len());
@@ -202,12 +232,8 @@ fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding
 
 #[cfg(feature = "native")]
 fn read_verifier_excerpt(
-    repo_root: &Path,
-    head_ref: Option<&str>,
-    base_ref: Option<&str>,
+    source: &ExcerptSource<'_>,
     anchor: &CodeAnchor,
-    radius: u32,
-    max_file_bytes: usize,
 ) -> Result<String, String> {
     let normalized_anchor = CodeAnchor {
         path: normalize_anchor_path(&anchor.path).to_owned(),
@@ -215,35 +241,46 @@ fn read_verifier_excerpt(
         end_line: anchor.end_line,
     };
     // Read git object at head_ref (falling back to base_ref for deleted files) without falling back to disk so historical reviews never leak stale working-tree lines.
-    if let Some(rev) = head_ref.map(str::trim).filter(|rev| !rev.is_empty()) {
-        let primary = git_show_bounded(repo_root, rev, &normalized_anchor.path, max_file_bytes)
-            .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius));
+    if let Some(rev) = source.head_ref.map(str::trim).filter(|rev| !rev.is_empty()) {
+        let primary = git_show_bounded(
+            source.repo_root,
+            rev,
+            &normalized_anchor.path,
+            source.max_file_bytes,
+        )
+        .and_then(|blob| extract_line_window(&blob, &normalized_anchor, source.radius));
         if primary.is_ok() {
             return primary.map_err(|err| err.to_string());
         }
-        if let Some(base) = base_ref
+        if let Some(base) = source
+            .base_ref
             .map(str::trim)
             .filter(|b| !b.is_empty() && *b != rev)
-            && let Ok(excerpt) =
-                git_show_bounded(repo_root, base, &normalized_anchor.path, max_file_bytes)
-                    .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius))
+            && let Ok(excerpt) = git_show_bounded(
+                source.repo_root,
+                base,
+                &normalized_anchor.path,
+                source.max_file_bytes,
+            )
+            .and_then(|blob| extract_line_window(&blob, &normalized_anchor, source.radius))
         {
             return Ok(excerpt);
         }
         return primary.map_err(|err| err.to_string());
     }
-    read_line_window_bounded(repo_root, &normalized_anchor, radius, max_file_bytes)
-        .map_err(|err| err.to_string())
+    read_line_window_bounded(
+        source.repo_root,
+        &normalized_anchor,
+        source.radius,
+        source.max_file_bytes,
+    )
+    .map_err(|err| err.to_string())
 }
 
 #[cfg(not(feature = "native"))]
 fn read_verifier_excerpt(
-    _repo_root: &Path,
-    _head_ref: Option<&str>,
-    _base_ref: Option<&str>,
+    _source: &ExcerptSource<'_>,
     _anchor: &CodeAnchor,
-    _radius: u32,
-    _max_file_bytes: usize,
 ) -> Result<String, String> {
     Err("local source excerpts require the 'native' feature".to_owned())
 }
@@ -258,15 +295,14 @@ pub fn build_verifier_evidence_pack(
     max_file_bytes: usize,
 ) -> String {
     let candidates = unique_candidates(findings);
-    render_verifier_evidence_pack(
+    let source = ExcerptSource {
         repo_root,
-        None,
-        None,
-        &candidates,
-        &[],
+        head_ref: None,
+        base_ref: None,
         radius,
         max_file_bytes,
-    )
+    };
+    render_verifier_evidence_pack(&source, &candidates, &[])
 }
 
 fn truncate_peer_reason(text: &str, max_chars: usize) -> String {
@@ -354,13 +390,9 @@ fn append_peer_ruled_out_section(
 }
 
 fn render_verifier_evidence_pack(
-    repo_root: &Path,
-    head_ref: Option<&str>,
-    base_ref: Option<&str>,
+    source: &ExcerptSource<'_>,
     candidates: &[(usize, &Finding<CodePrDomain>)],
     ruled_out: &[RuledOut<CodePrDomain>],
-    radius: u32,
-    max_file_bytes: usize,
 ) -> String {
     let mut out = String::with_capacity(candidates.len().saturating_mul(512));
     out.push_str("# Candidate Findings & Pre-Loaded Source Excerpts\n");
@@ -386,14 +418,7 @@ fn render_verifier_evidence_pack(
                     "- anchor: {}:{}..={}",
                     anchor.path, anchor.start_line, anchor.end_line
                 );
-                match read_verifier_excerpt(
-                    repo_root,
-                    head_ref,
-                    base_ref,
-                    anchor,
-                    radius,
-                    max_file_bytes,
-                ) {
+                match read_verifier_excerpt(source, anchor) {
                     Ok(excerpt) => {
                         let fence = markdown_code_fence(&excerpt);
                         let nl = if excerpt.ends_with('\n') { "" } else { "\n" };
@@ -438,15 +463,14 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         );
         #[cfg(not(feature = "native"))]
         let resolved_base = ctx.review().base_ref.clone();
-        let evidence_pack = render_verifier_evidence_pack(
-            &ctx.review().repo_root,
-            Some(ctx.review().head_ref.as_str()),
-            Some(resolved_base.as_str()),
-            &candidates,
-            ruled_out,
-            self.excerpt_radius,
-            self.max_file_bytes,
-        );
+        let source = ExcerptSource {
+            repo_root: &ctx.review().repo_root,
+            head_ref: Some(ctx.review().head_ref.as_str()),
+            base_ref: Some(resolved_base.as_str()),
+            radius: self.excerpt_radius,
+            max_file_bytes: self.max_file_bytes,
+        };
+        let evidence_pack = render_verifier_evidence_pack(&source, &candidates, ruled_out);
         let task_instructions = build_verifier_task_instructions(self.isolation.is_some());
         let user_prompt = format!("{task_instructions}\n\n{evidence_pack}");
         let (messages, raw_content) = if let Some(isolation) = &self.isolation {
@@ -500,26 +524,6 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         .map_err(|err| VerifierError::new(err.to_string()))?;
         Ok(verdicts)
     }
-}
-
-#[derive(Deserialize)]
-struct RawVerdicts {
-    verdicts: Vec<RawVerdict>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CandidateIdField {
-    Int(u64),
-    Str(String),
-}
-
-#[derive(Deserialize)]
-struct RawVerdict {
-    id: Option<CandidateIdField>,
-    fingerprint: Option<String>,
-    decision: String,
-    reason: Option<String>,
 }
 
 fn decode_and_validate_verdicts(
@@ -687,68 +691,52 @@ mod tests {
             run_test_git(&root, &["commit", "-m", "delete file"])?;
             let head_sha = run_test_git(&root, &["rev-parse", "HEAD"])?;
 
+            let git_source = ExcerptSource {
+                repo_root: &root,
+                head_ref: Some(&head_sha),
+                base_ref: Some(&base_sha),
+                radius: 5,
+                max_file_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            };
+            let disk_source = ExcerptSource {
+                repo_root: &root,
+                head_ref: None,
+                base_ref: None,
+                radius: 5,
+                max_file_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            };
+
             // Deleted file absent at head_ref falls back cleanly to base_ref.
             let deleted_anchor = CodeAnchor::single_line("src/deleted.rs", 1);
-            let deleted_excerpt = read_verifier_excerpt(
-                &root,
-                Some(&head_sha),
-                Some(&base_sha),
-                &deleted_anchor,
-                5,
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )?;
+            let deleted_excerpt = read_verifier_excerpt(&git_source, &deleted_anchor)?;
             assert_eq!(deleted_excerpt, "1: pub fn removed_fn() {}");
 
             // Exists on disk in working tree, but NOT in committed head_ref or base_ref.
             fs::write(root.join("src/untracked.rs"), "pub fn stale_disk() {}\n")?;
             let anchor = CodeAnchor::single_line("src/untracked.rs", 1);
 
-            let with_head_ref = read_verifier_excerpt(
-                &root,
-                Some(&head_sha),
-                Some(&base_sha),
-                &anchor,
-                5,
-                DEFAULT_MAX_OUTPUT_BYTES,
-            );
+            let with_head_ref = read_verifier_excerpt(&git_source, &anchor);
             assert!(
                 with_head_ref.is_err(),
                 "expected error when file is absent at head_ref and base_ref, got {with_head_ref:?}"
             );
 
-            let without_head_ref =
-                read_verifier_excerpt(&root, None, None, &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES)?;
+            let without_head_ref = read_verifier_excerpt(&disk_source, &anchor)?;
             assert_eq!(without_head_ref, "1: pub fn stale_disk() {}");
 
             // Leading whitespace and repeated `./` normalize cleanly while absolute and `..` paths fail closed.
             let dot_slash = CodeAnchor::single_line("  ././src/tracked.rs  ", 1);
-            let tracked_excerpt = read_verifier_excerpt(
-                &root,
-                Some(&head_sha),
-                Some(&base_sha),
-                &dot_slash,
-                5,
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )?;
+            let tracked_excerpt = read_verifier_excerpt(&git_source, &dot_slash)?;
             assert_eq!(tracked_excerpt, "1: pub fn tracked() {}");
 
             for unsafe_path in ["/etc/passwd", "  /etc/passwd  ", "../escape.rs"] {
                 let bad = CodeAnchor::single_line(unsafe_path, 1);
                 assert!(
-                    read_verifier_excerpt(
-                        &root,
-                        Some(&head_sha),
-                        Some(&base_sha),
-                        &bad,
-                        5,
-                        DEFAULT_MAX_OUTPUT_BYTES
-                    )
-                    .is_err(),
+                    read_verifier_excerpt(&git_source, &bad).is_err(),
                     "unsafe path '{unsafe_path}' must be rejected at head_ref"
                 );
                 assert!(
-                    read_verifier_excerpt(&root, None, None, &bad, 5, DEFAULT_MAX_OUTPUT_BYTES)
-                        .is_err(),
+                    read_verifier_excerpt(&disk_source, &bad).is_err(),
                     "unsafe path '{unsafe_path}' must be rejected on working tree"
                 );
             }

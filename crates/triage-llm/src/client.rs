@@ -329,6 +329,31 @@ impl LlmClient for MockLlmClient {
     }
 }
 
+#[cfg(feature = "native")]
+struct AttemptError {
+    error: LlmError,
+    retry_cap: Option<u32>,
+    retry_after: Option<Duration>,
+}
+
+#[cfg(feature = "native")]
+impl AttemptError {
+    const fn fatal(error: LlmError) -> Self {
+        Self {
+            error,
+            retry_cap: Some(0),
+            retry_after: None,
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+enum SseReadOutcome {
+    Completed(SseStreamDecoder),
+    DecoderError(LlmError),
+    DeadlineExceeded { reasoning_only: bool },
+}
+
 /// Live synchronous OpenAI-compatible `/v1/chat/completions` client backed by `ureq`.
 #[cfg(feature = "native")]
 pub struct OpenAiCompatClient {
@@ -619,24 +644,6 @@ fn build_agent(
 }
 
 #[cfg(feature = "native")]
-struct AttemptError {
-    error: LlmError,
-    retry_cap: Option<u32>,
-    retry_after: Option<Duration>,
-}
-
-#[cfg(feature = "native")]
-impl AttemptError {
-    const fn fatal(error: LlmError) -> Self {
-        Self {
-            error,
-            retry_cap: Some(0),
-            retry_after: None,
-        }
-    }
-}
-
-#[cfg(feature = "native")]
 fn classify_sse_decode_error(err: LlmError) -> AttemptError {
     let limit = if is_empty_sse_stream_error(&err) {
         MAX_EMPTY_SSE_RETRIES
@@ -894,13 +901,6 @@ fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, LlmError> {
         )));
     }
     Ok(certs)
-}
-
-#[cfg(feature = "native")]
-enum SseReadOutcome {
-    Completed(SseStreamDecoder),
-    DecoderError(LlmError),
-    DeadlineExceeded { reasoning_only: bool },
 }
 
 #[cfg(feature = "native")]

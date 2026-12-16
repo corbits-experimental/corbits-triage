@@ -11,14 +11,6 @@ use triage_llm::prefix::{build_shared_prefix, extend_prefix};
 use triage_proto::artifact::{ArtifactReader, Audience};
 use triage_proto::hooks::StageError;
 
-struct RankedDiffFile<'a> {
-    tier: u8,
-    churn: u32,
-    idx: usize,
-    est_bytes: usize,
-    file: &'a DiffFile,
-}
-
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
 pub const MAX_INLINED_DIFF_BYTES: usize = 256 * 1024;
@@ -26,6 +18,14 @@ const MAX_OMITTED_SUMMARY_FILES: usize = 200;
 const MAX_OVERFLOW_FILE_BYTES: usize = 40 * 1024;
 const MAX_RENDERED_CHANGED_FILES: usize = 120;
 const MIN_OVERFLOW_FILE_BYTES: usize = 12 * 1024;
+
+struct RankedDiffFile<'a> {
+    tier: u8,
+    churn: u32,
+    idx: usize,
+    est_bytes: usize,
+    file: &'a DiffFile,
+}
 
 /// Builds the shared `Audience::Lean` system prompt prefix from `system_base`, `diff`,
 /// and lean gathered artifacts.

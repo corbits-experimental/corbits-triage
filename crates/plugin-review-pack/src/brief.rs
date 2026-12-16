@@ -48,6 +48,35 @@ pub struct LlmBriefSynthesizer {
     reasoning_effort: Option<ReasoningEffort>,
 }
 
+struct BriefPromptContext<'a> {
+    findings: &'a [BriefFinding<CodePrDomain>],
+    changed_files: Option<&'a ChangedFilesArtifact>,
+    docs: Option<&'a DocsBundleArtifact>,
+    verification: &'a VerificationStatus,
+    failed_analyzers: &'a [AnalyzerFailure],
+    blocking: bool,
+    outcome: &'a PrOutcome,
+}
+
+#[derive(Deserialize)]
+struct RawBrief {
+    summary: String,
+    open_questions: Option<OneOrMany>,
+    route_to_person: Option<RawRoute>,
+}
+
+#[derive(Deserialize)]
+struct RawRoute {
+    owner: Option<String>,
+    reason: Option<String>,
+}
+
+struct DecodedBrief {
+    summary: String,
+    open_questions: Vec<String>,
+    route_to_person: Option<(String, String)>,
+}
+
 impl LlmBriefSynthesizer {
     /// Creates an [`LlmBriefSynthesizer`] backed by `client` and `model`.
     #[must_use]
@@ -111,33 +140,30 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
 
         sort_brief_findings(&mut brief_findings);
 
-        let (mut has_actionable, mut blocking) = (false, false);
-        for bf in &brief_findings {
-            has_actionable |= bf
-                .finding
-                .ext
-                .severity
-                .requires_author_fix(bf.effective_mode);
-            if matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block) {
-                blocking |= policy
-                    .ext
-                    .blocking_policy
-                    .is_blocking(bf.effective_mode, bf.finding.ext.severity);
-            }
-        }
-        let default_outcome = compute_default_outcome(has_actionable, &input.failed_analyzers);
+        let verdict_flags = policy.ext.blocking_policy.summarize_verdict(
+            brief_findings
+                .iter()
+                .map(|bf| (bf.effective_mode, bf.finding.ext.severity)),
+        );
+        let failed_ids: Vec<&str> = input
+            .failed_analyzers
+            .iter()
+            .map(|f| f.plugin_id.as_str())
+            .collect();
+        let default_outcome = PrOutcome::default_for_run(verdict_flags.has_actionable, &failed_ids);
 
+        let prompt_ctx = BriefPromptContext {
+            findings: &brief_findings,
+            changed_files: changed_files.as_ref().map(|r| &r.payload),
+            docs: docs.as_ref().map(|r| &r.payload),
+            verification: &input.verification,
+            failed_analyzers: &input.failed_analyzers,
+            blocking: verdict_flags.blocking,
+            outcome: &default_outcome,
+        };
         let messages = vec![
             ChatMessage::system(BRIEF_SYSTEM_PROMPT),
-            ChatMessage::user(build_brief_prompt(
-                &brief_findings,
-                changed_files.as_ref().map(|r| &r.payload),
-                docs.as_ref().map(|r| &r.payload),
-                &input.verification,
-                &input.failed_analyzers,
-                blocking,
-                &default_outcome,
-            )),
+            ChatMessage::user(build_brief_prompt(&prompt_ctx)),
         ];
         let raw_content = match self.client.complete(&ChatRequest {
             model: self.model.clone(),
@@ -178,7 +204,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             None => default_outcome,
         };
         Ok(Brief {
-            blocking,
+            blocking: verdict_flags.blocking,
             outcome,
             summary: decoded.summary,
             findings: brief_findings,
@@ -186,29 +212,6 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             renderable_keys,
             failed_analyzers: input.failed_analyzers.clone(),
         })
-    }
-}
-
-fn compute_default_outcome(
-    has_actionable: bool,
-    failed_analyzers: &[AnalyzerFailure],
-) -> PrOutcome {
-    if has_actionable {
-        return PrOutcome::AuthorFix;
-    }
-    if failed_analyzers.is_empty() {
-        return PrOutcome::Pass;
-    }
-    let failed_ids: Vec<&str> = failed_analyzers
-        .iter()
-        .map(|f| f.plugin_id.as_str())
-        .collect();
-    PrOutcome::RouteToPerson {
-        owner: "Code Reviewer".to_owned(),
-        reason: format!(
-            "Partial review only: analyzer lens(es) failed ({}).",
-            failed_ids.join(", ")
-        ),
     }
 }
 
@@ -225,44 +228,40 @@ fn sort_brief_findings(brief_findings: &mut [BriefFinding<CodePrDomain>]) {
     });
 }
 
-fn build_brief_prompt(
-    findings: &[BriefFinding<CodePrDomain>],
-    changed_files: Option<&ChangedFilesArtifact>,
-    docs: Option<&DocsBundleArtifact>,
-    verification: &VerificationStatus,
-    failed_analyzers: &[AnalyzerFailure],
-    blocking: bool,
-    outcome: &PrOutcome,
-) -> String {
+fn build_brief_prompt(ctx: &BriefPromptContext<'_>) -> String {
     let mut out = format!(
-        "Outcome: {outcome:?}\nBlocking: {blocking}\n\
-         Never describe non-blocking findings as \"blocking\" when Blocking is false.\n"
+        "Outcome: {:?}\nBlocking: {}\n\
+         Never describe non-blocking findings as \"blocking\" when Blocking is false.\n",
+        ctx.outcome, ctx.blocking
     );
-    if !failed_analyzers.is_empty() {
+    if !ctx.failed_analyzers.is_empty() {
         out.push_str("\n## Failed Analyzers (Partial Review)\n");
         out.push_str(
             "The following analyzer lenses failed during this run; note the incomplete coverage and do not claim the review is clean or complete.\n",
         );
-        for fail in failed_analyzers {
+        for fail in ctx.failed_analyzers {
             let _ = writeln!(out, "- {}: {}", fail.plugin_id, fail.error);
         }
     }
-    if changed_files.is_some_and(|cf| cf.files.len() >= LARGE_PR_CHANGED_FILES_THRESHOLD) {
+    if ctx
+        .changed_files
+        .is_some_and(|cf| cf.files.len() >= LARGE_PR_CHANGED_FILES_THRESHOLD)
+    {
         out.push_str(
             "Include a 1-sentence recommended starting order for the reviewer based on the highest-impact changed files.\n",
         );
     }
     let is_fallback = matches!(
-        verification,
+        ctx.verification,
         VerificationStatus::FallbackPreservedRaw { .. }
     );
-    if let VerificationStatus::FallbackPreservedRaw { reason, raw_count } = verification {
+    if let VerificationStatus::FallbackPreservedRaw { reason, raw_count } = ctx.verification {
         let _ = writeln!(
             out,
             "Verification fallback: skeptic verification failed and preserved {raw_count} unverified raw finding(s) ({reason})."
         );
     }
-    if let Some(cf) = changed_files
+    if let Some(cf) = ctx.changed_files
         && !cf.files.is_empty()
     {
         let _ = writeln!(out, "\n## Changed Files ({})", cf.files.len());
@@ -278,7 +277,7 @@ fn build_brief_prompt(
             let _ = writeln!(out, "- ... and {extra} more file(s)");
         }
     }
-    if let Some(bundle) = docs
+    if let Some(bundle) = ctx.docs
         && !bundle.docs.is_empty()
     {
         out.push_str("\n## Linked Context\n");
@@ -295,13 +294,18 @@ fn build_brief_prompt(
     } else {
         out.push_str("\n## Verified Visible Findings\n");
     }
+    append_visible_findings_section(&mut out, ctx.findings);
+    out
+}
+
+fn append_visible_findings_section(out: &mut String, findings: &[BriefFinding<CodePrDomain>]) {
     let visible: Vec<&BriefFinding<CodePrDomain>> = findings
         .iter()
         .filter(|bf| matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block))
         .collect();
     if visible.is_empty() {
         out.push_str("- (none)\n");
-        return out;
+        return;
     }
     for kind in SIGNAL_KIND_ORDER {
         let mut group = visible
@@ -331,26 +335,6 @@ fn build_brief_prompt(
             );
         }
     }
-    out
-}
-
-#[derive(Deserialize)]
-struct RawBrief {
-    summary: String,
-    open_questions: Option<OneOrMany>,
-    route_to_person: Option<RawRoute>,
-}
-
-#[derive(Deserialize)]
-struct RawRoute {
-    owner: Option<String>,
-    reason: Option<String>,
-}
-
-struct DecodedBrief {
-    summary: String,
-    open_questions: Vec<String>,
-    route_to_person: Option<(String, String)>,
 }
 
 fn decode_brief_response(raw: &str) -> Result<DecodedBrief, String> {
@@ -402,29 +386,29 @@ mod tests {
     #[test]
     fn brief_prompt_includes_explicit_blocking_status_and_large_pr_starting_order() {
         let small = changed_files_with(14);
-        let small_prompt = build_brief_prompt(
-            &[],
-            Some(&small),
-            None,
-            &VerificationStatus::NotRun,
-            &[],
-            false,
-            &PrOutcome::AuthorFix,
-        );
+        let small_prompt = build_brief_prompt(&BriefPromptContext {
+            findings: &[],
+            changed_files: Some(&small),
+            docs: None,
+            verification: &VerificationStatus::NotRun,
+            failed_analyzers: &[],
+            blocking: false,
+            outcome: &PrOutcome::AuthorFix,
+        });
         assert!(small_prompt.contains("Blocking: false\n"));
         assert!(small_prompt.contains("Never describe non-blocking findings as \"blocking\""));
         assert!(!small_prompt.contains("recommended starting order"));
 
         let large = changed_files_with(15);
-        let large_prompt = build_brief_prompt(
-            &[],
-            Some(&large),
-            None,
-            &VerificationStatus::NotRun,
-            &[],
-            true,
-            &PrOutcome::AuthorFix,
-        );
+        let large_prompt = build_brief_prompt(&BriefPromptContext {
+            findings: &[],
+            changed_files: Some(&large),
+            docs: None,
+            verification: &VerificationStatus::NotRun,
+            failed_analyzers: &[],
+            blocking: true,
+            outcome: &PrOutcome::AuthorFix,
+        });
         assert!(large_prompt.contains("Blocking: true\n"));
         assert!(large_prompt.contains("recommended starting order"));
     }
@@ -482,18 +466,18 @@ mod tests {
             )?,
         ];
 
-        let prompt = build_brief_prompt(
-            &findings,
-            None,
-            None,
-            &VerificationStatus::Verified {
+        let prompt = build_brief_prompt(&BriefPromptContext {
+            findings: &findings,
+            changed_files: None,
+            docs: None,
+            verification: &VerificationStatus::Verified {
                 kept: 4,
                 dismissed: 0,
             },
-            &[],
-            false,
-            &PrOutcome::AuthorFix,
-        );
+            failed_analyzers: &[],
+            blocking: false,
+            outcome: &PrOutcome::AuthorFix,
+        });
         let idx_intent = prompt
             .find("### Intent & Drift")
             .ok_or("missing intent heading")?;

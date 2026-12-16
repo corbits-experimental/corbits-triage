@@ -337,7 +337,7 @@ impl ShellAgentSession {
     ///
     /// Returns [`LlmError::InvalidRequest`] if the session is not awaiting an LLM response,
     /// [`LlmError::MaxTurnsExceeded`] if the final turn emitted tool calls,
-    /// [`LlmError::ApiError`] if the duplicate-loop wrap-up turn emitted tool calls, or
+    /// [`LlmError::ApiError`] if a duplicate-loop or invalid-tool wrap-up turn emitted tool calls, or
     /// [`LlmError::SandboxViolation`] / [`LlmError::ApprovalRequired`] if [`Access`] rejects a
     /// shell command.
     pub fn apply_llm_response(&mut self, response: ChatResponse) -> Result<(), LlmError> {

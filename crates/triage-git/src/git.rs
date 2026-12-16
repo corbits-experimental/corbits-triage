@@ -64,6 +64,53 @@ impl GitError {
     }
 }
 
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill_now(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        let Some(child) = self.0.as_mut() else {
+            return Err(io::Error::other("child process already reaped"));
+        };
+        let status = child.wait()?;
+        self.0 = None;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GitRunOptions {
+    max_bytes: usize,
+    allow_exit_one: bool,
+    truncate_on_limit: bool,
+    lossy_utf8: bool,
+}
+
+impl GitRunOptions {
+    const fn strict(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            allow_exit_one: false,
+            truncate_on_limit: false,
+            lossy_utf8: false,
+        }
+    }
+}
+
 fn validate_git_ref(rev: &str) -> Result<(), GitError> {
     let reason = if rev.is_empty() {
         Some("ref must not be empty")
@@ -131,34 +178,6 @@ fn validate_relative_path(path: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn kill_now(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-        }
-    }
-
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        let Some(child) = self.0.as_mut() else {
-            return Err(io::Error::other("child process already reaped"));
-        };
-        let status = child.wait()?;
-        self.0 = None;
-        Ok(status)
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn read_bounded<R: io::Read>(reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut buf = Vec::new();
@@ -173,25 +192,6 @@ fn read_capped_and_drain<R: io::Read>(mut reader: R, limit: usize) -> io::Result
     reader.by_ref().take(cap).read_to_end(&mut buf)?;
     let _ = io::copy(&mut reader, &mut io::sink());
     Ok(buf)
-}
-
-#[derive(Clone, Copy)]
-struct GitRunOptions {
-    max_bytes: usize,
-    allow_exit_one: bool,
-    truncate_on_limit: bool,
-    lossy_utf8: bool,
-}
-
-impl GitRunOptions {
-    const fn strict(max_bytes: usize) -> Self {
-        Self {
-            max_bytes,
-            allow_exit_one: false,
-            truncate_on_limit: false,
-            lossy_utf8: false,
-        }
-    }
 }
 
 fn run_git_bounded(
@@ -335,6 +335,36 @@ pub fn git_diff_bounded_paths(
     )
 }
 
+fn run_git_numstat_z(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    run_git_bounded(
+        repo_root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            base_ref,
+            head_ref,
+            "--",
+        ],
+        GitRunOptions {
+            max_bytes,
+            allow_exit_one: false,
+            truncate_on_limit: true,
+            lossy_utf8: true,
+        },
+    )
+}
+
 /// Builds a hunk-less [`ParsedDiff`] from `git diff --name-status -z` and
 /// `git diff --numstat -z` so oversized diffs degrade gracefully without losing
 /// file status, rename paths, or line-count stats.
@@ -373,23 +403,7 @@ pub fn git_diff_summary_parsed(
         ],
         opts,
     )?;
-    let numstat_raw = run_git_bounded(
-        repo_root,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--numstat",
-            "-z",
-            base_ref,
-            head_ref,
-            "--",
-        ],
-        opts,
-    )?;
+    let numstat_raw = run_git_numstat_z(repo_root, base_ref, head_ref, max_bytes)?;
     Ok(parse_summary_diff_z(&name_status_raw, &numstat_raw))
 }
 
@@ -407,28 +421,7 @@ pub fn git_diff_numstat_churn(
 ) -> Result<BTreeMap<String, u64>, GitError> {
     validate_git_ref(base_ref)?;
     validate_git_ref(head_ref)?;
-    let raw = run_git_bounded(
-        repo_root,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--numstat",
-            "-z",
-            base_ref,
-            head_ref,
-            "--",
-        ],
-        GitRunOptions {
-            max_bytes,
-            allow_exit_one: false,
-            truncate_on_limit: true,
-            lossy_utf8: true,
-        },
-    )?;
+    let raw = run_git_numstat_z(repo_root, base_ref, head_ref, max_bytes)?;
     Ok(parse_numstat_z(&raw)
         .into_iter()
         .map(|(path, (adds, dels))| (path, u64::from(adds).saturating_add(u64::from(dels))))

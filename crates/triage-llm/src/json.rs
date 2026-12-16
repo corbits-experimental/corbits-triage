@@ -24,19 +24,6 @@ const SHELL_TOOLS_JSON: &str = "[{\"type\":\"function\",\"function\":{\"name\":\
 pub(crate) const EMPTY_SSE_STREAM_ERROR: &str =
     "SSE stream completed without content or tool_calls";
 
-/// Reports whether `err` represents an empty or reasoning-only SSE stream
-/// that completed without emitting visible content or tool calls.
-#[must_use]
-pub fn is_empty_sse_stream_error(err: &LlmError) -> bool {
-    matches!(err, LlmError::JsonParse { detail, .. } if detail == EMPTY_SSE_STREAM_ERROR)
-}
-
-pub(crate) fn parse_shell_command_args(raw: &str) -> Result<String, String> {
-    serde_json::from_str::<ShellArgs<'_>>(raw)
-        .map(|args| args.command.into_owned())
-        .map_err(|err| err.to_string())
-}
-
 #[derive(Serialize)]
 struct WireOutMessage<'a> {
     role: &'static str,
@@ -127,161 +114,6 @@ impl WireUsage {
                 .unwrap_or(0),
         }
     }
-}
-
-/// Serializes a [`ChatRequest`] into an OpenAI-compatible `/v1/chat/completions` JSON body.
-///
-/// # Errors
-///
-/// Returns [`LlmError::JsonParse`] if JSON serialization fails.
-pub fn encode_chat_request(request: &ChatRequest, stream: bool) -> Result<String, LlmError> {
-    let model = serde_json::to_string(&request.model).map_err(|e| serde_parse_err(&e))?;
-    let msgs = request
-        .messages
-        .iter()
-        .map(to_wire_message)
-        .collect::<Result<Vec<_>, _>>()?;
-    let msgs_json = serde_json::to_string(&msgs).map_err(|e| serde_parse_err(&e))?;
-    let mut out = format!("{{\"model\":{model},\"messages\":{msgs_json},\"temperature\":");
-    let (whole, frac) = (
-        request.temperature_milli / 1000,
-        request.temperature_milli % 1000,
-    );
-    if frac == 0 {
-        let _ = write!(out, "{whole}");
-    } else if frac.is_multiple_of(100) {
-        let _ = write!(out, "{whole}.{}", frac / 100);
-    } else if frac.is_multiple_of(10) {
-        let _ = write!(out, "{whole}.{:02}", frac / 10);
-    } else {
-        let _ = write!(out, "{whole}.{frac:03}");
-    }
-    if let Some(max_tokens) = request.max_output_tokens {
-        let _ = write!(out, ",\"max_tokens\":{max_tokens}");
-    }
-    if request.json_mode {
-        out.push_str(",\"response_format\":{\"type\":\"json_object\"}");
-    }
-    if request.enable_shell_tool {
-        out.push_str(",\"tools\":");
-        out.push_str(SHELL_TOOLS_JSON);
-    }
-    if let Some(effort) = request.reasoning_effort {
-        let _ = write!(out, ",\"reasoning_effort\":\"{}\"", effort.as_str());
-    }
-    if stream {
-        out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    }
-    out.push('}');
-    Ok(out)
-}
-
-fn to_wire_message(msg: &ChatMessage) -> Result<WireOutMessage<'_>, LlmError> {
-    let tool_calls = msg
-        .tool_calls
-        .iter()
-        .map(|call| {
-            let arguments = if let Some(raw) = &call.raw_arguments {
-                Cow::Borrowed(raw.as_str())
-            } else if call.name == SHELL_TOOL_NAME {
-                Cow::Owned(encode_shell_args(&call.command)?)
-            } else if call.command.is_empty() {
-                Cow::Borrowed("{}")
-            } else {
-                Cow::Owned(encode_shell_args(&call.command)?)
-            };
-            Ok(WireOutToolCall {
-                id: &call.id,
-                r#type: "function",
-                function: WireOutFnCall {
-                    name: &call.name,
-                    arguments,
-                },
-            })
-        })
-        .collect::<Result<Vec<_>, LlmError>>()?;
-    let omit_content =
-        msg.role == ChatRole::Assistant && !msg.tool_calls.is_empty() && msg.content.is_empty();
-    Ok(WireOutMessage {
-        role: msg.role.as_str(),
-        tool_call_id: (msg.role == ChatRole::Tool)
-            .then_some(msg.tool_call_id.as_deref())
-            .flatten(),
-        content: (!omit_content).then_some(msg.content.as_str()),
-        tool_calls,
-    })
-}
-
-fn encode_shell_args(command: &str) -> Result<String, LlmError> {
-    serde_json::to_string(&ShellArgs {
-        command: Cow::Borrowed(command),
-    })
-    .map_err(|e| serde_parse_err(&e))
-}
-
-/// Decodes an OpenAI-compatible `/v1/chat/completions` JSON body into a [`ChatResponse`].
-///
-/// # Errors
-///
-/// Returns [`LlmError::ApiError`] if the payload carries an API `error` object without
-/// completion choices, or [`LlmError::JsonParse`] if syntax or required fields are invalid.
-pub fn decode_chat_response(raw: &str) -> Result<ChatResponse, LlmError> {
-    let env: WireEnvelope = serde_json::from_str(raw).map_err(|e| serde_parse_err(&e))?;
-    if let Some(err_val) = env.error
-        && env.choices.is_none()
-    {
-        return Err(LlmError::ApiError {
-            status_code: None,
-            body: extract_api_error_message(&err_val),
-        });
-    }
-    let message = env
-        .choices
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'choices'"))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| LlmError::json_parse(0, "'choices' array must not be empty"))?
-        .message
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'choices[0].message'"))?;
-    let tool_calls = message
-        .tool_calls
-        .unwrap_or_default()
-        .into_iter()
-        .map(decode_wire_tool_call)
-        .collect::<Result<Vec<_>, _>>()?;
-    let content = match message.content {
-        Some(text) => text,
-        None if !tool_calls.is_empty() => String::new(),
-        None => {
-            return Err(LlmError::json_parse(
-                0,
-                "missing required field 'choices[0].message.content'",
-            ));
-        }
-    };
-    Ok(ChatResponse {
-        content,
-        tool_calls,
-        usage: env
-            .usage
-            .map_or_else(TokenUsage::default, WireUsage::into_token_usage),
-    })
-}
-
-fn decode_wire_tool_call(tc: WireToolDelta) -> Result<ToolCall, LlmError> {
-    let id = tc
-        .id
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'id'"))?;
-    let func = tc
-        .function
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'tool_calls[].function'"))?;
-    let name = func
-        .name
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'name'"))?;
-    let args = func
-        .arguments
-        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'arguments'"))?;
-    build_tool_call(id, name, args)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +377,174 @@ impl SseStreamDecoder {
         }
         Ok(())
     }
+}
+
+/// Reports whether `err` represents an empty or reasoning-only SSE stream
+/// that completed without emitting visible content or tool calls.
+#[must_use]
+pub fn is_empty_sse_stream_error(err: &LlmError) -> bool {
+    matches!(err, LlmError::JsonParse { detail, .. } if detail == EMPTY_SSE_STREAM_ERROR)
+}
+
+pub(crate) fn parse_shell_command_args(raw: &str) -> Result<String, String> {
+    serde_json::from_str::<ShellArgs<'_>>(raw)
+        .map(|args| args.command.into_owned())
+        .map_err(|err| err.to_string())
+}
+
+/// Serializes a [`ChatRequest`] into an OpenAI-compatible `/v1/chat/completions` JSON body.
+///
+/// # Errors
+///
+/// Returns [`LlmError::JsonParse`] if JSON serialization fails.
+pub fn encode_chat_request(request: &ChatRequest, stream: bool) -> Result<String, LlmError> {
+    let model = serde_json::to_string(&request.model).map_err(|e| serde_parse_err(&e))?;
+    let msgs = request
+        .messages
+        .iter()
+        .map(to_wire_message)
+        .collect::<Result<Vec<_>, _>>()?;
+    let msgs_json = serde_json::to_string(&msgs).map_err(|e| serde_parse_err(&e))?;
+    let mut out = format!("{{\"model\":{model},\"messages\":{msgs_json},\"temperature\":");
+    let (whole, frac) = (
+        request.temperature_milli / 1000,
+        request.temperature_milli % 1000,
+    );
+    if frac == 0 {
+        let _ = write!(out, "{whole}");
+    } else if frac.is_multiple_of(100) {
+        let _ = write!(out, "{whole}.{}", frac / 100);
+    } else if frac.is_multiple_of(10) {
+        let _ = write!(out, "{whole}.{:02}", frac / 10);
+    } else {
+        let _ = write!(out, "{whole}.{frac:03}");
+    }
+    if let Some(max_tokens) = request.max_output_tokens {
+        let _ = write!(out, ",\"max_tokens\":{max_tokens}");
+    }
+    if request.json_mode {
+        out.push_str(",\"response_format\":{\"type\":\"json_object\"}");
+    }
+    if request.enable_shell_tool {
+        out.push_str(",\"tools\":");
+        out.push_str(SHELL_TOOLS_JSON);
+    }
+    if let Some(effort) = request.reasoning_effort {
+        let _ = write!(out, ",\"reasoning_effort\":\"{}\"", effort.as_str());
+    }
+    if stream {
+        out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn to_wire_message(msg: &ChatMessage) -> Result<WireOutMessage<'_>, LlmError> {
+    let tool_calls = msg
+        .tool_calls
+        .iter()
+        .map(|call| {
+            let arguments = if let Some(raw) = &call.raw_arguments {
+                Cow::Borrowed(raw.as_str())
+            } else if call.name == SHELL_TOOL_NAME {
+                Cow::Owned(encode_shell_args(&call.command)?)
+            } else if call.command.is_empty() {
+                Cow::Borrowed("{}")
+            } else {
+                Cow::Owned(encode_shell_args(&call.command)?)
+            };
+            Ok(WireOutToolCall {
+                id: &call.id,
+                r#type: "function",
+                function: WireOutFnCall {
+                    name: &call.name,
+                    arguments,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, LlmError>>()?;
+    let omit_content =
+        msg.role == ChatRole::Assistant && !msg.tool_calls.is_empty() && msg.content.is_empty();
+    Ok(WireOutMessage {
+        role: msg.role.as_str(),
+        tool_call_id: (msg.role == ChatRole::Tool)
+            .then_some(msg.tool_call_id.as_deref())
+            .flatten(),
+        content: (!omit_content).then_some(msg.content.as_str()),
+        tool_calls,
+    })
+}
+
+fn encode_shell_args(command: &str) -> Result<String, LlmError> {
+    serde_json::to_string(&ShellArgs {
+        command: Cow::Borrowed(command),
+    })
+    .map_err(|e| serde_parse_err(&e))
+}
+
+/// Decodes an OpenAI-compatible `/v1/chat/completions` JSON body into a [`ChatResponse`].
+///
+/// # Errors
+///
+/// Returns [`LlmError::ApiError`] if the payload carries an API `error` object without
+/// completion choices, or [`LlmError::JsonParse`] if syntax or required fields are invalid.
+pub fn decode_chat_response(raw: &str) -> Result<ChatResponse, LlmError> {
+    let env: WireEnvelope = serde_json::from_str(raw).map_err(|e| serde_parse_err(&e))?;
+    if let Some(err_val) = env.error
+        && env.choices.is_none()
+    {
+        return Err(LlmError::ApiError {
+            status_code: None,
+            body: extract_api_error_message(&err_val),
+        });
+    }
+    let message = env
+        .choices
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'choices'"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| LlmError::json_parse(0, "'choices' array must not be empty"))?
+        .message
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'choices[0].message'"))?;
+    let tool_calls = message
+        .tool_calls
+        .unwrap_or_default()
+        .into_iter()
+        .map(decode_wire_tool_call)
+        .collect::<Result<Vec<_>, _>>()?;
+    let content = match message.content {
+        Some(text) => text,
+        None if !tool_calls.is_empty() => String::new(),
+        None => {
+            return Err(LlmError::json_parse(
+                0,
+                "missing required field 'choices[0].message.content'",
+            ));
+        }
+    };
+    Ok(ChatResponse {
+        content,
+        tool_calls,
+        usage: env
+            .usage
+            .map_or_else(TokenUsage::default, WireUsage::into_token_usage),
+    })
+}
+
+fn decode_wire_tool_call(tc: WireToolDelta) -> Result<ToolCall, LlmError> {
+    let id = tc
+        .id
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'id'"))?;
+    let func = tc
+        .function
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'tool_calls[].function'"))?;
+    let name = func
+        .name
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'name'"))?;
+    let args = func
+        .arguments
+        .ok_or_else(|| LlmError::json_parse(0, "missing required field 'arguments'"))?;
+    build_tool_call(id, name, args)
 }
 
 /// Decodes a complete Server-Sent Events (`text/event-stream`) `/v1/chat/completions` body,

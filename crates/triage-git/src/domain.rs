@@ -205,6 +205,32 @@ pub enum PrOutcome {
     RouteToPerson { owner: String, reason: String },
 }
 
+impl PrOutcome {
+    /// Builds the fail-safe human handoff outcome when one or more analyzer lenses failed.
+    #[must_use]
+    pub fn partial_review_handoff(failed_ids: &[&str]) -> Self {
+        Self::RouteToPerson {
+            owner: "Code Reviewer".to_owned(),
+            reason: format!(
+                "Partial review only: analyzer lens(es) failed ({}).",
+                failed_ids.join(", ")
+            ),
+        }
+    }
+
+    /// Computes the deterministic default outcome from actionable findings and failed analyzers.
+    #[must_use]
+    pub fn default_for_run(has_actionable: bool, failed_ids: &[&str]) -> Self {
+        if has_actionable {
+            Self::AuthorFix
+        } else if failed_ids.is_empty() {
+            Self::Pass
+        } else {
+            Self::partial_review_handoff(failed_ids)
+        }
+    }
+}
+
 /// Conclusion status reported on a CI check run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CiConclusion {
@@ -259,6 +285,13 @@ pub enum PrDeliveryMode {
     Both,
 }
 
+/// Aggregated author-action and blocking flags computed across pull-request findings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrVerdictFlags {
+    pub has_actionable: bool,
+    pub blocking: bool,
+}
+
 /// Controls when findings escalate a review brief to blocking status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrBlockingPolicy {
@@ -279,6 +312,22 @@ impl PrBlockingPolicy {
                         && matches!(severity, PrSeverity::Critical))
             }
         }
+    }
+
+    /// Computes `(has_actionable, blocking)` flags across `(effective_mode, severity)` pairs.
+    #[must_use]
+    pub fn summarize_verdict<I>(self, findings: I) -> PrVerdictFlags
+    where
+        I: IntoIterator<Item = (RuleMode, PrSeverity)>,
+    {
+        let mut flags = PrVerdictFlags::default();
+        for (mode, severity) in findings {
+            flags.has_actionable |= severity.requires_author_fix(mode);
+            if matches!(mode, RuleMode::Comment | RuleMode::Block) {
+                flags.blocking |= self.is_blocking(mode, severity);
+            }
+        }
+        flags
     }
 }
 
