@@ -14,8 +14,8 @@ use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
 use triage_proto::stages::{
-    AnchorPlacement, Brief, BriefFinding, BriefStageInput, BriefSynthesizer, ReadOnlyContext,
-    VerificationStatus,
+    AnalyzerFailure, AnchorPlacement, Brief, BriefFinding, BriefStageInput, BriefSynthesizer,
+    ReadOnlyContext, VerificationStatus,
 };
 
 use crate::response::OneOrMany;
@@ -125,11 +125,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
                     .is_blocking(bf.effective_mode, bf.finding.ext.severity);
             }
         }
-        let default_outcome = if has_actionable {
-            PrOutcome::AuthorFix
-        } else {
-            PrOutcome::Pass
-        };
+        let default_outcome = compute_default_outcome(has_actionable, &input.failed_analyzers);
 
         let messages = vec![
             ChatMessage::system(BRIEF_SYSTEM_PROMPT),
@@ -138,6 +134,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
                 changed_files.as_ref().map(|r| &r.payload),
                 docs.as_ref().map(|r| &r.payload),
                 &input.verification,
+                &input.failed_analyzers,
                 blocking,
                 &default_outcome,
             )),
@@ -187,7 +184,31 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             findings: brief_findings,
             open_questions: decoded.open_questions,
             renderable_keys,
+            failed_analyzers: input.failed_analyzers.clone(),
         })
+    }
+}
+
+fn compute_default_outcome(
+    has_actionable: bool,
+    failed_analyzers: &[AnalyzerFailure],
+) -> PrOutcome {
+    if has_actionable {
+        return PrOutcome::AuthorFix;
+    }
+    if failed_analyzers.is_empty() {
+        return PrOutcome::Pass;
+    }
+    let failed_ids: Vec<&str> = failed_analyzers
+        .iter()
+        .map(|f| f.plugin_id.as_str())
+        .collect();
+    PrOutcome::RouteToPerson {
+        owner: "Code Reviewer".to_owned(),
+        reason: format!(
+            "Partial review only: analyzer lens(es) failed ({}).",
+            failed_ids.join(", ")
+        ),
     }
 }
 
@@ -209,6 +230,7 @@ fn build_brief_prompt(
     changed_files: Option<&ChangedFilesArtifact>,
     docs: Option<&DocsBundleArtifact>,
     verification: &VerificationStatus,
+    failed_analyzers: &[AnalyzerFailure],
     blocking: bool,
     outcome: &PrOutcome,
 ) -> String {
@@ -216,6 +238,15 @@ fn build_brief_prompt(
         "Outcome: {outcome:?}\nBlocking: {blocking}\n\
          Never describe non-blocking findings as \"blocking\" when Blocking is false.\n"
     );
+    if !failed_analyzers.is_empty() {
+        out.push_str("\n## Failed Analyzers (Partial Review)\n");
+        out.push_str(
+            "The following analyzer lenses failed during this run; note the incomplete coverage and do not claim the review is clean or complete.\n",
+        );
+        for fail in failed_analyzers {
+            let _ = writeln!(out, "- {}: {}", fail.plugin_id, fail.error);
+        }
+    }
     if changed_files.is_some_and(|cf| cf.files.len() >= LARGE_PR_CHANGED_FILES_THRESHOLD) {
         out.push_str(
             "Include a 1-sentence recommended starting order for the reviewer based on the highest-impact changed files.\n",
@@ -376,6 +407,7 @@ mod tests {
             Some(&small),
             None,
             &VerificationStatus::NotRun,
+            &[],
             false,
             &PrOutcome::AuthorFix,
         );
@@ -389,6 +421,7 @@ mod tests {
             Some(&large),
             None,
             &VerificationStatus::NotRun,
+            &[],
             true,
             &PrOutcome::AuthorFix,
         );
@@ -457,6 +490,7 @@ mod tests {
                 kept: 4,
                 dismissed: 0,
             },
+            &[],
             false,
             &PrOutcome::AuthorFix,
         );
@@ -541,6 +575,7 @@ mod tests {
                 kept: 4,
                 dismissed: 0,
             },
+            failed_analyzers: Vec::new(),
         };
         let plan = ReviewPlan {
             run_id: RunId::parse("run-brief-sev")?,

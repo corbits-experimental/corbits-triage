@@ -68,7 +68,8 @@ pub enum ExecutionMode {
 }
 
 /// Raw output produced by a single [`crate::stages::Analyzer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
 pub struct AnalyzerOutput<D: TriageDomain> {
     pub plugin_id: PluginId,
     pub plugin_version: PluginVersion,
@@ -76,6 +77,8 @@ pub struct AnalyzerOutput<D: TriageDomain> {
     pub findings: Vec<Finding<D>>,
     pub ruled_out: Vec<RuledOut<D>>,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 /// Enforcement posture for an individual rule or wildcard pattern.

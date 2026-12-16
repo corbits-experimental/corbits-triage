@@ -234,7 +234,8 @@ fn build_guest_timeout_script(timeout: Duration) -> String {
     let secs = timeout
         .as_secs()
         .saturating_add(u64::from(timeout.subsec_nanos() > 0))
-        .max(1);
+        .max(1)
+        .saturating_add(2);
     format!(
         "if command -v timeout >/dev/null 2>&1; then \
            exec timeout -k 2 {secs} /bin/sh -c \"$1\"; \
@@ -969,7 +970,7 @@ mod tests {
         assert!(without_scratch.iter().any(|arg| arg == "--name"));
 
         let guest_script = build_guest_timeout_script(Duration::from_millis(2_500));
-        assert!(guest_script.contains("timeout -k 2 3 /bin/sh -c \"$1\""));
+        assert!(guest_script.contains("timeout -k 2 5 /bin/sh -c \"$1\""));
         assert!(next_container_name().starts_with("triage-"));
         Ok(())
     }

@@ -31,7 +31,7 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
 {
     fn after(
         &self,
-        _input: &BriefStageInput<CodePrDomain>,
+        input: &BriefStageInput<CodePrDomain>,
         mut brief: Brief<CodePrDomain>,
         ctx: &ReadOnlyContext<CodePrDomain>,
     ) -> Result<Brief<CodePrDomain>, HookError> {
@@ -74,11 +74,33 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
             }
         }
 
+        if brief.failed_analyzers.is_empty() && !input.failed_analyzers.is_empty() {
+            brief.failed_analyzers.clone_from(&input.failed_analyzers);
+        }
+        let has_failed_analyzers = !brief.failed_analyzers.is_empty();
         brief.blocking = should_block;
         if has_actionable && brief.outcome == PrOutcome::Pass {
             brief.outcome = PrOutcome::AuthorFix;
-        } else if !has_actionable && brief.outcome == PrOutcome::AuthorFix {
-            brief.outcome = PrOutcome::Pass;
+        } else if !has_actionable
+            && (brief.outcome == PrOutcome::AuthorFix
+                || (has_failed_analyzers && brief.outcome == PrOutcome::Pass))
+        {
+            if has_failed_analyzers {
+                let failed_ids: Vec<&str> = brief
+                    .failed_analyzers
+                    .iter()
+                    .map(|f| f.plugin_id.as_str())
+                    .collect();
+                brief.outcome = PrOutcome::RouteToPerson {
+                    owner: "Code Reviewer".to_owned(),
+                    reason: format!(
+                        "Partial review only: analyzer lens(es) failed ({}).",
+                        failed_ids.join(", ")
+                    ),
+                };
+            } else {
+                brief.outcome = PrOutcome::Pass;
+            }
         }
         Ok(brief)
     }

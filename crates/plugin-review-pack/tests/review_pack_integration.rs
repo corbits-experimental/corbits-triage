@@ -1036,6 +1036,7 @@ fn brief_synthesizer_has_zero_caps_sorts_deterministically_and_honors_blocking_p
             kept: 10,
             dismissed: 0,
         },
+        failed_analyzers: Vec::new(),
     };
 
     let client = Arc::new(MockLlmClient::new(vec![
@@ -1284,6 +1285,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
         findings: Vec::new(),
         ruled_out: Vec::new(),
         verification: VerificationStatus::NotRun,
+        failed_analyzers: Vec::new(),
     };
     let rule_id = RuleId::parse("triage.review.intent/policy-change")?;
     let finding_input = BriefStageInput {
@@ -1306,6 +1308,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
             kept: 1,
             dismissed: 0,
         },
+        failed_analyzers: Vec::new(),
     };
 
     let client = Arc::new(MockLlmClient::new(vec![
@@ -2205,4 +2208,191 @@ fn verifier_receives_overlapping_peer_ruled_out_and_keeps_full_kv_cache_parity()
     );
 
     assert_verifier_peer_ruled_out_and_kv_parity(&client.recorded_requests())
+}
+
+#[test]
+fn partial_lens_failure_with_zero_findings_never_passes_or_auto_merges() -> TestResult {
+    use triage_git::domain::{CiConclusion, PrOutboundAction};
+    use triage_llm::error::LlmError;
+
+    let fixture = build_verifier_fixture_repo("partial-lens-failsafe")?;
+    let client = Arc::new(MockLlmClient::from_results(vec![
+        Ok(ok_response(empty_analyzer_json())),
+        Err(LlmError::ApiError {
+            status_code: Some(503),
+            body: "upstream lens overloaded".to_owned(),
+        }),
+        Ok(ok_response(
+            "{\"summary\":\"Partial review finished with one lens unavailable.\",\"route_to_person\":null}",
+        )),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let specs = vec![find_spec(PLUGIN_ID_LOGIC)?, find_spec(PLUGIN_ID_CONTRACTS)?];
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(specs)
+            .without_verifier(),
+        )?
+        .with_pack(GitHubPluginPack::new())?;
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        auto_merge_on_clean: true,
+        emit_ci_check: true,
+        ..PrPolicyExt::default()
+    });
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+
+    let dispatch = engine.handle_trigger(trigger, &policy)?;
+    let report = dispatch.reviews.first().ok_or("missing review report")?;
+    assert_eq!(report.analyze.failed_analyzers.len(), 1);
+    let failed_id = report
+        .analyze
+        .failed_analyzers
+        .first()
+        .ok_or("missing failed analyzer")?
+        .plugin_id
+        .as_str();
+
+    let brief = report.brief.as_ref().ok_or("missing brief")?;
+    assert_ne!(brief.outcome, PrOutcome::Pass);
+    assert!(matches!(
+        &brief.outcome,
+        PrOutcome::RouteToPerson { reason, .. } if reason.contains(failed_id)
+    ));
+    assert_eq!(brief.failed_analyzers.len(), 1);
+
+    let brief_prompt = client
+        .recorded_requests()
+        .into_iter()
+        .find(|req| {
+            req.messages.first().is_some_and(|m| {
+                m.content
+                    .starts_with("You are the Triage Brief Synthesizer.")
+            })
+        })
+        .and_then(|req| req.messages.get(1).map(|m| m.content.clone()))
+        .ok_or("missing brief LLM request")?;
+    assert!(brief_prompt.contains(failed_id));
+
+    let gate = report.action_gate.as_ref().ok_or("missing action_gate")?;
+    assert!(
+        !gate
+            .emitted
+            .iter()
+            .any(|action| matches!(action, PrOutboundAction::AutoMerge { .. }))
+    );
+    let check_run = gate
+        .emitted
+        .iter()
+        .find_map(|action| match action {
+            PrOutboundAction::CheckRun { conclusion, .. } => Some(*conclusion),
+            _ => None,
+        })
+        .ok_or("missing CheckRun action")?;
+    assert_eq!(check_run, CiConclusion::ActionRequired);
+
+    let summary_body = gate
+        .emitted
+        .iter()
+        .find_map(|action| match action {
+            PrOutboundAction::SummaryComment { body, .. } => Some(body.as_str()),
+            _ => None,
+        })
+        .ok_or("missing SummaryComment action")?;
+    assert!(summary_body.contains("Failed Analyzers (Partial Review)"));
+    assert!(summary_body.contains(failed_id));
+    Ok(())
+}
+
+#[test]
+fn skipped_security_lens_and_fatal_auth_errors_fail_closed() -> TestResult {
+    use triage_llm::error::LlmError;
+
+    let fixture = build_verifier_fixture_repo("skipped-and-fatal")?;
+    let mut security_skip_spec = find_spec(PLUGIN_ID_SECURITY)?;
+    security_skip_spec.only_when_security_paths = true;
+    let logic_spec = find_spec(PLUGIN_ID_LOGIC)?;
+
+    // When security skips (non-security diff) and the only active lens fails, Stage 3 fails closed.
+    let skip_fail_client = Arc::new(MockLlmClient::from_results(vec![Err(LlmError::ApiError {
+        status_code: Some(503),
+        body: "logic lens transient outage".to_owned(),
+    })]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let skip_fail_engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&skip_fail_client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![security_skip_spec, logic_spec.clone()])
+            .without_verifier(),
+        )?;
+
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+    let skip_fail_err =
+        skip_fail_engine.handle_trigger(trigger.clone(), &Policy::new(GateMode::Active));
+    assert!(
+        matches!(
+            skip_fail_err,
+            Err(StageError::Execution {
+                stage: "analyze",
+                ..
+            })
+        ),
+        "expected Stage 3 to fail closed when security skips and all active lenses fail, got {skip_fail_err:?}"
+    );
+
+    // HTTP 401 auth error is classified as Fatal and fails closed even if a sibling lens succeeds.
+    let auth_fail_client = Arc::new(MockLlmClient::from_results(vec![
+        Ok(ok_response(empty_analyzer_json())),
+        Err(LlmError::ApiError {
+            status_code: Some(401),
+            body: "invalid API key".to_owned(),
+        }),
+    ]));
+    let auth_fail_engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&auth_fail_client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![logic_spec, find_spec(PLUGIN_ID_CONTRACTS)?])
+            .without_verifier(),
+        )?;
+    let auth_err = auth_fail_engine.handle_trigger(trigger, &Policy::new(GateMode::Active));
+    assert!(
+        matches!(
+            auth_err,
+            Err(StageError::Fatal {
+                stage: "analyze",
+                ..
+            })
+        ),
+        "expected HTTP 401 to fail closed as StageError::Fatal, got {auth_err:?}"
+    );
+    Ok(())
 }

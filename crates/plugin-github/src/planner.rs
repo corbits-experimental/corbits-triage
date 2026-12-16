@@ -132,6 +132,12 @@ fn format_summary_body(
     if !brief.summary.is_empty() {
         let _ = write!(out, "\n\n{}", brief.summary);
     }
+    if !brief.failed_analyzers.is_empty() {
+        out.push_str("\n\n### Failed Analyzers (Partial Review)");
+        for fail in &brief.failed_analyzers {
+            let _ = write!(out, "\n- `{}`: {}", fail.plugin_id, fail.error);
+        }
+    }
     if inline_count > 0 {
         let _ = write!(out, "\n\nInline comments posted: {inline_count}");
     }
@@ -358,16 +364,36 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
 
         let (visible_count, actionable_count) =
             count_visible_and_actionable(self.visibility, &brief.findings);
+        let has_failed_analyzers = !brief.failed_analyzers.is_empty();
 
         if ext.emit_ci_check {
             let conclusion = if brief.blocking {
                 CiConclusion::Failure
+            } else if has_failed_analyzers {
+                match brief.outcome {
+                    PrOutcome::AuthorFix => CiConclusion::Neutral,
+                    PrOutcome::Pass | PrOutcome::RouteToPerson { .. } => {
+                        CiConclusion::ActionRequired
+                    }
+                }
             } else {
                 match brief.outcome {
                     PrOutcome::Pass => CiConclusion::Success,
                     PrOutcome::AuthorFix => CiConclusion::Neutral,
                     PrOutcome::RouteToPerson { .. } => CiConclusion::ActionRequired,
                 }
+            };
+            let check_summary = if has_failed_analyzers {
+                format!(
+                    "{} (visible findings: {visible_count}, failed analyzers: {})",
+                    format_outcome_line(&brief.outcome, brief.blocking),
+                    brief.failed_analyzers.len()
+                )
+            } else {
+                format!(
+                    "{} (visible findings: {visible_count})",
+                    format_outcome_line(&brief.outcome, brief.blocking)
+                )
             };
             push_candidate(
                 &mut plan,
@@ -376,10 +402,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
                     head_sha: ctx.revision().clone(),
                     name: self.check_name.clone(),
                     conclusion,
-                    summary: format!(
-                        "{} (visible findings: {visible_count})",
-                        format_outcome_line(&brief.outcome, brief.blocking)
-                    ),
+                    summary: check_summary,
                 },
                 Vec::new(),
             );
@@ -389,6 +412,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             && brief.outcome == PrOutcome::Pass
             && !brief.blocking
             && actionable_count == 0
+            && !has_failed_analyzers
         {
             push_candidate(
                 &mut plan,

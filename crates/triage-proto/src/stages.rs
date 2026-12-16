@@ -282,6 +282,7 @@ pub struct BriefStageInput<D: TriageDomain> {
     pub findings: Vec<Finding<D>>,
     pub ruled_out: Vec<RuledOut<D>>,
     pub verification: VerificationStatus,
+    pub failed_analyzers: Vec<AnalyzerFailure>,
 }
 
 /// Synthesized review brief produced by Stage 4 [`BriefSynthesizer`].
@@ -293,6 +294,7 @@ pub struct Brief<D: TriageDomain> {
     pub findings: Vec<BriefFinding<D>>,
     pub open_questions: Vec<String>,
     pub renderable_keys: Vec<ArtifactKey>,
+    pub failed_analyzers: Vec<AnalyzerFailure>,
 }
 
 /// Stage 4 synthesizer turning merged findings and policy into a [`Brief`].

@@ -225,6 +225,7 @@ impl Analyzer<CodePrDomain> for StaticAnalyzer {
             findings: self.findings.clone(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -271,6 +272,7 @@ impl BriefSynthesizer<CodePrDomain> for StubSynthesizer {
             findings,
             open_questions: Vec::new(),
             renderable_keys: ctx.view(ContextScope::Full).list_renderable_keys(),
+            failed_analyzers: input.failed_analyzers.clone(),
         })
     }
 }

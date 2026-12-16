@@ -283,6 +283,7 @@ impl Analyzer<PrDomain> for SneakyLeanAnalyzer {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -327,6 +328,7 @@ impl Analyzer<PrDomain> for UnmetDependencyAnalyzer {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -1694,6 +1696,7 @@ impl Analyzer<PrDomain> for BarrierAnalyzer {
             }],
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -1812,6 +1815,7 @@ impl Analyzer<PrDomain> for SpoofingRuleAnalyzer {
                     reason: "spoofed".to_owned(),
                 }],
                 notes: Vec::new(),
+                skipped: false,
             });
         }
         Ok(AnalyzerOutput {
@@ -1835,6 +1839,7 @@ impl Analyzer<PrDomain> for SpoofingRuleAnalyzer {
             }],
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -2386,6 +2391,7 @@ impl BriefSynthesizer<PrDomain> for StrayPassBriefSynthesizer {
             findings,
             open_questions: Vec::new(),
             renderable_keys: Vec::new(),
+            failed_analyzers: input.failed_analyzers.clone(),
         })
     }
 }

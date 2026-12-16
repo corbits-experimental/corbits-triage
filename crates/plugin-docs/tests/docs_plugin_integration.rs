@@ -106,6 +106,7 @@ impl Analyzer<CodePrDomain> for LeanSneakyAnalyzer {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -165,6 +166,7 @@ impl Analyzer<CodePrDomain> for FullDocsConsumerAnalyzer {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: vec![format!("read {}", record.meta.key)],
+            skipped: false,
         })
     }
 }

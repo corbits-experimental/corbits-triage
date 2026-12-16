@@ -22,7 +22,10 @@ pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you alr
 pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
+/// Trailing user wrap-up prompt appended after consecutive turns with only invalid tool calls.
+pub const INVALID_TOOL_LOOP_WRAP_UP_PROMPT: &str = "You repeatedly emitted invalid tool calls and no commands executed. Do not request any more shell commands. Return your final structured JSON response now.";
 const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
+const MAX_CONSECUTIVE_INVALID_TOOL_TURNS: usize = 3;
 /// Trailing user check-in appended once at [`AgentLoopConfig::soft_steer_turn`].
 pub const SOFT_STEER_PROMPT: &str = "Check-in: verify you have covered all high-priority targets for your task instead of looping on one item. If your evidence has converged and no concrete leads remain, stop exploring and return your final structured JSON response now; otherwise keep investigating.";
 
@@ -254,6 +257,7 @@ pub struct ShellAgentSession {
     seen_commands: HashSet<String>,
     turn: usize,
     consecutive_dups: usize,
+    consecutive_invalid_tool_turns: usize,
     prev_had_error: bool,
     steered: bool,
     pending_turn: Option<PendingToolTurn>,
@@ -309,6 +313,7 @@ impl ShellAgentSession {
             seen_commands: HashSet::new(),
             turn: 1,
             consecutive_dups: 0,
+            consecutive_invalid_tool_turns: 0,
             prev_had_error: false,
             steered: false,
             pending_turn: None,
@@ -344,6 +349,8 @@ impl ShellAgentSession {
 
         let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
         let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+        let is_invalid_wrap_up =
+            self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
 
         add_usage(&mut self.total_usage, response.usage);
 
@@ -369,6 +376,13 @@ impl ShellAgentSession {
                 body:
                     "model emitted tool calls after duplicate-command loop breaker disabled tools"
                         .to_owned(),
+            });
+        }
+        if is_invalid_wrap_up {
+            return Err(LlmError::ApiError {
+                status_code: None,
+                body: "model emitted tool calls after invalid-tool loop breaker disabled tools"
+                    .to_owned(),
             });
         }
 
@@ -502,12 +516,18 @@ impl ShellAgentSession {
             self.consecutive_dups = self.consecutive_dups.saturating_add(1);
         } else if ran_new {
             self.consecutive_dups = 0;
+            self.consecutive_invalid_tool_turns = 0;
+        } else {
+            self.consecutive_invalid_tool_turns =
+                self.consecutive_invalid_tool_turns.saturating_add(1);
         }
 
         let next_turn = self.turn.checked_add(1).ok_or(LlmError::MaxTurnsExceeded {
             max_turns: usize::MAX,
         })?;
-        self.steered = if self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS {
+        let is_loop_breaker = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS
+            || self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
+        self.steered = if is_loop_breaker {
             false
         } else {
             append_next_turn_nudge(&self.config, self.turn, &mut self.messages)
@@ -520,15 +540,20 @@ impl ShellAgentSession {
 
     fn prepare_next_llm_turn(&mut self) {
         let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+        let is_invalid_wrap_up =
+            self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
         let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
         if is_dup_wrap_up {
             self.messages
                 .push(ChatMessage::user(DUPLICATE_LOOP_WRAP_UP_PROMPT));
+        } else if is_invalid_wrap_up {
+            self.messages
+                .push(ChatMessage::user(INVALID_TOOL_LOOP_WRAP_UP_PROMPT));
         } else if is_max_final && self.turn > 1 {
             self.messages
                 .push(ChatMessage::user(FINAL_TURN_WRAP_UP_PROMPT));
         }
-        let is_final = is_dup_wrap_up || is_max_final;
+        let is_final = is_dup_wrap_up || is_invalid_wrap_up || is_max_final;
         let is_elevated = self.turn == 1 || self.prev_had_error || self.steered || is_final;
         let request = build_turn_request(&self.config, &self.messages, is_final, is_elevated);
         self.step = AgentStep::CallLlm(request);
@@ -2530,6 +2555,54 @@ mod tests {
             .ok_or("missing tool error message")?;
         assert!(err_msg.content.contains("invalid shell tool arguments"));
         assert!(err_msg.content.contains("{\"command\": \"...\"}"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_malformed_tool_calls_break_out_after_three_turns_when_unbounded() -> TestResult {
+        let invalid_turn = |id: &str| ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: "shell".to_owned(),
+                command: String::new(),
+                raw_arguments: Some("{\"cmd\":\"ls\"}".to_owned()),
+            }],
+            usage: TokenUsage::default(),
+        };
+        let client = MockLlmClient::new(vec![
+            invalid_turn("bad_1"),
+            invalid_turn("bad_2"),
+            invalid_turn("bad_3"),
+            ChatResponse {
+                content: "{\"findings\":[]}".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]);
+        let isolation = MockIsolation::new(Vec::new());
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        assert!(cfg.max_turns.is_none());
+
+        let res = run_shell_agent_loop(&client, &isolation, "SYS", "TASK", &cfg)?;
+        assert_eq!(res.turns, 4);
+        assert_eq!(res.commands.len(), 0);
+        assert_eq!(res.content, "{\"findings\":[]}");
+
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 4);
+        assert!(recorded.first().is_some_and(|r| r.enable_shell_tool));
+        assert!(recorded.get(1).is_some_and(|r| r.enable_shell_tool));
+        assert!(recorded.get(2).is_some_and(|r| r.enable_shell_tool));
+        let wrap_up_req = recorded.get(3).ok_or("missing turn 4 request")?;
+        assert!(
+            !wrap_up_req.enable_shell_tool,
+            "tools must be disabled after 3 consecutive invalid tool turns"
+        );
+        assert_eq!(
+            wrap_up_req.messages.last().map(|m| m.content.as_str()),
+            Some(INVALID_TOOL_LOOP_WRAP_UP_PROMPT)
+        );
         Ok(())
     }
 }

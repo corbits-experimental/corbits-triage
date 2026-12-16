@@ -950,6 +950,7 @@ fn build_handoff_report(
             findings: Vec::new(),
             open_questions: Vec::new(),
             renderable_keys: Vec::new(),
+            failed_analyzers: Vec::new(),
         }),
         action_gate: Some(ActionGateOutput {
             emitted: direct_outbound,
@@ -1203,7 +1204,7 @@ fn read_truncated_utf8_file(
     }
     let text = match String::from_utf8(bytes) {
         Ok(valid) => valid,
-        Err(err) if truncated => {
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
             let valid_up_to = err.utf8_error().valid_up_to();
             let raw = err.into_bytes();
             String::from_utf8_lossy(raw.get(..valid_up_to).unwrap_or(&raw)).into_owned()
@@ -1922,6 +1923,7 @@ mod tests {
                 findings: Vec::new(),
                 open_questions: vec!["Did Legal approve the new 7-day retention?".to_owned()],
                 renderable_keys: Vec::new(),
+                failed_analyzers: Vec::new(),
             }),
             action_gate: None,
             artifacts: Vec::new(),
@@ -2010,10 +2012,28 @@ mod tests {
         let ok_res = read_bounded_utf8_file(&ok_path, "--pr-body-file");
         let big_res = read_bounded_utf8_file(&big_path, "--pr-body-file");
         let docs = load_docs_dir(Some(&dir))?;
+
+        // Invalid UTF-8 bytes earlier in an oversized file must still error instead of truncating.
+        let mut corrupt_bytes = vec![b'a', b'a', b'a', b'a', 0xFF];
+        corrupt_bytes.resize(MAX_DOC_FILE_BYTES + 16, b'a');
+        let corrupt_path = dir.join("corrupt.md");
+        fs::write(&corrupt_path, &corrupt_bytes)?;
+        let corrupt_res = read_truncated_utf8_file(&corrupt_path, "doc file", MAX_DOC_FILE_BYTES);
+
+        // Truncating mid-codepoint at the boundary must still succeed cleanly.
+        let mut split_utf8 = vec![b'a'; MAX_DOC_FILE_BYTES - 1];
+        split_utf8.extend_from_slice("é".as_bytes());
+        let split_path = dir.join("split-utf8.md");
+        fs::write(&split_path, &split_utf8)?;
+        let (split_text, split_truncated) =
+            read_truncated_utf8_file(&split_path, "doc file", MAX_DOC_FILE_BYTES)?;
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(ok_res?, "valid body");
         assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
+        assert!(corrupt_res.is_err());
+        assert!(split_truncated);
+        assert_eq!(split_text.len(), MAX_DOC_FILE_BYTES - 1);
         assert_eq!(docs.len(), 2);
         let oversized = docs
             .iter()
@@ -2175,6 +2195,7 @@ mod tests {
                 ],
                 open_questions: vec!["Confirm default mode for existing installs?".to_owned()],
                 renderable_keys: Vec::new(),
+                failed_analyzers: Vec::new(),
             }),
             action_gate: None,
             artifacts: Vec::new(),

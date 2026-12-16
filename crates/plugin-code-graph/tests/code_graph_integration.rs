@@ -133,6 +133,7 @@ impl Analyzer<CodePrDomain> for LeanGraphObserver {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }

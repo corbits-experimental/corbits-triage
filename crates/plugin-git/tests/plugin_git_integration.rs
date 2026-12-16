@@ -152,6 +152,7 @@ impl Analyzer<CodePrDomain> for AudienceProbeAnalyzer {
                 format!("changed-files:{}", changed.payload.files.len()),
                 flowchart_note,
             ],
+            skipped: false,
         })
     }
 }
@@ -524,6 +525,7 @@ impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -736,6 +738,7 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }

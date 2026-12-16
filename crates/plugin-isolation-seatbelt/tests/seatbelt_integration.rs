@@ -204,22 +204,6 @@ fn seatbelt_profile_grants_readonly_worktree_git_dirs_and_blocks_ipc_services() 
         "expected write-deny for worktree common gitdir in profile:\n{profile}"
     );
 
-    // Malicious `.git` file pointing at a non-git directory must NOT be added to profile.
-    let spoof_repo = TempDir::create("wt-spoof")?;
-    let secret_dir = TempDir::create("wt-secret")?;
-    fs::write(secret_dir.path().join("id_rsa"), "secret")?;
-    fs::write(
-        spoof_repo.path().join(".git"),
-        format!("gitdir: {}\n", secret_dir.path().display()),
-    )?;
-    let spoof_iso = MacOsSeatbeltIsolation::new(spoof_repo.path())?;
-    let spoof_profile = spoof_iso.build_seatbelt_profile()?;
-    let canonical_secret = fs::canonicalize(secret_dir.path())?;
-    assert!(
-        !spoof_profile.contains(canonical_secret.to_str().ok_or("utf8 secret dir")?),
-        "non-git directory referenced by .git must not be allowed in profile"
-    );
-
     if sandbox_exec_supports_nested_apply() {
         let git_out = isolation.exec(
             &IsolatedCommand::new("git diff HEAD~1 HEAD && git status --short")
@@ -247,6 +231,75 @@ fn seatbelt_profile_grants_readonly_worktree_git_dirs_and_blocks_ipc_services() 
             "open must fail closed under narrowed mach-lookup"
         );
     }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_profile_rejects_forged_worktree_git_pointers() -> TestResult {
+    // Malicious `.git` file pointing at a non-git directory must NOT be added to profile.
+    let spoof_repo = TempDir::create("wt-spoof")?;
+    let secret_dir = TempDir::create("wt-secret")?;
+    fs::write(secret_dir.path().join("id_rsa"), "secret")?;
+    fs::write(
+        spoof_repo.path().join(".git"),
+        format!("gitdir: {}\n", secret_dir.path().display()),
+    )?;
+    let spoof_iso = MacOsSeatbeltIsolation::new(spoof_repo.path())?;
+    let spoof_profile = spoof_iso.build_seatbelt_profile()?;
+    let canonical_secret = fs::canonicalize(secret_dir.path())?;
+    assert!(
+        !spoof_profile.contains(canonical_secret.to_str().ok_or("utf8 secret dir")?),
+        "non-git directory referenced by .git must not be allowed in profile"
+    );
+
+    // Malicious `.git` file pointing at an unrelated REAL sibling git repository (without a
+    // reverse `gitdir` back-pointer to `repo_root/.git`) must NOT receive read access.
+    let victim_repo = TempDir::create("wt-victim")?;
+    run_git_test_cmd(victim_repo.path(), &["init", "-q", "-b", "main"])?;
+    fs::write(
+        victim_repo.path().join(".git/secret-token"),
+        "ghp_secret_victim_token\n",
+    )?;
+    let forged_repo = TempDir::create("wt-forged")?;
+    fs::write(
+        forged_repo.path().join(".git"),
+        format!("gitdir: {}\n", victim_repo.path().join(".git").display()),
+    )?;
+    let forged_iso = MacOsSeatbeltIsolation::new(forged_repo.path())?;
+    let forged_profile = forged_iso.build_seatbelt_profile()?;
+    let canonical_victim_git = fs::canonicalize(victim_repo.path().join(".git"))?;
+    let victim_git_str = canonical_victim_git.to_str().ok_or("utf8 victim git dir")?;
+    assert!(
+        !forged_profile.contains(victim_git_str),
+        "forged .git pointing at an unrelated real git repo must not be allowed in profile:\n{forged_profile}"
+    );
+
+    // Malicious `.git` file pointing at a local fake gitdir whose `commondir` points at the
+    // victim repo must NOT grant read access to the victim repo either.
+    let forged_common_repo = TempDir::create("wt-forged-common")?;
+    let local_fake_gitdir = forged_common_repo.path().join("fake-gitdir");
+    fs::create_dir_all(&local_fake_gitdir)?;
+    fs::write(local_fake_gitdir.join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(
+        local_fake_gitdir.join("gitdir"),
+        format!("{}\n", forged_common_repo.path().join(".git").display()),
+    )?;
+    fs::write(
+        local_fake_gitdir.join("commondir"),
+        format!("{}\n", canonical_victim_git.display()),
+    )?;
+    fs::write(
+        forged_common_repo.path().join(".git"),
+        format!("gitdir: {}\n", local_fake_gitdir.display()),
+    )?;
+    let forged_common_iso = MacOsSeatbeltIsolation::new(forged_common_repo.path())?;
+    let forged_common_profile = forged_common_iso.build_seatbelt_profile()?;
+    assert!(
+        !forged_common_profile.contains(victim_git_str),
+        "forged commondir pointing outside worktrees/ must not allow victim git dir:\n{forged_common_profile}"
+    );
 
     Ok(())
 }

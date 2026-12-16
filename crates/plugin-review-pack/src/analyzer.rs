@@ -124,6 +124,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
                     "{}: skipped (no security-sensitive paths changed)",
                     self.spec.name
                 )],
+                skipped: true,
             });
         }
         let system_prompt = self.build_system_prompt(&diff.payload, artifacts)?;
@@ -148,21 +149,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             &user_prompt,
             &self.config,
         )
-        .map_err(|err| {
-            let msg = format!("analyzer '{}' loop failed: {err}", self.plugin_id);
-            if matches!(
-                err,
-                LlmError::InvalidEndpoint { .. }
-                    | LlmError::InvalidRequest { .. }
-                    | LlmError::SandboxViolation { .. }
-                    | LlmError::SandboxUnavailable { .. }
-                    | LlmError::ApprovalRequired { .. }
-            ) {
-                StageError::fatal("analyze", msg)
-            } else {
-                StageError::execution("analyze", msg)
-            }
-        })?;
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "loop failed", &err))?;
 
         let (decoded, _) = decode_or_repair_json(
             self.client.as_ref(),
@@ -172,12 +159,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             ANALYZER_SCHEMA_HINT,
             |raw| decode_analyzer_response(raw).map_err(|e| e.to_string()),
         )
-        .map_err(|err| {
-            StageError::execution(
-                "analyze",
-                format!("analyzer '{}' returned invalid JSON: {err}", self.plugin_id),
-            )
-        })?;
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "returned invalid JSON", &err))?;
 
         let findings = decoded
             .findings
@@ -211,7 +193,33 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             findings,
             ruled_out,
             notes,
+            skipped: false,
         })
+    }
+}
+
+const fn is_fatal_llm_error(err: &LlmError) -> bool {
+    matches!(
+        err,
+        LlmError::InvalidEndpoint { .. }
+            | LlmError::InvalidRequest { .. }
+            | LlmError::SandboxViolation { .. }
+            | LlmError::SandboxUnavailable { .. }
+            | LlmError::ApprovalRequired { .. }
+            | LlmError::Io { .. }
+            | LlmError::ApiError {
+                status_code: Some(401 | 403),
+                ..
+            }
+    )
+}
+
+fn map_analyzer_llm_error(plugin_id: &PluginId, context: &str, err: &LlmError) -> StageError {
+    let msg = format!("analyzer '{plugin_id}' {context}: {err}");
+    if is_fatal_llm_error(err) {
+        StageError::fatal("analyze", msg)
+    } else {
+        StageError::execution("analyze", msg)
     }
 }
 

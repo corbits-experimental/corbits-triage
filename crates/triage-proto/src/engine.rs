@@ -1015,9 +1015,10 @@ impl<D: TriageDomain> TriageEngine<D> {
             per_analyzer.push(out);
         }
 
-        if per_analyzer.is_empty() && !self.analyzers.is_empty() {
-            return Err(first_exec_err
-                .unwrap_or_else(|| StageError::execution("analyze", "all analyzers failed")));
+        if !failed_analyzers.is_empty() && per_analyzer.iter().all(|a| a.skipped) {
+            return Err(first_exec_err.unwrap_or_else(|| {
+                StageError::execution("analyze", "all active analyzers failed")
+            }));
         }
 
         let findings = order
@@ -1044,11 +1045,15 @@ impl<D: TriageDomain> TriageEngine<D> {
                 findings: analyze.findings.clone(),
                 ruled_out: analyze.ruled_out.clone(),
                 verification: analyze.verification.clone(),
+                failed_analyzers: analyze.failed_analyzers.clone(),
             };
-            Some(
-                self.brief_hooks
-                    .run(input, ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?,
-            )
+            let mut brief = self
+                .brief_hooks
+                .run(input, ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?;
+            if brief.failed_analyzers.is_empty() && !analyze.failed_analyzers.is_empty() {
+                brief.failed_analyzers.clone_from(&analyze.failed_analyzers);
+            }
+            Some(brief)
         } else {
             None
         };
@@ -1194,6 +1199,7 @@ fn partition_brief_findings<D: TriageDomain>(
         findings: visible,
         open_questions: brief.open_questions.clone(),
         renderable_keys: brief.renderable_keys.clone(),
+        failed_analyzers: brief.failed_analyzers.clone(),
     };
     (visible_brief, shadow, disabled)
 }
@@ -1410,6 +1416,7 @@ mod tests {
                 findings: Vec::new(),
                 ruled_out: Vec::new(),
                 notes: vec![doc.payload.0],
+                skipped: false,
             })
         }
     }
@@ -1481,6 +1488,7 @@ mod tests {
                 findings: Vec::new(),
                 open_questions: Vec::new(),
                 renderable_keys: Vec::new(),
+                failed_analyzers: Vec::new(),
             })
         }
     }
@@ -1668,6 +1676,44 @@ mod tests {
         }
     }
 
+    struct SkippedAnalyzer {
+        id: PluginId,
+        version: PluginVersion,
+    }
+
+    impl Analyzer<UnitDomain> for SkippedAnalyzer {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+        fn execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::Agentic
+        }
+        fn context_scope(&self) -> ContextScope {
+            ContextScope::LeanOnly
+        }
+        fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+            Ok(vec![DocArtifact::key()?])
+        }
+        fn analyze(
+            &self,
+            _meta: &RunMeta<UnitDomain>,
+            _artifacts: ArtifactReader<'_>,
+        ) -> Result<AnalyzerOutput<UnitDomain>, StageError> {
+            Ok(AnalyzerOutput {
+                plugin_id: self.id(),
+                plugin_version: self.version(),
+                execution_mode: ExecutionMode::Agentic,
+                findings: Vec::new(),
+                ruled_out: Vec::new(),
+                notes: vec!["skipped".to_owned()],
+                skipped: true,
+            })
+        }
+    }
+
     struct SingleRunRouter;
 
     impl EventRouter<UnitDomain> for SingleRunRouter {
@@ -1746,6 +1792,26 @@ mod tests {
             });
         assert!(matches!(
             all_fail_engine.handle_trigger((), &policy),
+            Err(StageError::Execution {
+                stage: "analyze",
+                ..
+            })
+        ));
+
+        // Skipped analyzers must not defeat the all-active-analyzers-failed fail-closed guard.
+        let skipped_plus_fail = TriageEngine::minimal(SingleRunRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_analyzer(SkippedAnalyzer {
+                id: PluginId::parse("test.skipped")?,
+                version: PluginVersion::parse("1.0.0")?,
+            })
+            .with_analyzer(FailingAnalyzer {
+                id: PluginId::parse("test.active-fail")?,
+                version: PluginVersion::parse("1.0.0")?,
+                fatal: false,
+            });
+        assert!(matches!(
+            skipped_plus_fail.handle_trigger((), &policy),
             Err(StageError::Execution {
                 stage: "analyze",
                 ..

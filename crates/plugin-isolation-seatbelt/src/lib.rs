@@ -240,9 +240,40 @@ fn is_valid_git_metadata_dir(dir: &Path, home_path: Option<&Path>) -> bool {
     has_head && has_objects_or_common
 }
 
+fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn verify_worktree_backpointer(canonical_gitdir: &Path, expected_dot_git: &Path) -> bool {
+    let backpointer_file = canonical_gitdir.join("gitdir");
+    if !backpointer_file.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&backpointer_file) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = resolve_relative_or_abs(canonical_gitdir, trimmed);
+    fs::canonicalize(&candidate).is_ok_and(|resolved| resolved == expected_dot_git)
+}
+
 fn resolve_worktree_git_dirs(repo_root: &Path, home_path: Option<&Path>) -> Vec<PathBuf> {
     let dot_git = repo_root.join(".git");
     if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(canonical_dot_git) = fs::canonicalize(&dot_git) else {
+        return Vec::new();
+    };
+    if canonical_dot_git != dot_git {
         return Vec::new();
     }
     let Ok(raw) = fs::read_to_string(&dot_git) else {
@@ -256,15 +287,13 @@ fn resolve_worktree_git_dirs(repo_root: &Path, home_path: Option<&Path>) -> Vec<
     else {
         return Vec::new();
     };
-    let candidate = if Path::new(gitdir_raw).is_absolute() {
-        PathBuf::from(gitdir_raw)
-    } else {
-        repo_root.join(gitdir_raw)
-    };
+    let candidate = resolve_relative_or_abs(repo_root, gitdir_raw);
     let Ok(canonical_gitdir) = fs::canonicalize(&candidate) else {
         return Vec::new();
     };
-    if !is_valid_git_metadata_dir(&canonical_gitdir, home_path) {
+    if !is_valid_git_metadata_dir(&canonical_gitdir, home_path)
+        || !verify_worktree_backpointer(&canonical_gitdir, &canonical_dot_git)
+    {
         return Vec::new();
     }
 
@@ -279,16 +308,16 @@ fn resolve_worktree_git_dirs(repo_root: &Path, home_path: Option<&Path>) -> Vec<
     {
         let trimmed = common_raw.trim();
         if !trimmed.is_empty() {
-            let common_candidate = if Path::new(trimmed).is_absolute() {
-                PathBuf::from(trimmed)
-            } else {
-                canonical_gitdir.join(trimmed)
-            };
-            if let Ok(canonical_common) = fs::canonicalize(&common_candidate)
-                && is_valid_git_metadata_dir(&canonical_common, home_path)
-                && !canonical_common.starts_with(repo_root)
-            {
-                dirs.insert(canonical_common);
+            let common_candidate = resolve_relative_or_abs(&canonical_gitdir, trimmed);
+            if let Ok(canonical_common) = fs::canonicalize(&common_candidate) {
+                let worktrees_dir = canonical_common.join("worktrees");
+                if is_valid_git_metadata_dir(&canonical_common, home_path)
+                    && canonical_gitdir.starts_with(&worktrees_dir)
+                    && canonical_gitdir != worktrees_dir
+                    && !canonical_common.starts_with(repo_root)
+                {
+                    dirs.insert(canonical_common);
+                }
             }
         }
     }
