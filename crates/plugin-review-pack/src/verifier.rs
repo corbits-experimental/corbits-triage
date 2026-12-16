@@ -50,7 +50,7 @@ Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
 2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
 3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
-4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
+4. It duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines, even across different lenses or kinds (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
 
 const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
@@ -90,7 +90,7 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
          - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
          - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
          - Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.\n\
-         - Sibling `*.test.*` check: before keeping a behavioral `defect`, {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
+         - Sibling `*.test.*` check: before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
          - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
          - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
          Keep every evidenced finding by default.{shell_guidance}\n\
