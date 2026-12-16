@@ -1974,15 +1974,15 @@ fn verifier_shares_exact_full_system_prompt_and_reads_head_ref_blobs() -> TestRe
 }
 
 #[test]
-fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate_critical()
+fn simplicity_and_busywork_lenses_preserve_severity_by_default_and_escalate_severe_churn()
 -> TestResult {
     let fixture = build_verifier_fixture_repo("advisory-clamp")?;
     let simplicity = find_spec(PLUGIN_ID_SIMPLICITY)?;
     let busywork = find_spec(PLUGIN_ID_BUSYWORK)?;
     assert_eq!(simplicity.max_turns, None);
-    assert_eq!(simplicity.max_severity, Some(PrSeverity::Low));
+    assert_eq!(simplicity.max_severity, None);
     assert_eq!(busywork.max_turns, None);
-    assert_eq!(busywork.max_severity, Some(PrSeverity::Low));
+    assert_eq!(busywork.max_severity, None);
 
     let critical_payload = StructuredAnalyzerResponse {
         findings: vec![StructuredFinding {
@@ -2020,7 +2020,7 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
         ok_response(encode_analyzer_response(&high_payload)),
         ok_response("not valid verifier json"),
         ok_response("still not valid verifier json"),
-        ok_response("{\"summary\":\"Two low-severity advisory observations remain.\"}"),
+        ok_response("{\"summary\":\"Two severe churn observations remain.\"}"),
     ]));
     let isolation = Arc::new(MockIsolation::new(Vec::new()));
 
@@ -2051,13 +2051,20 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     let report = dispatch.reviews.first().ok_or("missing review report")?;
 
     assert_eq!(report.analyze.findings.len(), 2);
+    let severities: Vec<PrSeverity> = report
+        .analyze
+        .findings
+        .iter()
+        .map(|f| f.ext.severity)
+        .collect();
+    assert!(severities.contains(&PrSeverity::Critical));
+    assert!(severities.contains(&PrSeverity::High));
     for finding in &report.analyze.findings {
-        assert_eq!(finding.ext.severity, PrSeverity::Low);
         assert_eq!(finding.ext.kind, PrSignalKind::ChurnBloat);
     }
     let brief = report.brief.as_ref().ok_or("missing brief")?;
-    assert!(!brief.blocking);
-    assert_eq!(brief.outcome, PrOutcome::Pass);
+    assert!(brief.blocking);
+    assert_eq!(brief.outcome, PrOutcome::AuthorFix);
 
     // Also verify brief prompt surfaces explicit verification fallback notice.
     let brief_req = client

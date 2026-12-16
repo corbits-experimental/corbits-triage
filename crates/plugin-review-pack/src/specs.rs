@@ -206,7 +206,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
             max_turns: None,
-            max_severity: Some(PrSeverity::Low),
+            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_BUSYWORK,
@@ -216,7 +216,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             requires: vec![diff, files],
             only_when_security_paths: false,
             max_turns: None,
-            max_severity: Some(PrSeverity::Low),
+            max_severity: None,
         },
     ])
 }

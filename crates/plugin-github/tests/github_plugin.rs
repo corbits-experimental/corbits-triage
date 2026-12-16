@@ -1110,6 +1110,45 @@ fn churn_and_info_advisory_findings_allow_auto_merge_while_low_defect_requires_a
 }
 
 #[test]
+fn medium_churn_bloat_requires_author_fix_and_blocks_auto_merge() -> TestResult {
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        delivery_mode: PrDeliveryMode::Both,
+        emit_ci_check: true,
+        auto_merge_on_clean: true,
+        ..PrPolicyExt::default()
+    });
+    let mut medium_churn = make_finding(
+        "triage.lint/medium-churn",
+        "Severe Bloat",
+        PrSeverity::Medium,
+        Some(CodeAnchor::single_line("src/lib.rs", 6)),
+    )?;
+    medium_churn.ext.kind = PrSignalKind::ChurnBloat;
+    let engine = build_engine(
+        vec![medium_churn],
+        false,
+        StubSynthesizer::pass(),
+        GitHubPluginPack::new(),
+    )?;
+    let rep = engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("run-medium-churn")?)),
+        &policy,
+    )?;
+    let review = rep.reviews.first().ok_or("missing churn review")?;
+    let brief = review.brief.as_ref().ok_or("missing churn brief")?;
+    assert_eq!(brief.outcome, PrOutcome::AuthorFix);
+    assert!(!brief.blocking);
+    let gate = review.action_gate.as_ref().ok_or("missing churn gate")?;
+    assert!(
+        !gate
+            .emitted
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
+    );
+    Ok(())
+}
+
+#[test]
 fn auto_merge_blocked_by_actionable_findings_or_route_to_person() -> TestResult {
     let block_rule = RuleId::parse("triage.lint/low-block")?;
     let auto_merge_policy = Policy::<CodePrDomain>::new(GateMode::Active)

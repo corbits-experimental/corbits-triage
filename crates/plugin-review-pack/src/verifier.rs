@@ -190,6 +190,8 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
          1. Concrete evidence disproves the claim or proves the path unreachable (check removed `-` diff lines if a finding specifically claims a regression on unchanged pre-existing code, not moved or refactored code).\n\
          2. It duplicates the exact same root defect as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", and never collapse distinct files or distinct bugs).\n\
          3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
+         Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
+         Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
@@ -219,9 +221,9 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
     format!(
         "### Skeptic Verifier Task (Churn & Bloat Pass)\n\
          You are acting as the Triage Skeptic Verifier reviewing `churn_bloat` candidates.\n\
-         Verify each candidate on disk against {sources} for concrete dead code, real duplication of existing helpers, test-only production hooks, or unrequested scaffolding.\n\
+         Verify each candidate on disk against {sources} and keep only material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding).\n\
          {kept_block}\
-         Dismiss any candidate that is disproved on disk, overlaps a kept core finding listed above (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is subjective style or nitpicking.\n\
+         Dismiss any candidate that is disproved on disk, overlaps a kept core finding listed above (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"

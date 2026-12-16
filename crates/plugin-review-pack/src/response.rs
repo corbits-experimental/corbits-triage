@@ -97,9 +97,13 @@ struct RawFinding {
 }
 
 #[derive(Deserialize)]
-struct RawFix {
-    description: Option<String>,
-    replacement: Option<String>,
+#[serde(untagged)]
+enum RawFix {
+    Structured {
+        description: Option<String>,
+        replacement: Option<String>,
+    },
+    Plain(String),
 }
 
 #[derive(Deserialize)]
@@ -249,10 +253,16 @@ fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|f| {
-            let (d, r) = (
-                f.description.unwrap_or_default(),
-                f.replacement.unwrap_or_default(),
-            );
+            let (d, r) = match f {
+                RawFix::Structured {
+                    description,
+                    replacement,
+                } => (
+                    description.unwrap_or_default(),
+                    replacement.unwrap_or_default(),
+                ),
+                RawFix::Plain(description) => (description, String::new()),
+            };
             (!d.trim().is_empty() || !r.trim().is_empty()).then_some(CodeFix {
                 description: d,
                 replacement: r,
@@ -609,6 +619,42 @@ mod tests {
                     rule: DEFAULT_RULED_OUT_RULE.to_owned(),
                     anchor: None,
                     reason: "Explicit error enum".to_owned(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_analyzer_response_accepts_plain_string_and_object_fixes() -> TestResult {
+        let raw = r#"{
+            "findings": [
+                {
+                    "rule": "logic/fix-shapes",
+                    "title": "Mixed fix entries",
+                    "summary": "Supports both plain strings and structured fix objects.",
+                    "severity": "medium",
+                    "fixes": [
+                        "Use the shared validator instead of duplicating the check",
+                        "   ",
+                        {"description": "Replace inline check", "replacement": "validate(input)?;"}
+                    ]
+                }
+            ]
+        }"#;
+        let decoded = decode_analyzer_response(raw)?;
+        let finding = decoded.findings.first().ok_or("missing finding")?;
+        assert_eq!(
+            finding.fixes,
+            vec![
+                CodeFix {
+                    description: "Use the shared validator instead of duplicating the check"
+                        .to_owned(),
+                    replacement: String::new(),
+                },
+                CodeFix {
+                    description: "Replace inline check".to_owned(),
+                    replacement: "validate(input)?;".to_owned(),
                 },
             ]
         );

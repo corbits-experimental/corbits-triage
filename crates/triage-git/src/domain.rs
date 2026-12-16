@@ -137,10 +137,18 @@ impl PrSeverity {
     /// (`PrOutcome::AuthorFix`) rather than remaining a non-gating advisory comment.
     #[must_use]
     pub const fn requires_author_fix(self, mode: RuleMode, kind: PrSignalKind) -> bool {
-        matches!(mode, RuleMode::Block)
-            || (matches!(mode, RuleMode::Comment)
-                && !matches!(self, Self::Info)
-                && !matches!(kind, PrSignalKind::ChurnBloat))
+        match mode {
+            RuleMode::Block => true,
+            RuleMode::Comment => match kind {
+                PrSignalKind::ChurnBloat => {
+                    matches!(self, Self::Medium | Self::High | Self::Critical)
+                }
+                PrSignalKind::Defect | PrSignalKind::IntentDrift | PrSignalKind::ProductRisk => {
+                    !matches!(self, Self::Info)
+                }
+            },
+            RuleMode::Shadow | RuleMode::Disabled => false,
+        }
     }
 }
 
@@ -422,7 +430,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn low_defect_drift_and_risk_require_author_fix_while_churn_and_info_do_not() {
+    fn low_defect_drift_risk_and_medium_plus_churn_require_author_fix() {
         for kind in [
             PrSignalKind::Defect,
             PrSignalKind::IntentDrift,
@@ -432,14 +440,12 @@ mod tests {
             assert!(!PrSeverity::Info.requires_author_fix(RuleMode::Comment, kind));
             assert!(PrSeverity::Info.requires_author_fix(RuleMode::Block, kind));
         }
-        for sev in [
-            PrSeverity::Info,
-            PrSeverity::Low,
-            PrSeverity::Medium,
-            PrSeverity::High,
-            PrSeverity::Critical,
-        ] {
+        for sev in [PrSeverity::Info, PrSeverity::Low] {
             assert!(!sev.requires_author_fix(RuleMode::Comment, PrSignalKind::ChurnBloat));
+            assert!(sev.requires_author_fix(RuleMode::Block, PrSignalKind::ChurnBloat));
+        }
+        for sev in [PrSeverity::Medium, PrSeverity::High, PrSeverity::Critical] {
+            assert!(sev.requires_author_fix(RuleMode::Comment, PrSignalKind::ChurnBloat));
             assert!(sev.requires_author_fix(RuleMode::Block, PrSignalKind::ChurnBloat));
         }
 
@@ -451,12 +457,20 @@ mod tests {
         assert!(low_defect.has_actionable);
         assert!(!low_defect.blocking);
 
-        let high_churn = PrBlockingPolicy::BlockRulesOnly.summarize_verdict([(
+        let low_churn = PrBlockingPolicy::BlockRulesOnly.summarize_verdict([(
             RuleMode::Comment,
-            PrSeverity::High,
+            PrSeverity::Low,
             PrSignalKind::ChurnBloat,
         )]);
-        assert!(!high_churn.has_actionable);
-        assert!(!high_churn.blocking);
+        assert!(!low_churn.has_actionable);
+        assert!(!low_churn.blocking);
+
+        let medium_churn = PrBlockingPolicy::BlockRulesOnly.summarize_verdict([(
+            RuleMode::Comment,
+            PrSeverity::Medium,
+            PrSignalKind::ChurnBloat,
+        )]);
+        assert!(medium_churn.has_actionable);
+        assert!(!medium_churn.blocking);
     }
 }
