@@ -1,6 +1,7 @@
 //! 1-hop caller/callee ranking, bounded `git grep` resolution, and strict declaration matching.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use triage_git::git::{git_grep_bounded, git_show_bounded};
 use triage_proto::hooks::StageError;
@@ -21,6 +22,8 @@ const BUILTIN_TYPES: &str = "any arc array arraylist bigint bool boolean box btr
 const DECL_MODIFIERS: &str = "abstract async const data declare default export extern final get \
     inline internal native open override private protected pub public readonly sealed set static \
     strictfp suspend synchronized unsafe virtual";
+const METHOD_MODIFIERS: &str =
+    "abstract async declare get override private protected public readonly set static";
 const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ apply as_str \
     build call check clear clone close collect constructor count create debug default delete \
     destroy dispose empty eprintln equals err error exec execute expect filter first fmt format \
@@ -218,11 +221,7 @@ pub(crate) fn collect_callers(
             if !seen.insert(((*symbol).to_owned(), caller_path.to_owned(), caller_line)) {
                 continue;
             }
-            let trimmed = snippet_raw.trim();
-            let mut snippet: String = trimmed.chars().take(MAX_SNIPPET_CHARS).collect();
-            if trimmed.chars().count() > MAX_SNIPPET_CHARS {
-                snippet.push_str("...");
-            }
+            let snippet = truncate_chars(snippet_raw.trim(), MAX_SNIPPET_CHARS);
             callers.push(CallerEdge {
                 symbol: (*symbol).to_owned(),
                 defined_in: defined_in.to_owned(),
@@ -286,7 +285,7 @@ pub(crate) fn collect_callees(
             let Ok(def_line) = line_str.parse::<u32>() else {
                 continue;
             };
-            if !is_definition_line(content_raw, symbol) {
+            if !is_definition_line(def_path, content_raw, symbol) {
                 continue;
             }
             let rank = score_definition_candidate(def_path, sym_origins, &imports_by_file);
@@ -325,16 +324,24 @@ pub(crate) fn collect_callees(
     Ok(callees)
 }
 
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn word_list_contains(list: &str, name: &str) -> bool {
+    list.split(' ').any(|w| w.eq_ignore_ascii_case(name))
+}
+
 fn is_generic_caller_symbol(name: &str) -> bool {
-    GENERIC_CALLER_SYMBOLS
-        .split(' ')
-        .any(|g| g.eq_ignore_ascii_case(name))
+    word_list_contains(GENERIC_CALLER_SYMBOLS, name)
 }
 
 fn is_builtin_type(name: &str) -> bool {
-    BUILTIN_TYPES
-        .split(' ')
-        .any(|b| b.eq_ignore_ascii_case(name))
+    word_list_contains(BUILTIN_TYPES, name)
 }
 
 fn read_callee_source<'a>(
@@ -514,7 +521,7 @@ fn starts_with_symbol_token<'a>(s: &'a str, symbol: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-fn is_decl_modifier_prefix(prefix: &str) -> bool {
+fn is_modifier_prefix(prefix: &str, allowed: &str) -> bool {
     let mut rest = prefix.trim();
     while !rest.is_empty() {
         if let Some(after_pub) = rest.strip_prefix("pub(") {
@@ -532,7 +539,7 @@ fn is_decl_modifier_prefix(prefix: &str) -> bool {
             continue;
         }
         let (tok, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if !DECL_MODIFIERS.split(' ').any(|m| m == tok) {
+        if !allowed.split(' ').any(|m| m == tok) {
             return false;
         }
         rest = tail.trim_start();
@@ -540,7 +547,37 @@ fn is_decl_modifier_prefix(prefix: &str) -> bool {
     true
 }
 
-pub(crate) fn is_definition_line(line: &str, symbol: &str) -> bool {
+fn is_decl_modifier_prefix(prefix: &str) -> bool {
+    is_modifier_prefix(prefix, DECL_MODIFIERS)
+}
+
+fn is_method_modifier_prefix(prefix: &str) -> bool {
+    is_modifier_prefix(prefix, METHOD_MODIFIERS)
+}
+
+fn path_ext(path: &str) -> Option<&str> {
+    Path::new(path).extension().and_then(|e| e.to_str())
+}
+
+fn after_balanced(s: &str, open: char, close: char) -> Option<&str> {
+    if !s.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == open {
+            depth = depth.saturating_add(1);
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return s.get(idx.saturating_add(1)..);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_definition_line(path: &str, line: &str, symbol: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("//")
@@ -558,7 +595,7 @@ pub(crate) fn is_definition_line(line: &str, symbol: &str) -> bool {
     match_keyword_definition(trimmed, symbol)
         || match_const_definition(trimmed, symbol)
         || match_go_receiver_definition(trimmed, symbol)
-        || match_method_declaration_line(trimmed, symbol)
+        || match_method_declaration_line(path, trimmed, symbol)
 }
 
 fn match_keyword_definition(trimmed: &str, symbol: &str) -> bool {
@@ -683,7 +720,13 @@ fn match_go_receiver_definition(trimmed: &str, symbol: &str) -> bool {
         .is_some_and(|tail| tail.starts_with('(') || tail.starts_with('['))
 }
 
-fn match_method_declaration_line(trimmed: &str, symbol: &str) -> bool {
+fn match_method_declaration_line(path: &str, trimmed: &str, symbol: &str) -> bool {
+    if matches!(
+        symbol,
+        "if" | "for" | "while" | "switch" | "catch" | "return" | "throw" | "void" | "await" | "new"
+    ) {
+        return false;
+    }
     let mut offset = 0_usize;
     while let Some(rel) = trimmed.get(offset..).and_then(|s| s.find(symbol)) {
         let pos = offset.saturating_add(rel);
@@ -707,91 +750,62 @@ fn match_method_declaration_line(trimmed: &str, symbol: &str) -> bool {
         {
             continue;
         }
-        let after_generics = skip_leading_generics(after_sym.trim_start());
+        let after_generics = after_balanced(after_sym.trim_start(), '<', '>')
+            .map_or(after_sym.trim_start(), str::trim_start);
         if !after_generics.starts_with('(') {
             continue;
         }
         let Some(prefix) = trimmed.get(..pos).map(str::trim) else {
             continue;
         };
-        // Never match bare `<sym>(` call sites such as `useEffect(() => {` or `dispatchOrder(`.
-        if prefix.is_empty() {
-            continue;
-        }
         if prefix.contains([
             '.', '=', '(', ',', ';', '!', '?', ':', '+', '-', '*', '/', '&', '|', '{', '}', '"',
             '\'', '`',
         ]) {
             continue;
         }
-        if prefix.split_whitespace().any(|w| {
-            matches!(
-                w,
-                "return"
-                    | "await"
-                    | "new"
-                    | "throw"
-                    | "yield"
-                    | "if"
-                    | "else"
-                    | "while"
-                    | "for"
-                    | "switch"
-                    | "catch"
-                    | "case"
-                    | "assert"
-                    | "typeof"
-                    | "delete"
-                    | "in"
-                    | "of"
-                    | "do"
-                    | "try"
-                    | "finally"
-                    | "go"
-                    | "defer"
-            )
-        }) {
-            continue;
-        }
+        let after_paren = after_balanced(after_generics, '(', ')').map(str::trim);
         let open_multiline_params =
             !after_generics.contains(')') && (trimmed.ends_with(',') || trimmed.ends_with('('));
-        let looks_like_decl_tail = after_generics.contains("):")
-            || after_generics.contains(") :")
-            || after_generics.contains(") throws ")
-            || trimmed.ends_with('{')
-            || open_multiline_params;
-        if is_decl_modifier_prefix(prefix) {
-            if looks_like_decl_tail {
+        let closed_decl_tail = after_paren.is_some_and(|tail| {
+            tail == "{"
+                || (tail.starts_with(':') && (tail.ends_with('{') || tail.ends_with(';')))
+                || (tail.starts_with("throws ") && (tail.ends_with('{') || tail.ends_with(';')))
+        });
+
+        if prefix.is_empty() {
+            let bare_ts_multiline = !after_generics.contains(['{', ')'])
+                && after_generics.contains(": ")
+                && trimmed.ends_with(',');
+            if matches!(path_ext(path), Some("ts" | "tsx" | "mts" | "cts"))
+                && (closed_decl_tail || bare_ts_multiline)
+            {
                 return true;
             }
             continue;
         }
-        // Typed Java/C# method declaration with visibility/return-type tokens before `<sym>(`.
-        if looks_like_decl_tail || trimmed.ends_with(';') {
+
+        if is_method_modifier_prefix(prefix) {
+            if closed_decl_tail || open_multiline_params {
+                return true;
+            }
+            continue;
+        }
+
+        // Restrict `<type> <name>(` method declarations strictly to Java/C# files.
+        if matches!(path_ext(path), Some("java" | "cs"))
+            && !prefix.split_whitespace().any(|w| {
+                matches!(
+                    w,
+                    "return" | "throw" | "new" | "await" | "yield" | "assert" | "else" | "case"
+                )
+            })
+            && (closed_decl_tail || open_multiline_params || after_paren == Some(";"))
+        {
             return true;
         }
     }
     false
-}
-
-fn skip_leading_generics(s: &str) -> &str {
-    if !s.starts_with('<') {
-        return s;
-    }
-    let mut depth = 0_usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '<' => depth = depth.saturating_add(1),
-            '>' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return s.get(idx.saturating_add(1)..).unwrap_or("").trim_start();
-                }
-            }
-            _ => {}
-        }
-    }
-    s
 }
 
 fn indent_width(line: &str) -> usize {
@@ -803,11 +817,7 @@ fn indent_width(line: &str) -> usize {
 
 fn normalize_callee_snippet(raw: &str) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = compact.chars().take(MAX_CALLEE_SNIPPET_CHARS).collect();
-    if compact.chars().count() > MAX_CALLEE_SNIPPET_CHARS {
-        out.push_str("...");
-    }
-    out
+    truncate_chars(&compact, MAX_CALLEE_SNIPPET_CHARS)
 }
 
 fn extract_callee_signature(content: &str, line: u32) -> String {
@@ -854,11 +864,7 @@ fn extract_callee_signature(content: &str, line: u32) -> String {
         }
         joined.push_str(&compact);
     }
-    let mut out: String = joined.chars().take(MAX_CALLEE_SNIPPET_CHARS).collect();
-    if joined.chars().count() > MAX_CALLEE_SNIPPET_CHARS {
-        out.push_str("...");
-    }
-    out
+    truncate_chars(&joined, MAX_CALLEE_SNIPPET_CHARS)
 }
 
 #[cfg(test)]
@@ -929,75 +935,112 @@ mod tests {
     }
 
     #[test]
-    fn is_definition_line_matches_polyglot_decls_and_rejects_call_sites() {
-        assert!(is_definition_line(
-            "pub async fn verify_sig(a: &[u8]) {",
-            "verify_sig"
-        ));
-        assert!(is_definition_line(
-            "pub(crate) struct InvoiceRecord {",
-            "InvoiceRecord"
-        ));
-        assert!(is_definition_line(
-            "export const formatCurrency = (n: number) => n;",
-            "formatCurrency"
-        ));
-        assert!(is_definition_line(
-            "async def fetch_records(self, limit: int):",
-            "fetch_records"
-        ));
-        assert!(is_definition_line(
-            "func (h *Handler) ServeHTTP(w ResponseWriter) {",
-            "ServeHTTP"
-        ));
-        assert!(is_definition_line(
-            "public int computeInvoice(List<Integer> items) {",
-            "computeInvoice"
-        ));
-        assert!(is_definition_line(
-            "def self.build_client(url)",
-            "build_client"
-        ));
-        assert!(is_definition_line(
-            "  public recordEntry(total: number): void {",
-            "recordEntry"
-        ));
-        assert!(is_definition_line(
-            "  async fetchUser(userId: string,",
-            "fetchUser"
-        ));
+    fn is_definition_line_matches_polyglot_decls() {
+        for (path, line, sym) in [
+            (
+                "src/auth.rs",
+                "pub async fn verify_sig(a: &[u8]) {",
+                "verify_sig",
+            ),
+            (
+                "src/invoice.rs",
+                "pub(crate) struct InvoiceRecord {",
+                "InvoiceRecord",
+            ),
+            (
+                "src/format.ts",
+                "export const formatCurrency = (n: number) => n;",
+                "formatCurrency",
+            ),
+            (
+                "app/repo.py",
+                "async def fetch_records(self, limit: int):",
+                "fetch_records",
+            ),
+            (
+                "server/handler.go",
+                "func (h *Handler) ServeHTTP(w ResponseWriter) {",
+                "ServeHTTP",
+            ),
+            (
+                "src/BillingService.java",
+                "public int computeInvoice(List<Integer> items) {",
+                "computeInvoice",
+            ),
+            (
+                "lib/client.rb",
+                "def self.build_client(url)",
+                "build_client",
+            ),
+            (
+                "src/ledger.ts",
+                "  public recordEntry(total: number): void {",
+                "recordEntry",
+            ),
+            (
+                "src/users.ts",
+                "  async fetchUser(userId: string,",
+                "fetchUser",
+            ),
+            (
+                "src/mailer.ts",
+                "  deliverMail(to: string): void {",
+                "deliverMail",
+            ),
+            (
+                "src/mailer.tsx",
+                "  async deliverMail(to: string) {",
+                "deliverMail",
+            ),
+        ] {
+            assert!(
+                is_definition_line(path, line, sym),
+                "expected declaration match for ({path}, {line:?}, {sym})"
+            );
+        }
+    }
 
-        // Call sites and bare `<sym>(` invocations must NEVER match as definitions.
-        assert!(!is_definition_line("useEffect(() => {", "useEffect"));
-        assert!(!is_definition_line("  dispatchOrder(", "dispatchOrder"));
-        assert!(!is_definition_line(
-            "  recordEntry(total: number): void {",
-            "recordEntry"
-        ));
-        assert!(!is_definition_line(
-            "return computeInvoice(items);",
-            "computeInvoice"
-        ));
-        assert!(!is_definition_line(
-            "ledger.recordEntry(tax);",
-            "recordEntry"
-        ));
-        assert!(!is_definition_line(
-            "from app.models import InvoiceRecord",
-            "InvoiceRecord"
-        ));
-        assert!(!is_definition_line(
-            "// fn verify_sig(a: &[u8])",
-            "verify_sig"
-        ));
-        assert!(!is_definition_line(
-            "if (verify_sig(payload)) {",
-            "verify_sig"
-        ));
-        assert!(!is_definition_line("functionName(payload);", "Name"));
-        assert!(!is_definition_line("  computeTax(order),", "computeTax"));
-        assert!(!is_definition_line("let zebraCharge = 123;", "zebraCharge"));
-        assert!(!is_definition_line("const total = computeTax();", "total"));
+    #[test]
+    fn is_definition_line_rejects_call_sites() {
+        for (path, line, sym) in [
+            ("src/App.tsx", "useEffect(() => {", "useEffect"),
+            ("src/orders.ts", "  dispatchOrder(", "dispatchOrder"),
+            (
+                "app/routes.py",
+                "raise HTTPException(status_code=400)",
+                "HTTPException",
+            ),
+            ("app/routes.py", "elif isinstance(x, dict):", "isinstance"),
+            (
+                "vite.config.ts",
+                "export default defineConfig({",
+                "defineConfig",
+            ),
+            ("src/analytics.ts", "void trackEvent('a');", "trackEvent"),
+            ("src/decoder.rs", "match decode_frame(x) {", "decode_frame"),
+            (
+                "src/BillingService.java",
+                "return computeInvoice(items);",
+                "computeInvoice",
+            ),
+            ("src/ledger.ts", "ledger.recordEntry(tax);", "recordEntry"),
+            (
+                "app/routes.py",
+                "from app.models import InvoiceRecord",
+                "InvoiceRecord",
+            ),
+            ("src/auth.rs", "// fn verify_sig(a: &[u8])", "verify_sig"),
+            ("src/auth.ts", "if (verify_sig(payload)) {", "verify_sig"),
+            ("src/auth.ts", "functionName(payload);", "Name"),
+            ("src/orders.ts", "  computeTax(order),", "computeTax"),
+            ("src/orders.ts", "let zebraCharge = 123;", "zebraCharge"),
+            ("src/orders.ts", "const total = computeTax();", "total"),
+        ] {
+            assert!(
+                !is_definition_line(path, line, sym),
+                "expected call site rejection for ({path}, {line:?}, {sym})"
+            );
+        }
     }
 
     #[test]

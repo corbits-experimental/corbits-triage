@@ -4,13 +4,16 @@ use std::fmt::Write as _;
 
 use crate::{CalleeDef, CallerEdge, CodeGraphArtifact, FileSymbolSummary};
 
+const CALLEES_HEADING: &str = "\n### Referenced Callee & Type Definitions\n\n| Symbol | Defined In | Line | Signature |\n| --- | --- | --- | --- |\n";
+const CALLERS_HEADING: &str = "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |\n";
+const SYMBOLS_HEADING: &str = "\n### Changed Symbols\n";
 const TRUNCATION_NOTICE: &str = "\n... (code graph truncated to budget)\n";
 
-struct BoundedSection<'a, T, F, N> {
+struct SectionSpec<'a, T, F> {
     heading: &'a str,
     items: &'a [T],
     write_item: F,
-    format_omitted: N,
+    omitted: Option<(&'a str, &'a str, &'a str)>,
 }
 
 impl CodeGraphArtifact {
@@ -62,55 +65,62 @@ impl CodeGraphArtifact {
                 self.languages_loaded.join(", ")
             }
         );
-        let callers_full = self.render_callers_section(max_bytes);
-        let callee_defs_full = self.render_callees_section(max_bytes);
+        let callers_full =
+            render_section_to_string(CALLERS_HEADING, &self.callers, max_bytes, write_caller_row);
+        let callee_defs_full =
+            render_section_to_string(CALLEES_HEADING, &self.callees, max_bytes, write_callee_row);
         let has_symbols = !self.files.is_empty();
         let has_callers = !callers_full.is_empty();
         let has_callee_defs = !callee_defs_full.is_empty();
 
         let avail = max_bytes.map(|lim| lim.saturating_sub(out.len()));
-        let total_weight = usize::from(has_symbols) * 30
+        let denom = (usize::from(has_symbols) * 30
             + usize::from(has_callers) * 35
-            + usize::from(has_callee_defs) * 35;
+            + usize::from(has_callee_defs) * 35)
+            .max(1);
+        let reserve_share = |present: bool, rendered_len: usize| {
+            if present {
+                rendered_len.min(avail.unwrap_or(0).saturating_mul(35) / denom)
+            } else {
+                0
+            }
+        };
 
         if has_symbols {
-            if has_callers || has_callee_defs {
-                let symbols_limit = max_bytes.map(|lim| {
-                    let body_avail = avail.unwrap_or(0);
-                    let denom = total_weight.max(1);
-                    let callers_share = if has_callers {
-                        callers_full
-                            .len()
-                            .min(body_avail.saturating_mul(35) / denom)
-                    } else {
-                        0
-                    };
-                    let callee_defs_share = if has_callee_defs {
-                        callee_defs_full
-                            .len()
-                            .min(body_avail.saturating_mul(35) / denom)
-                    } else {
-                        0
-                    };
-                    lim.saturating_sub(callers_share.saturating_add(callee_defs_share))
-                });
-                self.write_changed_symbols_reserved(out, symbols_limit);
+            let reserve_later = has_callers || has_callee_defs;
+            let limit = if reserve_later {
+                let reserved = reserve_share(has_callers, callers_full.len())
+                    .saturating_add(reserve_share(has_callee_defs, callee_defs_full.len()));
+                max_bytes.map(|lim| lim.saturating_sub(reserved))
             } else {
-                self.write_changed_symbols_unreserved(out, max_bytes);
-            }
+                max_bytes
+            };
+            write_section(
+                out,
+                limit,
+                &SectionSpec {
+                    heading: SYMBOLS_HEADING,
+                    items: &self.files,
+                    write_item: write_file_symbol_entry,
+                    omitted: reserve_later.then_some(("\n", "changed file", "changed files")),
+                },
+            );
         }
 
         if has_callers && max_bytes.is_none_or(|lim| out.len() <= lim) {
             if has_callee_defs {
-                let callers_limit = max_bytes.map(|lim| {
-                    let body_avail = avail.unwrap_or(0);
-                    let denom = total_weight.max(1);
-                    let callee_defs_share = callee_defs_full
-                        .len()
-                        .min(body_avail.saturating_mul(35) / denom);
-                    lim.saturating_sub(callee_defs_share)
-                });
-                self.write_callers_reserved(out, callers_limit);
+                let limit = max_bytes
+                    .map(|lim| lim.saturating_sub(reserve_share(true, callee_defs_full.len())));
+                write_section(
+                    out,
+                    limit,
+                    &SectionSpec {
+                        heading: CALLERS_HEADING,
+                        items: &self.callers,
+                        write_item: write_caller_row,
+                        omitted: Some(("", "caller", "callers")),
+                    },
+                );
             } else {
                 out.push_str(&callers_full);
             }
@@ -120,94 +130,48 @@ impl CodeGraphArtifact {
             out.push_str(&callee_defs_full);
         }
     }
-
-    fn write_changed_symbols_unreserved(&self, out: &mut String, max_bytes: Option<usize>) {
-        out.push_str("\n### Changed Symbols\n");
-        for file in &self.files {
-            if max_bytes.is_some_and(|lim| out.len() > lim) {
-                break;
-            }
-            write_file_symbol_entry(out, file);
-        }
-    }
-
-    fn write_changed_symbols_reserved(&self, out: &mut String, symbols_limit: Option<usize>) {
-        write_bounded_section(
-            out,
-            symbols_limit,
-            &BoundedSection {
-                heading: "\n### Changed Symbols\n",
-                items: &self.files,
-                write_item: write_file_symbol_entry,
-                format_omitted: format_omitted_files_notice,
-            },
-        );
-    }
-
-    fn write_callers_reserved(&self, out: &mut String, callers_limit: Option<usize>) {
-        write_bounded_section(
-            out,
-            callers_limit,
-            &BoundedSection {
-                heading: "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |\n",
-                items: &self.callers,
-                write_item: write_caller_row,
-                format_omitted: |n| format_omitted_items_notice(n, "caller", "callers"),
-            },
-        );
-    }
-
-    fn render_callers_section(&self, max_bytes: Option<usize>) -> String {
-        if self.callers.is_empty() {
-            return String::new();
-        }
-        let mut buf = String::from(
-            "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |\n",
-        );
-        for edge in &self.callers {
-            if max_bytes.is_some_and(|lim| buf.len() > lim) {
-                break;
-            }
-            write_caller_row(&mut buf, edge);
-        }
-        buf
-    }
-
-    fn render_callees_section(&self, max_bytes: Option<usize>) -> String {
-        if self.callees.is_empty() {
-            return String::new();
-        }
-        let mut buf = String::from(
-            "\n### Referenced Callee & Type Definitions\n\n| Symbol | Defined In | Line | Signature |\n| --- | --- | --- | --- |\n",
-        );
-        for callee in &self.callees {
-            if max_bytes.is_some_and(|lim| buf.len() > lim) {
-                break;
-            }
-            write_callee_row(&mut buf, callee);
-        }
-        buf
-    }
 }
 
-fn format_omitted_files_notice(remaining: usize) -> String {
-    let word = if remaining == 1 { "file" } else { "files" };
-    format!("\n... ({remaining} more changed {word} omitted)\n")
-}
-
-fn format_omitted_items_notice(remaining: usize, singular: &str, plural: &str) -> String {
-    let word = if remaining == 1 { singular } else { plural };
-    format!("... ({remaining} more {word} omitted)\n")
-}
-
-fn write_bounded_section<T, F, N>(
-    out: &mut String,
-    limit: Option<usize>,
-    spec: &BoundedSection<'_, T, F, N>,
-) where
+fn render_section_to_string<T, F>(
+    heading: &str,
+    items: &[T],
+    max_bytes: Option<usize>,
+    write_item: F,
+) -> String
+where
     F: Fn(&mut String, &T),
-    N: Fn(usize) -> String,
 {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    write_section(
+        &mut buf,
+        max_bytes,
+        &SectionSpec {
+            heading,
+            items,
+            write_item,
+            omitted: None,
+        },
+    );
+    buf
+}
+
+fn write_section<T, F>(out: &mut String, limit: Option<usize>, spec: &SectionSpec<'_, T, F>)
+where
+    F: Fn(&mut String, &T),
+{
+    let Some((prefix, singular, plural)) = spec.omitted else {
+        out.push_str(spec.heading);
+        for item in spec.items {
+            if limit.is_some_and(|lim| out.len() > lim) {
+                break;
+            }
+            (spec.write_item)(out, item);
+        }
+        return;
+    };
     if limit.is_some_and(|lim| out.len().saturating_add(spec.heading.len()) > lim) {
         return;
     }
@@ -222,7 +186,8 @@ fn write_bounded_section<T, F, N>(
         {
             let mut remaining = spec.items.len().saturating_sub(idx);
             loop {
-                let notice = (spec.format_omitted)(remaining);
+                let word = if remaining == 1 { singular } else { plural };
+                let notice = format!("{prefix}... ({remaining} more {word} omitted)\n");
                 if out.len().saturating_add(notice.len()) <= lim {
                     out.push_str(&notice);
                     break;

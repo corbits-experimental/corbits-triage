@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
-use triage_git::domain::{CodeAnchor, PrFindingExt, PrSeverity};
+use triage_git::domain::{CodeAnchor, PrFindingExt};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
 use triage_llm::error::LlmError;
@@ -18,7 +18,7 @@ use triage_proto::stages::{Analyzer, RunMeta};
 use crate::response::{StructuredFinding, decode_analyzer_response};
 use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
-use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT, apply_derived_max_turns};
+use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
 const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "\
 Stop exploring once your evidence converges to confirm or rule out findings, and return your final JSON immediately.
@@ -51,10 +51,8 @@ impl ShellAgentAnalyzer {
         spec: AnalyzerSpec,
         client: Arc<dyn LlmClient>,
         isolation: Arc<dyn Isolation>,
-        mut config: AgentLoopConfig,
+        config: AgentLoopConfig,
     ) -> Result<Self, KeyError> {
-        let effective = effective_max_turns(config.max_turns, spec.max_turns);
-        apply_derived_max_turns(&mut config, effective);
         Ok(Self {
             plugin_id: PluginId::parse(spec.plugin_id)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
@@ -168,7 +166,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         let findings = decoded
             .findings
             .into_iter()
-            .map(|item| map_finding(&self.plugin_id, item, self.spec.max_severity))
+            .map(|item| map_finding(&self.plugin_id, item))
             .collect::<Result<Vec<_>, _>>()?;
         let ruled_out = decoded
             .ruled_out
@@ -227,22 +225,11 @@ fn map_analyzer_llm_error(plugin_id: &PluginId, context: &str, err: &LlmError) -
     }
 }
 
-fn effective_max_turns(config_limit: Option<usize>, spec_limit: Option<usize>) -> Option<usize> {
-    match (config_limit, spec_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
 fn map_finding(
     plugin_id: &PluginId,
     item: StructuredFinding,
-    max_severity: Option<PrSeverity>,
 ) -> Result<Finding<CodePrDomain>, KeyError> {
     let rule_id = normalize_rule_id(plugin_id, &item.rule)?;
-    let severity = max_severity.map_or(item.severity, |cap| item.severity.min(cap));
     let (scope, location) = match &item.anchor {
         Some(CodeAnchor {
             path,
@@ -266,7 +253,7 @@ fn map_finding(
         confidence_bps: item.confidence_bps,
         ext: PrFindingExt {
             kind,
-            severity,
+            severity: item.severity,
             evidence: item.evidence,
             fixes: item.fixes,
         },

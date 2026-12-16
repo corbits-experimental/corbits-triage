@@ -10,9 +10,7 @@ use triage_git::CodePrDomain;
 use triage_git::artifacts::{
     ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
 };
-use triage_git::diff::{
-    DiffHunk, DiffLineKind, FileStatus, ParsedDiff, is_line_in_diff_hunks, parse_unified_diff,
-};
+use triage_git::diff::{DiffHunk, DiffLineKind, FileStatus, ParsedDiff, parse_unified_diff};
 use triage_git::domain::{
     CodeAnchor, CodeFix, LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrFindingExt, PrOutcome,
     PrPolicyExt, PrPolicyPatch, PrSeverity, PrSignalKind, apply_pr_policy_patch,
@@ -168,36 +166,6 @@ fn real_git_repo_diff_parse_show_and_anchor_validation() -> TestResult {
             .iter()
             .any(|l| l.kind == DiffLineKind::Added && l.content.contains("-- marker"))
     );
-
-    // Anchor inside the modified hunk passes; lines far outside fail.
-    assert!(is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor {
-            path: "src/lib.rs".to_owned(),
-            start_line: 10,
-            end_line: 14,
-        }
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/lib.rs", 1)
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/lib.rs", 0)
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor {
-            path: "src/lib.rs".to_owned(),
-            start_line: 12,
-            end_line: 11,
-        }
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/old.rs", 1)
-    ));
 
     // Bounded stdout limit enforcement.
     let raw = git_diff(tmp.path(), &base_sha, &head_sha)?;
@@ -556,10 +524,6 @@ fn diff_parser_preserves_b_prefix_quoted_headers_and_zero_start_hunks() -> TestR
             |line| line.old_line.is_none_or(|n| n >= 1) && line.new_line.is_none_or(|n| n >= 1)
         )
     );
-    assert!(!is_line_in_diff_hunks(
-        &malformed_zero_hunk,
-        &CodeAnchor::single_line("b/main.rs", 1)
-    ));
 
     Ok(())
 }

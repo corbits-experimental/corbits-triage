@@ -27,6 +27,7 @@ use triage_git::domain::{
     CodeAnchor, LinkedDoc, PrBlockingPolicy, PrEvent, PrFindingExt, PrOutboundAction, PrOutcome,
     PrPolicyExt, PrReviewContext, PrSeverity, PrSignalKind, PrTrigger,
 };
+use triage_llm::agent::AgentLoopConfig;
 use triage_llm::client::{
     ChatRequest, ChatResponse, ChatRole, MockLlmClient, ReasoningEffort, TokenUsage, ToolCall,
 };
@@ -789,13 +790,13 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
             .without_verifier(),
         )?;
 
-    let backend = LlmSkepticVerifierBackend::new(
+    let backend = LlmSkepticVerifierBackend::from_agent_config(
         Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
-        "qwen4-35b-a3b",
+        AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::High))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Medium)),
     )
-    .with_isolation(Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>)
-    .with_reasoning_effort(Some(ReasoningEffort::High))
-    .with_routine_reasoning_effort(Some(ReasoningEffort::Medium));
+    .with_isolation(Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>);
     engine
         .analyze_hooks
         .add_post(SkepticVerifierPostHook::new(backend));
@@ -1254,7 +1255,7 @@ fn assert_explicit_reasoning_propagates_to_brief(trigger: PrTrigger) -> TestResu
         ok_response("{\"summary\":\"Explicit reasoning completed.\"}"),
     ]));
     let isolation = Arc::new(MockIsolation::new(Vec::new()));
-    let mut agent_config = triage_llm::agent::AgentLoopConfig::new("qwen4-35b-a3b");
+    let mut agent_config = AgentLoopConfig::new("qwen4-35b-a3b");
     agent_config.reasoning_effort = Some(ReasoningEffort::High);
     let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
         .with_pack(GitPluginPack::new())?
@@ -1979,10 +1980,6 @@ fn simplicity_and_busywork_lenses_preserve_severity_by_default_and_escalate_seve
     let fixture = build_verifier_fixture_repo("advisory-clamp")?;
     let simplicity = find_spec(PLUGIN_ID_SIMPLICITY)?;
     let busywork = find_spec(PLUGIN_ID_BUSYWORK)?;
-    assert_eq!(simplicity.max_turns, None);
-    assert_eq!(simplicity.max_severity, None);
-    assert_eq!(busywork.max_turns, None);
-    assert_eq!(busywork.max_severity, None);
 
     let critical_payload = StructuredAnalyzerResponse {
         findings: vec![StructuredFinding {

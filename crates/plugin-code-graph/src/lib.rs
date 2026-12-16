@@ -132,50 +132,6 @@ impl CodeGraphGatherer {
             max_markdown_bytes: None,
         })
     }
-
-    #[must_use]
-    pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
-        self.limits.callers = max_callers;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_callers(&self) -> Option<usize> {
-        self.limits.callers
-    }
-
-    #[must_use]
-    pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
-        self.limits.callers_per_symbol = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_callers_per_symbol(&self) -> Option<usize> {
-        self.limits.callers_per_symbol
-    }
-
-    #[must_use]
-    pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
-        self.limits.matches_per_file = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_matches_per_file(&self) -> Option<usize> {
-        self.limits.matches_per_file
-    }
-
-    #[must_use]
-    pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
-        self.max_markdown_bytes = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_markdown_bytes(&self) -> Option<usize> {
-        self.max_markdown_bytes
-    }
 }
 
 impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
@@ -279,44 +235,49 @@ impl CodeGraphPluginPack {
     }
 
     #[must_use]
-    pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
-        self.limits.callers = max_callers;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
-        self.limits.callers_per_symbol = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
-        self.limits.matches_per_file = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
-        self.max_markdown_bytes = limit;
-        self
-    }
-
-    #[must_use]
     pub const fn max_markdown_bytes(&self) -> Option<usize> {
         self.max_markdown_bytes
     }
 }
 
+macro_rules! impl_code_graph_setters {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl $ty {
+            #[must_use]
+            pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
+                self.limits.callers = max_callers;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
+                self.limits.callers_per_symbol = limit;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
+                self.limits.matches_per_file = limit;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
+                self.max_markdown_bytes = limit;
+                self
+            }
+        })+
+    };
+}
+
+impl_code_graph_setters!(CodeGraphGatherer, CodeGraphPluginPack);
+
 impl PluginPack<CodePrDomain> for CodeGraphPluginPack {
     fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
-        engine.add_gather_plugin(
-            CodeGraphGatherer::new()?
-                .with_max_callers(self.limits.callers)
-                .with_max_callers_per_symbol(self.limits.callers_per_symbol)
-                .with_max_matches_per_file(self.limits.matches_per_file)
-                .with_max_markdown_bytes(self.max_markdown_bytes),
-        );
+        let mut gatherer = CodeGraphGatherer::new()?;
+        gatherer.limits = self.limits;
+        gatherer.max_markdown_bytes = self.max_markdown_bytes;
+        engine.add_gather_plugin(gatherer);
         Ok(())
     }
 }

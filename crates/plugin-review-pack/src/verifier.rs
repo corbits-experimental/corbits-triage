@@ -17,7 +17,7 @@ use triage_git::git::{
     DEFAULT_MAX_OUTPUT_BYTES, git_resolve_diff_base, git_show_bounded, read_line_window_bounded,
 };
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
-use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
+use triage_llm::client::{ChatMessage, ChatRequest, LlmClient};
 use triage_llm::json::is_empty_sse_stream_error;
 use triage_proto::artifact::ContextScope;
 use triage_proto::builtin::verifier::{
@@ -118,42 +118,6 @@ impl LlmSkepticVerifierBackend {
         self.agent_config = config;
         self
     }
-
-    #[must_use]
-    pub const fn with_temperature_milli(mut self, temperature_milli: u16) -> Self {
-        self.agent_config.temperature_milli = temperature_milli;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
-        self.agent_config.max_output_tokens = max_output_tokens;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_excerpt_radius(mut self, radius: u32) -> Self {
-        self.excerpt_radius = radius;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_file_bytes(mut self, max_file_bytes: usize) -> Self {
-        self.max_file_bytes = max_file_bytes;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.agent_config.reasoning_effort = effort;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_routine_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.agent_config.routine_reasoning_effort = effort;
-        self
-    }
 }
 
 fn verifier_shell_guidance(with_shell: bool) -> &'static str {
@@ -230,17 +194,6 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
     )
-}
-
-fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding<CodePrDomain>)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(findings.len());
-    for f in findings {
-        if seen.insert(&f.fingerprint) {
-            out.push((out.len().saturating_add(1), f));
-        }
-    }
-    out
 }
 
 type CandidateList<'a> = Vec<(usize, &'a Finding<CodePrDomain>)>;
@@ -339,26 +292,6 @@ fn read_verifier_excerpt(
     _anchor: &CodeAnchor,
 ) -> Result<String, String> {
     Err("local source excerpts require the 'native' feature".to_owned())
-}
-
-/// Pre-loads deterministic line-numbered source excerpts for every unique candidate finding,
-/// labeled with 1-based numeric IDs (`Candidate #1`, `Candidate #2`, ...).
-#[must_use]
-pub fn build_verifier_evidence_pack(
-    repo_root: &Path,
-    findings: &[Finding<CodePrDomain>],
-    radius: u32,
-    max_file_bytes: usize,
-) -> String {
-    let candidates = unique_candidates(findings);
-    let source = ExcerptSource {
-        repo_root,
-        head_ref: None,
-        base_ref: None,
-        radius,
-        max_file_bytes,
-    };
-    render_verifier_evidence_pack(&source, &candidates)
 }
 
 fn markdown_code_fence(body: &str) -> String {

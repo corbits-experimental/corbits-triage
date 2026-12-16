@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
-use triage_git::domain::{PrSeverity, PrSignalKind};
+use triage_git::domain::PrSignalKind;
 use triage_llm::client::ReasoningEffort;
 use triage_proto::artifact::{ArtifactSpec, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
@@ -85,8 +85,6 @@ pub struct AnalyzerSpec {
     pub instructions: &'static str,
     pub requires: Vec<ArtifactKey>,
     pub only_when_security_paths: bool,
-    pub max_turns: Option<usize>,
-    pub max_severity: Option<PrSeverity>,
 }
 
 impl AnalyzerSpec {
@@ -155,8 +153,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: INTENT_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_ARCHITECTURE,
@@ -165,8 +161,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: ARCHITECTURE_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_LOGIC,
@@ -175,8 +169,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: LOGIC_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_CONTRACTS,
@@ -185,8 +177,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: CONTRACTS_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_SECURITY,
@@ -195,8 +185,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: SECURITY_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_SIMPLICITY,
@@ -205,8 +193,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: SIMPLICITY_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_BUSYWORK,
@@ -215,8 +201,6 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             instructions: BUSYWORK_INSTRUCTIONS,
             requires: vec![diff, files],
             only_when_security_paths: false,
-            max_turns: None,
-            max_severity: None,
         },
     ])
 }

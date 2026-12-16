@@ -199,9 +199,7 @@ pub(crate) fn analyze_file_source(
             definitions.push(SymbolDef {
                 name: name.to_owned(),
                 kind: sym_kind.to_owned(),
-                line: u32::try_from(name_node.start_position().row)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(1),
+                line: line_number(name_node.start_position().row),
             });
         }
         collect_import(kind, node, source, &mut imports);
@@ -275,6 +273,10 @@ fn ranges_overlap(ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
     ranges.iter().any(|&(lo, hi)| start <= hi && end >= lo)
 }
 
+fn line_number(row: usize) -> u32 {
+    u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1)
+}
+
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     node.utf8_text(source.as_bytes())
         .ok()
@@ -313,12 +315,8 @@ fn collect_referenced_symbols(
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        let start = u32::try_from(node.start_position().row)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
-        let end = u32::try_from(node.end_position().row)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
+        let start = line_number(node.start_position().row);
+        let end = line_number(node.end_position().row);
         if ranges_overlap(query.hunk_ranges, start, end) {
             extract_node_references(query.kind, node, query.source, out);
             if cursor.goto_first_child() {
@@ -340,44 +338,34 @@ fn extract_node_references(
     out: &mut BTreeMap<String, CalleeTier>,
 ) {
     use LanguageKind as L;
-    let mut push_node = |target: Node<'_>, tier: CalleeTier| {
-        if let Some(name) = node_text(target, source) {
-            record_ref(out, name, tier);
-        }
-    };
     match (kind, node.kind()) {
-        (L::TypeScript | L::Tsx, "call_expression") => {
+        (L::TypeScript | L::Tsx | L::Rust | L::Go, "call_expression") | (L::Python, "call") => {
             if let Some(func) = node.child_by_field_name("function") {
-                extract_ts_callable(func, source, out);
+                extract_named_ref(func, source, out, true);
             }
         }
         (L::TypeScript | L::Tsx, "new_expression") => {
             if let Some(ctor) = node.child_by_field_name("constructor") {
-                extract_ts_type_or_ctor(ctor, source, out);
+                extract_named_ref(ctor, source, out, false);
             }
         }
         (L::TypeScript | L::Tsx, "extends_clause") => {
             let mut walk = node.walk();
             for child in node.named_children(&mut walk) {
-                extract_ts_type_or_ctor(child, source, out);
+                extract_named_ref(child, source, out, false);
             }
         }
         (L::TypeScript | L::Tsx | L::Rust | L::Go | L::Java, "type_identifier") => {
-            push_node(node, CalleeTier::TypeOrFreeCall);
-        }
-        (L::Python, "call") => {
-            if let Some(func) = node.child_by_field_name("function") {
-                extract_py_callable(func, source, out);
+            if let Some(name) = node_text(node, source) {
+                record_ref(out, name, CalleeTier::TypeOrFreeCall);
             }
         }
-        (L::Python, "type") => {
-            collect_python_type_names(node, source, out);
-        }
+        (L::Python, "type") => collect_python_type_names(node, source, out),
         (L::Python, "class_definition") => {
             if let Some(supers) = node.child_by_field_name("superclasses") {
                 let mut walk = supers.walk();
                 for child in supers.named_children(&mut walk) {
-                    extract_py_type_or_decorator(child, source, out);
+                    extract_named_ref(child, source, out, false);
                 }
             }
         }
@@ -385,33 +373,14 @@ fn extract_node_references(
             let mut walk = node.walk();
             for child in node.named_children(&mut walk) {
                 if child.kind() != "call" {
-                    extract_py_type_or_decorator(child, source, out);
-                }
-            }
-        }
-        (L::Rust, "call_expression") => {
-            if let Some(func) = node.child_by_field_name("function") {
-                extract_rust_callable(func, source, out);
-            }
-        }
-        (L::Go, "call_expression") => {
-            if let Some(func) = node.child_by_field_name("function") {
-                match func.kind() {
-                    "identifier" => push_node(func, CalleeTier::TypeOrFreeCall),
-                    "selector_expression" => {
-                        if let Some(field) = func.child_by_field_name("field")
-                            && let Some(name) = node_text(field, source)
-                        {
-                            record_ref(out, name, member_call_tier(name));
-                        }
-                    }
-                    _ => {}
+                    extract_named_ref(child, source, out, false);
                 }
             }
         }
         (L::Java, "method_invocation") => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && let Some(name) = node_text(name_node, source)
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|n| node_text(n, source))
             {
                 let tier = if node.child_by_field_name("object").is_none() {
                     CalleeTier::TypeOrFreeCall
@@ -425,79 +394,35 @@ fn extract_node_references(
     }
 }
 
-fn extract_ts_callable(node: Node<'_>, source: &str, out: &mut BTreeMap<String, CalleeTier>) {
-    match node.kind() {
-        "identifier" => {
-            if let Some(name) = node_text(node, source) {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        "member_expression" => {
-            if let Some(prop) = node.child_by_field_name("property")
-                && let Some(name) = node_text(prop, source)
-            {
-                record_ref(out, name, member_call_tier(name));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_ts_type_or_ctor(node: Node<'_>, source: &str, out: &mut BTreeMap<String, CalleeTier>) {
-    match node.kind() {
-        "identifier" => {
-            if let Some(name) = node_text(node, source) {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        "member_expression" => {
-            if let Some(prop) = node.child_by_field_name("property")
-                && let Some(name) = node_text(prop, source)
-            {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_py_callable(node: Node<'_>, source: &str, out: &mut BTreeMap<String, CalleeTier>) {
-    match node.kind() {
-        "identifier" => {
-            if let Some(name) = node_text(node, source) {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        "attribute" => {
-            if let Some(attr) = node.child_by_field_name("attribute")
-                && let Some(name) = node_text(attr, source)
-            {
-                record_ref(out, name, member_call_tier(name));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_py_type_or_decorator(
-    node: Node<'_>,
+fn extract_named_ref(
+    mut node: Node<'_>,
     source: &str,
     out: &mut BTreeMap<String, CalleeTier>,
+    member_uses_case: bool,
 ) {
-    match node.kind() {
-        "identifier" => {
-            if let Some(name) = node_text(node, source) {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
+    while node.kind() == "generic_function" {
+        let Some(inner) = node.child_by_field_name("function") else {
+            return;
+        };
+        node = inner;
+    }
+    let (target, use_case) = match node.kind() {
+        "identifier" => (Some(node), false),
+        "scoped_identifier" => (node.child_by_field_name("name"), false),
+        "member_expression" => (node.child_by_field_name("property"), member_uses_case),
+        "attribute" => (node.child_by_field_name("attribute"), member_uses_case),
+        "selector_expression" | "field_expression" => {
+            (node.child_by_field_name("field"), member_uses_case)
         }
-        "attribute" => {
-            if let Some(attr) = node.child_by_field_name("attribute")
-                && let Some(name) = node_text(attr, source)
-            {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        _ => {}
+        _ => (None, false),
+    };
+    if let Some(name) = target.and_then(|n| node_text(n, source)) {
+        let tier = if use_case {
+            member_call_tier(name)
+        } else {
+            CalleeTier::TypeOrFreeCall
+        };
+        record_ref(out, name, tier);
     }
 }
 
@@ -506,18 +431,8 @@ fn collect_python_type_names(root: Node<'_>, source: &str, out: &mut BTreeMap<St
     loop {
         let node = cursor.node();
         let descend = match node.kind() {
-            "identifier" => {
-                if let Some(name) = node_text(node, source) {
-                    record_ref(out, name, CalleeTier::TypeOrFreeCall);
-                }
-                false
-            }
-            "attribute" => {
-                if let Some(attr) = node.child_by_field_name("attribute")
-                    && let Some(name) = node_text(attr, source)
-                {
-                    record_ref(out, name, CalleeTier::TypeOrFreeCall);
-                }
+            "identifier" | "attribute" => {
+                extract_named_ref(node, source, out, false);
                 false
             }
             "string" => false,
@@ -534,35 +449,13 @@ fn collect_python_type_names(root: Node<'_>, source: &str, out: &mut BTreeMap<St
     }
 }
 
-fn extract_rust_callable(mut node: Node<'_>, source: &str, out: &mut BTreeMap<String, CalleeTier>) {
-    while node.kind() == "generic_function" {
-        let Some(inner) = node.child_by_field_name("function") else {
-            return;
-        };
-        node = inner;
-    }
-    match node.kind() {
-        "identifier" => {
-            if let Some(name) = node_text(node, source) {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        "field_expression" => {
-            if let Some(field) = node.child_by_field_name("field")
-                && let Some(name) = node_text(field, source)
-            {
-                record_ref(out, name, member_call_tier(name));
-            }
-        }
-        "scoped_identifier" => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && let Some(name) = node_text(name_node, source)
-            {
-                record_ref(out, name, CalleeTier::TypeOrFreeCall);
-            }
-        }
-        _ => {}
-    }
+fn py_import_target_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let target = match node.kind() {
+        "aliased_import" => node.child_by_field_name("name"),
+        "dotted_name" | "identifier" => Some(node),
+        _ => None,
+    };
+    target.and_then(|n| node_text(n, source))
 }
 
 fn collect_imported_symbols(
@@ -579,12 +472,7 @@ fn collect_imported_symbols(
         (L::Python, "import_from_statement") => {
             let mut walk = node.walk();
             for child in node.children_by_field_name("name", &mut walk) {
-                let target = match child.kind() {
-                    "aliased_import" => child.child_by_field_name("name"),
-                    "dotted_name" | "identifier" => Some(child),
-                    _ => None,
-                };
-                if let Some(sym) = target.and_then(|n| node_text(n, source))
+                if let Some(sym) = py_import_target_name(child, source)
                     && !sym.contains('.')
                     && sym != "*"
                 {
@@ -598,14 +486,12 @@ fn collect_imported_symbols(
             }
         }
         (L::Java, "import_declaration") => {
-            if let Some(raw) = node_text(node, source) {
-                let cleaned = raw.trim_end_matches(';').trim();
-                if let Some(sym) = cleaned.rsplit('.').next()
-                    && !sym.is_empty()
-                    && sym != "*"
-                {
-                    out.insert(sym.to_owned());
-                }
+            if let Some(sym) = node_text(node, source)
+                .and_then(|raw| raw.trim_end_matches(';').trim().rsplit('.').next())
+                && !sym.is_empty()
+                && sym != "*"
+            {
+                out.insert(sym.to_owned());
             }
         }
         _ => {}
@@ -614,32 +500,28 @@ fn collect_imported_symbols(
 
 fn collect_ts_imported_symbols(import_node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
     let mut walk = import_node.walk();
-    for child in import_node.named_children(&mut walk) {
-        if child.kind() != "import_clause" {
-            continue;
-        }
-        let mut clause_walk = child.walk();
-        for clause_child in child.named_children(&mut clause_walk) {
-            match clause_child.kind() {
-                "identifier" => {
-                    if let Some(sym) = node_text(clause_child, source) {
+    for clause in import_node
+        .named_children(&mut walk)
+        .filter(|n| n.kind() == "import_clause")
+    {
+        let mut clause_walk = clause.walk();
+        for child in clause.named_children(&mut clause_walk) {
+            if child.kind() == "identifier"
+                && let Some(sym) = node_text(child, source)
+            {
+                out.insert(sym.to_owned());
+            } else if child.kind() == "named_imports" {
+                let mut spec_walk = child.walk();
+                for spec in child.named_children(&mut spec_walk) {
+                    if spec.kind() == "import_specifier"
+                        && let Some(sym) = spec
+                            .child_by_field_name("name")
+                            .and_then(|n| node_text(n, source))
+                        && sym != "default"
+                    {
                         out.insert(sym.to_owned());
                     }
                 }
-                "named_imports" => {
-                    let mut spec_walk = clause_child.walk();
-                    for spec in clause_child.named_children(&mut spec_walk) {
-                        if spec.kind() == "import_specifier"
-                            && let Some(sym) = spec
-                                .child_by_field_name("name")
-                                .and_then(|n| node_text(n, source))
-                            && sym != "default"
-                        {
-                            out.insert(sym.to_owned());
-                        }
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -654,33 +536,19 @@ fn collect_rust_imported_symbols(root: Node<'_>, source: &str, out: &mut BTreeSe
         }
         visited = visited.saturating_add(1);
         match node.kind() {
-            "use_as_clause" => {
-                if let Some(path) = node.child_by_field_name("path") {
-                    stack.push(path);
-                }
-            }
-            "scoped_identifier" => {
-                if let Some(sym) = node
-                    .child_by_field_name("name")
-                    .and_then(|n| node_text(n, source))
-                    && !matches!(sym, "self" | "super" | "crate")
-                {
-                    out.insert(sym.to_owned());
-                }
-            }
-            "scoped_use_list" => {
-                if let Some(list) = node.child_by_field_name("list") {
-                    stack.push(list);
-                }
-            }
+            "use_as_clause" => stack.extend(node.child_by_field_name("path")),
+            "scoped_use_list" => stack.extend(node.child_by_field_name("list")),
             "use_list" => {
                 let mut walk = node.walk();
-                for child in node.named_children(&mut walk) {
-                    stack.push(child);
-                }
+                stack.extend(node.named_children(&mut walk));
             }
-            "identifier" => {
-                if let Some(sym) = node_text(node, source)
+            "scoped_identifier" | "identifier" => {
+                let target = if node.kind() == "scoped_identifier" {
+                    node.child_by_field_name("name")
+                } else {
+                    Some(node)
+                };
+                if let Some(sym) = target.and_then(|n| node_text(n, source))
                     && !matches!(sym, "self" | "super" | "crate")
                 {
                     out.insert(sym.to_owned());
@@ -757,7 +625,7 @@ fn collect_import(
     use LanguageKind as L;
     let field = |name| {
         node.child_by_field_name(name)
-            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            .and_then(|n| node_text(n, source))
     };
     let mut push = |val: &str| {
         if !val.is_empty() {
@@ -767,40 +635,37 @@ fn collect_import(
     match (lang, node.kind()) {
         (L::TypeScript | L::Tsx, "import_statement" | "export_statement") => {
             if let Some(raw) = field("source") {
-                push(raw.trim().trim_matches(['"', '\'', '`']));
+                push(raw.trim_matches(['"', '\'', '`']));
             }
         }
         (L::Python, "import_from_statement") => {
             if let Some(m) = field("module_name") {
-                push(m.trim());
+                push(m);
             }
         }
         (L::Python, "import_statement") => {
             let mut walk = node.walk();
             for child in node.named_children(&mut walk) {
-                let target = match child.kind() {
-                    "aliased_import" => child.child_by_field_name("name"),
-                    "dotted_name" => Some(child),
-                    _ => None,
-                };
-                if let Some(name) = target.and_then(|n| n.utf8_text(source.as_bytes()).ok()) {
-                    push(name.trim());
+                if child.kind() != "identifier"
+                    && let Some(name) = py_import_target_name(child, source)
+                {
+                    push(name);
                 }
             }
         }
         (L::Rust, "use_declaration") => {
             if let Some(arg) = field("argument") {
-                push(arg.trim());
+                push(arg);
             }
         }
         (L::Go, "import_spec") => {
             if let Some(path) = field("path") {
-                push(path.trim().trim_matches(['"', '`']));
+                push(path.trim_matches(['"', '`']));
             }
         }
         (L::Java, "import_declaration") => {
-            if let Ok(raw) = node.utf8_text(source.as_bytes()) {
-                let rest = raw.trim().strip_prefix("import").unwrap_or(raw).trim();
+            if let Some(raw) = node_text(node, source) {
+                let rest = raw.strip_prefix("import").unwrap_or(raw).trim();
                 push(
                     rest.strip_prefix("static")
                         .unwrap_or(rest)

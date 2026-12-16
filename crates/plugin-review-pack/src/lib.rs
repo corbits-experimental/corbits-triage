@@ -33,9 +33,7 @@ pub use specs::{
     default_analyzer_specs, default_signal_kind_for_plugin, filter_analyzer_specs,
     has_security_sensitive_paths, is_security_sensitive_path,
 };
-pub use verifier::{
-    LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, build_verifier_evidence_pack,
-};
+pub use verifier::{LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS};
 
 /// Semantic version reported by all analyzers in this review pack.
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -280,7 +278,7 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
 
 /// Rescales `config` to `new_max_turns` while never silently re-enabling milestones
 /// that were off (`None`) on a previously bounded budget.
-pub(crate) fn apply_derived_max_turns(config: &mut AgentLoopConfig, new_max_turns: Option<usize>) {
+fn apply_derived_max_turns(config: &mut AgentLoopConfig, new_max_turns: Option<usize>) {
     if config.max_turns == new_max_turns {
         return;
     }

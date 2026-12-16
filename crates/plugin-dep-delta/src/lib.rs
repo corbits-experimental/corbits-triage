@@ -220,20 +220,6 @@ impl DepDeltaGatherer {
         self
     }
 
-    #[must_use]
-    pub const fn probe_host_runtimes(&self) -> bool {
-        self.probe_host_runtimes
-    }
-
-    /// Builds the [`ArtifactBatch`] for `diff` without invoking a local `git` subprocess.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StageError`] if serializing [`DepDeltaArtifact`] fails.
-    pub fn gather_from_diff(&self, diff: &ParsedDiff) -> Result<ArtifactBatch, StageError> {
-        self.gather_from_diff_with_runtimes(diff, Vec::new())
-    }
-
     /// Builds the [`ArtifactBatch`] for `diff` and pre-extracted `runtimes` without subprocess I/O.
     ///
     /// # Errors
@@ -359,7 +345,7 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
             let _ = meta;
             Err(StageError::execution(
                 "gather",
-                "DepDeltaGatherer::gather requires the 'native' feature; use gather_from_diff on wasm32",
+                "DepDeltaGatherer::gather requires the 'native' feature; use gather_from_diff_with_runtimes on wasm32",
             ))
         }
     }
@@ -1090,6 +1076,25 @@ fn read_root_file_bounded(repo_root: &Path, head_ref: &str, filename: &str) -> O
     git_show_bounded(repo_root, head_ref, filename, MAX_RUNTIME_FILE_BYTES).ok()
 }
 
+#[cfg(all(feature = "native", unix))]
+fn kill_process_group(pid: u32) {
+    use std::process::{Command, Stdio};
+
+    if pid == 0 {
+        return;
+    }
+    let target = format!("-{pid}");
+    let run = |bin: &str| {
+        Command::new(bin)
+            .args(["-9", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    let _ = run("/bin/kill").or_else(|_| run("kill"));
+}
+
 #[cfg(feature = "native")]
 struct ProbeChildGuard(Option<std::process::Child>);
 
@@ -1097,16 +1102,14 @@ struct ProbeChildGuard(Option<std::process::Child>);
 impl ProbeChildGuard {
     fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.0.take() {
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 
-    fn wait_with_timeout(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Option<std::process::ExitStatus> {
-        let deadline = std::time::Instant::now() + timeout;
+    fn wait_until(&mut self, deadline: std::time::Instant) -> Option<std::process::ExitStatus> {
         loop {
             let child = self.0.as_mut()?;
             match child.try_wait() {
@@ -1154,8 +1157,70 @@ fn read_capped_and_drain<R: std::io::Read>(mut reader: R, limit: u64) -> Vec<u8>
 }
 
 #[cfg(feature = "native")]
+fn probe_command_version(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let deadline = Instant::now() + timeout;
+    let child = cmd.spawn().ok()?;
+    #[cfg(unix)]
+    let pid = child.id();
+    let mut guard = ProbeChildGuard(Some(child));
+    let stdout_pipe = guard.0.as_mut().and_then(|c| c.stdout.take())?;
+    let stderr_pipe = guard.0.as_mut().and_then(|c| c.stderr.take())?;
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    // Detach reader threads so a lingering grandchild holding stdout/stderr open cannot block past deadline.
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(read_capped_and_drain(stdout_pipe, MAX_PROBE_OUTPUT_BYTES));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(read_capped_and_drain(stderr_pipe, MAX_PROBE_OUTPUT_BYTES));
+    });
+
+    let status = guard.wait_until(deadline)?;
+    if !status.success() {
+        #[cfg(unix)]
+        kill_process_group(pid);
+        return None;
+    }
+
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let Ok(stdout_buf) = stdout_rx.recv_timeout(remaining()) else {
+        #[cfg(unix)]
+        kill_process_group(pid);
+        return None;
+    };
+    let stdout_str = String::from_utf8_lossy(&stdout_buf);
+    if let Some(ver) = extract_host_version_str(&stdout_str) {
+        return Some(ver);
+    }
+    let Ok(stderr_buf) = stderr_rx.recv_timeout(remaining()) else {
+        #[cfg(unix)]
+        kill_process_group(pid);
+        return None;
+    };
+    let stderr_str = String::from_utf8_lossy(&stderr_buf);
+    extract_host_version_str(&stderr_str)
+}
+
+#[cfg(feature = "native")]
 fn probe_host_version(ecosystem: &str) -> Option<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     let (bin, args): (&str, &[&str]) = match ecosystem {
         "python" => ("python3", &["--version"]),
@@ -1168,36 +1233,11 @@ fn probe_host_version(ecosystem: &str) -> Option<String> {
     };
     let mut cmd = Command::new(bin);
     // Run in temp_dir so repo-local rust-toolchain.toml or go.mod overrides never execute or download.
-    cmd.args(args)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).current_dir(std::env::temp_dir());
     if ecosystem == "go" {
         cmd.env("GOTOOLCHAIN", "local");
     }
-    let mut guard = ProbeChildGuard(Some(cmd.spawn().ok()?));
-    let stdout_pipe = guard.0.as_mut().and_then(|c| c.stdout.take())?;
-    let stderr_pipe = guard.0.as_mut().and_then(|c| c.stderr.take())?;
-
-    let (status, stdout_buf, stderr_buf) = std::thread::scope(|scope| {
-        let stdout_handle =
-            scope.spawn(move || read_capped_and_drain(stdout_pipe, MAX_PROBE_OUTPUT_BYTES));
-        let stderr_handle =
-            scope.spawn(move || read_capped_and_drain(stderr_pipe, MAX_PROBE_OUTPUT_BYTES));
-        let status = guard.wait_with_timeout(HOST_PROBE_TIMEOUT);
-        let stdout_buf = stdout_handle.join().unwrap_or_default();
-        let stderr_buf = stderr_handle.join().unwrap_or_default();
-        (status, stdout_buf, stderr_buf)
-    });
-    if !status?.success() {
-        return None;
-    }
-    let stdout_str = String::from_utf8_lossy(&stdout_buf);
-    extract_host_version_str(&stdout_str).or_else(|| {
-        let stderr_str = String::from_utf8_lossy(&stderr_buf);
-        extract_host_version_str(&stderr_str)
-    })
+    probe_command_version(&mut cmd, HOST_PROBE_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -1233,5 +1273,20 @@ mod tests {
         assert!(!is_host_older("3.14.0", "3.13.1"));
         assert!(!is_host_older("1.91.0", "edition 2024"));
         assert!(!is_host_older("3.9.6", "<3.12"));
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn probe_command_version_bounds_lingering_grandchild_holding_pipes_open() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 10 & exit 0"]);
+        let start = std::time::Instant::now();
+        let result = probe_command_version(&mut cmd, HOST_PROBE_TIMEOUT);
+        let elapsed = start.elapsed();
+        assert_eq!(result, None);
+        assert!(
+            elapsed < std::time::Duration::from_millis(2600),
+            "lingering grandchild blocked probe for {elapsed:?}"
+        );
     }
 }
