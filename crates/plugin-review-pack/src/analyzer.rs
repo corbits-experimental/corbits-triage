@@ -20,7 +20,7 @@ use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
-const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed defects)";
+const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
     "Inspect the pull request diff and return a structured JSON review response.";

@@ -658,6 +658,15 @@ struct TurnBudget {
     verifier_max_turns: Option<usize>,
 }
 
+impl TurnBudget {
+    fn into_agent_config(self, model: String) -> AgentLoopConfig {
+        AgentLoopConfig::new(model)
+            .with_turn_budget(self.max_turns, self.soft_steer_turn, self.wrap_up_turn)
+            .with_soft_steer_turn(self.soft_steer_turn)
+            .with_wrap_up_turn(self.wrap_up_turn)
+    }
+}
+
 impl Default for TurnBudget {
     fn default() -> Self {
         let defaults =
@@ -778,14 +787,7 @@ fn build_engine(
     config: &ReviewConfig,
     runtime: &RuntimeWiring,
 ) -> Result<TriageEngine<CodePrDomain>, CliError> {
-    let agent_config = AgentLoopConfig::new(runtime.model.clone())
-        .with_turn_budget(
-            runtime.turn_budget.max_turns,
-            runtime.turn_budget.soft_steer_turn,
-            runtime.turn_budget.wrap_up_turn,
-        )
-        .with_soft_steer_turn(runtime.turn_budget.soft_steer_turn)
-        .with_wrap_up_turn(runtime.turn_budget.wrap_up_turn);
+    let agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
@@ -1874,6 +1876,52 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("defect")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unbounded_cli_turn_budget_preserves_soft_steer_and_clears_legacy_steer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let CliCommand::Review(unbounded_no_steer) = parse_args(["review", "--max-turns", "0"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let budget_none = resolve_turn_budget(&unbounded_no_steer, None, None, None, None)?;
+        assert_eq!(
+            budget_none,
+            TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            }
+        );
+        let cfg_none = budget_none.into_agent_config("test-model".to_owned());
+        assert_eq!(cfg_none.max_turns, None);
+        assert_eq!(cfg_none.soft_steer_turn, None);
+        assert_eq!(cfg_none.wrap_up_turn, None);
+        assert_eq!(cfg_none.steer_every_turns, None);
+
+        let CliCommand::Review(unbounded_steer_40) =
+            parse_args(["review", "--max-turns", "0", "--steer-turn", "40"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let budget_40 = resolve_turn_budget(&unbounded_steer_40, None, None, None, None)?;
+        assert_eq!(
+            budget_40,
+            TurnBudget {
+                max_turns: None,
+                soft_steer_turn: Some(40),
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            }
+        );
+        let cfg_40 = budget_40.into_agent_config("test-model".to_owned());
+        assert_eq!(cfg_40.max_turns, None);
+        assert_eq!(cfg_40.soft_steer_turn, Some(40));
+        assert_eq!(cfg_40.wrap_up_turn, None);
+        assert_eq!(cfg_40.steer_every_turns, None);
         Ok(())
     }
 

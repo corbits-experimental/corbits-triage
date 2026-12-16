@@ -99,6 +99,8 @@ impl AgentLoopConfig {
     /// - `soft_steer_turn` defaults to `Some(limit / 2)` for `limit >= 10` (`25` on `50`, `12` on `25`).
     /// - `wrap_up_turn` defaults to `Some(limit - 5)` for `limit >= 10` (`45` on `50`, `20` on `25`),
     ///   or `Some(limit - 2)` for `4..=9`.
+    ///
+    /// Clears legacy `steer_every_turns` so unbounded runs only nudge when `soft_steer_turn` is set.
     #[must_use]
     pub const fn with_turn_budget(
         mut self,
@@ -107,6 +109,7 @@ impl AgentLoopConfig {
         wrap_up: Option<usize>,
     ) -> Self {
         self.max_turns = max_turns;
+        self.steer_every_turns = None;
         if let Some(limit) = max_turns {
             self.soft_steer_turn = match soft_steer {
                 Some(turn) => Some(turn),
@@ -682,6 +685,13 @@ fn append_next_turn_nudge(
             && completed_turn == soft_steer
             && soft_steer < max_nudge_turn
         {
+            messages.push(ChatMessage::user(SOFT_STEER_PROMPT));
+            return true;
+        }
+        return false;
+    }
+    if let Some(soft_steer) = config.soft_steer_turn {
+        if completed_turn == soft_steer {
             messages.push(ChatMessage::user(SOFT_STEER_PROMPT));
             return true;
         }
@@ -2333,6 +2343,116 @@ mod tests {
                 .map(|m| m.content.as_str()),
             Some(FINAL_TURN_WRAP_UP_PROMPT)
         );
+        Ok(())
+    }
+
+    fn scripted_shell_turns(
+        tool_turns: usize,
+        prefix: &str,
+        final_json: &str,
+    ) -> (MockLlmClient, MockIsolation) {
+        let mut responses: Vec<ChatResponse> = (1..=tool_turns)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("{prefix}{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(final_json, Vec::new(), (120, 20, 100)));
+        let outputs: Vec<IsolatedOutput> = (1..=tool_turns)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+        (MockLlmClient::new(responses), MockIsolation::new(outputs))
+    }
+
+    #[test]
+    fn unbounded_turn_budget_honors_soft_steer_and_disables_legacy_periodic_steer() -> TestResult {
+        // Case 1: max_turns = None, soft_steer_turn = None -> zero nudges across 30 turns.
+        let no_steer_cfg = AgentLoopConfig::new("qwen4-35b-a3b").with_turn_budget(None, None, None);
+        assert_eq!(
+            (
+                no_steer_cfg.max_turns,
+                no_steer_cfg.soft_steer_turn,
+                no_steer_cfg.wrap_up_turn,
+                no_steer_cfg.steer_every_turns,
+            ),
+            (None, None, None, None)
+        );
+        let (client_30, isolation_30) = scripted_shell_turns(29, "u", "{\"findings\":[]}");
+        let result_30 = run_shell_agent_loop(
+            &client_30,
+            &isolation_30,
+            "STATIC_PREFIX",
+            "task",
+            &no_steer_cfg,
+        )?;
+        assert_eq!(result_30.turns, 30);
+        let recorded_30 = client_30.recorded_requests();
+        let last_30 = recorded_30.last().ok_or("missing turn 30")?;
+        let users_30: Vec<&str> = last_30
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users_30, vec!["task"]);
+
+        // Case 2: max_turns = None, soft_steer_turn = Some(40) -> SOFT_STEER_PROMPT once at turn 40, never at 25.
+        let steer_40_cfg = AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(None, Some(40), None);
+        assert_eq!(
+            (
+                steer_40_cfg.max_turns,
+                steer_40_cfg.soft_steer_turn,
+                steer_40_cfg.steer_every_turns,
+            ),
+            (None, Some(40), None)
+        );
+        let (client_42, isolation_42) = scripted_shell_turns(41, "s", "{\"findings\":[]}");
+        let result_42 = run_shell_agent_loop(
+            &client_42,
+            &isolation_42,
+            "STATIC_PREFIX",
+            "task",
+            &steer_40_cfg,
+        )?;
+        assert_eq!(result_42.turns, 42);
+        let recorded_42 = client_42.recorded_requests();
+
+        let req26 = recorded_42.get(25).ok_or("missing turn 26")?;
+        assert_eq!(req26.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req26.messages.last().map(|m| m.role), Some(ChatRole::Tool));
+
+        let req41 = recorded_42.get(40).ok_or("missing turn 41")?;
+        assert!(req41.enable_shell_tool);
+        assert_eq!(req41.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req41.messages.last().map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
+        );
+
+        let last_42 = recorded_42.last().ok_or("missing turn 42")?;
+        let users_42: Vec<&str> = last_42
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users_42, vec!["task", SOFT_STEER_PROMPT]);
         Ok(())
     }
 }
