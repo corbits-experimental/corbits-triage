@@ -20,10 +20,10 @@ struct RankedDiffFile<'a> {
 
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
-pub const MAX_INLINED_DIFF_BYTES: usize = 192 * 1024;
+pub const MAX_INLINED_DIFF_BYTES: usize = 256 * 1024;
 const MAX_OMITTED_SUMMARY_FILES: usize = 200;
-const MAX_OVERFLOW_FILE_BYTES: usize = 24 * 1024;
-const MIN_OVERFLOW_FILE_BYTES: usize = 6 * 1024;
+const MAX_OVERFLOW_FILE_BYTES: usize = 40 * 1024;
+const MIN_OVERFLOW_FILE_BYTES: usize = 12 * 1024;
 
 /// Builds the shared `Audience::Lean` system prompt prefix from `system_base`, `diff`,
 /// and lean gathered artifacts.

@@ -27,6 +27,7 @@ Write `summary` and `open_questions` strictly in plain reviewer-facing language 
 Set `route_to_person` strictly when the pull request requires an unresolved external human decision or approval (such as legal, compliance, partner notice, or an open stakeholder question with no binding answer in linked docs); set `route_to_person` to `null` for code fixes governed by existing specs or clean reviews.
 Return strict JSON with this schema:
 {\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[\"<optional concise reviewer question>\"],\"route_to_person\":null|{\"owner\":\"<team or role>\",\"reason\":\"<why human approval is required>\"}}";
+const LARGE_PR_CHANGED_FILES_THRESHOLD: usize = 15;
 const MAX_BRIEF_CHANGED_FILES: usize = 40;
 
 /// Single-turn no-tools Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
@@ -192,7 +193,15 @@ fn build_brief_prompt(
     blocking: bool,
     outcome: &PrOutcome,
 ) -> String {
-    let mut out = format!("Outcome: {outcome:?} (blocking: {blocking})\n");
+    let mut out = format!(
+        "Outcome: {outcome:?}\nBlocking: {blocking}\n\
+         Never describe non-blocking findings as \"blocking\" when Blocking is false.\n"
+    );
+    if changed_files.is_some_and(|cf| cf.files.len() >= LARGE_PR_CHANGED_FILES_THRESHOLD) {
+        out.push_str(
+            "Include a 1-sentence recommended starting order for the reviewer based on the highest-impact changed files.\n",
+        );
+    }
     let is_fallback = matches!(
         verification,
         VerificationStatus::FallbackPreservedRaw { .. }
@@ -306,4 +315,53 @@ fn decode_brief_response(raw: &str) -> Result<DecodedBrief, String> {
         open_questions,
         route_to_person,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use triage_git::artifacts::ChangedFileEntry;
+    use triage_git::diff::FileStatus;
+
+    use super::*;
+
+    fn changed_files_with(count: usize) -> ChangedFilesArtifact {
+        ChangedFilesArtifact {
+            files: (0..count)
+                .map(|i| ChangedFileEntry {
+                    path: format!("src/mod_{i:02}.rs"),
+                    status: FileStatus::Modified,
+                    additions: 10,
+                    deletions: 2,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn brief_prompt_includes_explicit_blocking_status_and_large_pr_starting_order() {
+        let small = changed_files_with(14);
+        let small_prompt = build_brief_prompt(
+            &[],
+            Some(&small),
+            None,
+            &VerificationStatus::NotRun,
+            false,
+            &PrOutcome::AuthorFix,
+        );
+        assert!(small_prompt.contains("Blocking: false\n"));
+        assert!(small_prompt.contains("Never describe non-blocking findings as \"blocking\""));
+        assert!(!small_prompt.contains("recommended starting order"));
+
+        let large = changed_files_with(15);
+        let large_prompt = build_brief_prompt(
+            &[],
+            Some(&large),
+            None,
+            &VerificationStatus::NotRun,
+            true,
+            &PrOutcome::AuthorFix,
+        );
+        assert!(large_prompt.contains("Blocking: true\n"));
+        assert!(large_prompt.contains("recommended starting order"));
+    }
 }

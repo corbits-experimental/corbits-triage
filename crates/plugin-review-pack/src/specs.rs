@@ -42,13 +42,13 @@ const LOGIC_INSTRUCTIONS: &str = "\
 Review changed production code line by line for concrete correctness defects:
 1. Read full changed functions and callers in the workspace to verify null, empty, zero, and boundary handling on realistic inputs from callers or external data.
 2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, and reachability.
-3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior.
+3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
 4. Focus strictly on concrete correctness defects in `findings`, and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const CONTRACTS_INSTRUCTIONS: &str = "\
 ### Cross-File Contracts, State & Concurrency
 Review changed code for concrete cross-file contract, state-transition, and concurrency defects:
-1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules.
+1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
 2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
 3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
@@ -161,7 +161,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_LOGIC,
             name: "Line-by-Line Logic & Edge Cases",
-            scope: ContextScope::LeanOnly,
+            scope: ContextScope::Full,
             instructions: LOGIC_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
@@ -171,7 +171,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_CONTRACTS,
             name: "Cross-File Contracts, State & Concurrency",
-            scope: ContextScope::LeanOnly,
+            scope: ContextScope::Full,
             instructions: CONTRACTS_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,

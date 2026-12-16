@@ -178,16 +178,20 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         } else if msg1.content.contains("Busywork & Maintenance Drag") {
             full_prefixes.push((PLUGIN_ID_BUSYWORK, msg0.content.as_str()));
         } else if msg1.content.contains("Line-by-Line Logic") {
-            lean_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
+            full_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
         } else if msg1.content.contains("Cross-File Contracts") {
-            lean_prefixes.push((PLUGIN_ID_CONTRACTS, msg0.content.as_str()));
+            full_prefixes.push((PLUGIN_ID_CONTRACTS, msg0.content.as_str()));
         } else if msg1.content.contains("Systems & Security Audit") {
             lean_prefixes.push((PLUGIN_ID_SECURITY, msg0.content.as_str()));
         }
     }
 
-    assert!(lean_prefixes.len() >= 3);
-    assert!(full_prefixes.len() >= 4);
+    assert!(
+        lean_prefixes
+            .iter()
+            .any(|(id, _)| *id == PLUGIN_ID_SECURITY)
+    );
+    assert!(full_prefixes.len() >= 6);
 
     let canonical_lean = lean_prefixes
         .first()
@@ -1665,7 +1669,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
                 "qwen4-35b-a3b",
             )
             .with_specs(vec![
-                find_spec(PLUGIN_ID_LOGIC)?,
+                find_spec(PLUGIN_ID_SECURITY)?,
                 find_spec(PLUGIN_ID_INTENT)?,
             ])
             .without_verifier(),

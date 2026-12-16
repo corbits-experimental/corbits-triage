@@ -27,7 +27,7 @@ pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously execute
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
 /// Trailing user mid-run steer appended halfway through a bounded run (`limit >= 16`).
-pub const PROGRESS_STEER_PROMPT: &str = "Progress check: cover remaining unexamined changed files and clusters, follow cross-file callers, and move on rather than looping on one file.";
+pub const PROGRESS_STEER_PROMPT: &str = "Progress check: cover remaining unexamined changed files and clusters, follow cross-file callers, and move on rather than looping on one file. If you have already audited all relevant changed files and callers, stop exploring and return your final JSON now.";
 /// Trailing user wrap-up nudge appended when [`AgentLoopConfig::steer_every_turns`] fires.
 pub const STEER_WRAP_UP_PROMPT: &str =
     "Wrap up your investigation and return the final structured JSON now.";
