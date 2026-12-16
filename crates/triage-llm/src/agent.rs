@@ -262,7 +262,7 @@ pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously execute
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
 /// Trailing user check-in appended once at [`AgentLoopConfig::soft_steer_turn`].
-pub const SOFT_STEER_PROMPT: &str = "Check-in: if you have finished chasing your leads and have nothing else to verify, start wrapping up and return your final JSON. If you are still investigating concrete leads, keep exploring.";
+pub const SOFT_STEER_PROMPT: &str = "Check-in: verify you have inspected all high-risk changed production files and direct callers for your lens instead of looping on one file. If your evidence has converged and no concrete leads remain, stop exploring and return your final JSON now; otherwise keep investigating.";
 /// Trailing user wrap-up nudge appended on unbounded runs when [`AgentLoopConfig::steer_every_turns`] fires.
 pub const STEER_WRAP_UP_PROMPT: &str =
     "Wrap up your investigation and return the final structured JSON now.";

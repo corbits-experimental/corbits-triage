@@ -20,7 +20,7 @@ use triage_proto::artifact::ContextScope;
 use triage_proto::builtin::verifier::{
     FindingVerdict, VerifierBackend, VerifierDecision, VerifierError,
 };
-use triage_proto::domain::Finding;
+use triage_proto::domain::{Finding, RuledOut};
 use triage_proto::isolation::Isolation;
 use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
@@ -34,15 +34,23 @@ const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
 pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 
+const MAX_PEER_RULED_OUT_ENTRIES: usize = 12;
+const MAX_PEER_RULED_OUT_REASON_CHARS: usize = 320;
+
 const VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS: &str = "\
 ### Skeptic Verifier Task
 You are now acting as the Triage Skeptic Verifier.
-Verify every candidate finding below against the shared diff, linked context documents, and pre-loaded source excerpts.
+Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs.
 Evaluate each finding according to its `kind`:
 - `intent_drift`: verify against the pull request description, linked specs, and actual diff (does not require a runtime crash).
 - `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
 - `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
 - `defect`: verify against a reachable execution path and concrete failure mode on disk.
+Apply these four verification rules:
+- Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff; dismiss if base code already behaved identically.
+- Sibling `*.test.*` check: before keeping a behavioral `defect`, check sibling `*.test.*` files in the diff or context; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
+- Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — verify against the actual startup/auth code in the diff and excerpts whether existing installs or invariance claims are actually affected.
+- Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
 Keep every evidenced finding by default. Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
 2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
@@ -54,12 +62,17 @@ Override the analyzer JSON schema above and return strict JSON covering every ca
 const VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL: &str = "\
 ### Skeptic Verifier Task
 You are now acting as the Triage Skeptic Verifier.
-Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, and the full read-only repository checkout in your workspace.
+Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace.
 Evaluate each finding according to its `kind`:
 - `intent_drift`: verify against the pull request description, linked specs, and actual diff or workspace files (does not require a runtime crash).
 - `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
 - `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
 - `defect`: verify against a reachable execution path and concrete failure mode on disk.
+Apply these four verification rules:
+- Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff (or `git show <base>:<path>`); dismiss if base code already behaved identically.
+- Sibling `*.test.*` check: before keeping a behavioral `defect`, inspect sibling `*.test.*` files via `shell` (tests may be omitted on large diffs); dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
+- Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — trace the real startup/auth code on disk to verify whether existing installs or invariance claims are actually affected.
+- Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
 Keep every evidenced finding by default. When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
 Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
@@ -205,13 +218,78 @@ pub fn build_verifier_evidence_pack(
     max_file_bytes: usize,
 ) -> String {
     let candidates = unique_candidates(findings);
-    render_verifier_evidence_pack(repo_root, None, &candidates, radius, max_file_bytes)
+    render_verifier_evidence_pack(repo_root, None, &candidates, &[], radius, max_file_bytes)
+}
+
+fn truncate_peer_reason(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = normalized.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn append_peer_ruled_out_section(
+    out: &mut String,
+    candidates: &[(usize, &Finding<CodePrDomain>)],
+    ruled_out: &[RuledOut<CodePrDomain>],
+) {
+    let candidate_paths: BTreeSet<&str> = candidates
+        .iter()
+        .filter_map(|(_, f)| f.anchor.as_ref().map(|a| a.path.as_str()))
+        .collect();
+    if candidate_paths.is_empty() || ruled_out.is_empty() {
+        return;
+    }
+    let mut seen: BTreeSet<(&str, u32, u32, &str, String)> = BTreeSet::new();
+    let mut lines = Vec::new();
+    for entry in ruled_out {
+        let Some(anchor) = &entry.anchor else {
+            continue;
+        };
+        if !candidate_paths.contains(anchor.path.as_str()) {
+            continue;
+        }
+        let reason = truncate_peer_reason(&entry.reason, MAX_PEER_RULED_OUT_REASON_CHARS);
+        if reason.is_empty() {
+            continue;
+        }
+        let key = (
+            anchor.path.as_str(),
+            anchor.start_line,
+            anchor.end_line,
+            entry.rule_id.as_str(),
+            reason.clone(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        lines.push(format!(
+            "- {}:{}..={} ({}): {reason}",
+            anchor.path, anchor.start_line, anchor.end_line, entry.rule_id
+        ));
+        if lines.len() >= MAX_PEER_RULED_OUT_ENTRIES {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    out.push_str("\n### Peer Analyzer Disproofs (overlapping files)\n");
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
 }
 
 fn render_verifier_evidence_pack(
     repo_root: &Path,
     head_ref: Option<&str>,
     candidates: &[(usize, &Finding<CodePrDomain>)],
+    ruled_out: &[RuledOut<CodePrDomain>],
     radius: u32,
     max_file_bytes: usize,
 ) -> String {
@@ -252,6 +330,7 @@ fn render_verifier_evidence_pack(
             None => out.push_str("- anchor: (unanchored)\n"),
         }
     }
+    append_peer_ruled_out_section(&mut out, candidates, ruled_out);
     out
 }
 
@@ -259,6 +338,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
     fn verify(
         &self,
         findings: &[Finding<CodePrDomain>],
+        ruled_out: &[RuledOut<CodePrDomain>],
         ctx: &ReadOnlyContext<CodePrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         let candidates = unique_candidates(findings);
@@ -277,6 +357,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
             &ctx.review().repo_root,
             Some(ctx.review().head_ref.as_str()),
             &candidates,
+            ruled_out,
             self.excerpt_radius,
             self.max_file_bytes,
         );
@@ -532,5 +613,86 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         result
+    }
+
+    #[test]
+    fn peer_ruled_out_section_filters_dedups_and_caps_entries_and_reason_length()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use triage_git::domain::{PrFindingExt, PrSeverity, PrSignalKind};
+        use triage_proto::keys::RuleId;
+
+        let rule = RuleId::parse("triage.review.logic/zero-port")?;
+        let finding = Finding {
+            rule_id: rule.clone(),
+            fingerprint: Fingerprint::derive(&rule, "src/config.rs", "38"),
+            title: "Zero port".to_owned(),
+            summary: "Falls back to 0".to_owned(),
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 38)),
+            confidence_bps: 8_500,
+            ext: PrFindingExt {
+                kind: PrSignalKind::Defect,
+                severity: PrSeverity::High,
+                evidence: String::new(),
+                fixes: Vec::new(),
+            },
+        };
+        let candidates = vec![(1usize, &finding)];
+        let long_reason = "x".repeat(400);
+        let mut ruled_out = vec![
+            RuledOut {
+                rule_id: RuleId::parse("triage.review.contracts/dup-check")?,
+                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+                reason: long_reason.clone(),
+            },
+            // Exact duplicate should be deduped.
+            RuledOut {
+                rule_id: RuleId::parse("triage.review.contracts/dup-check")?,
+                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+                reason: long_reason,
+            },
+            // Non-overlapping path and unanchored entries must be excluded.
+            RuledOut {
+                rule_id: RuleId::parse("triage.review.intent/other-file")?,
+                anchor: Some(CodeAnchor::single_line("src/other.rs", 10)),
+                reason: "unrelated file disproof".to_owned(),
+            },
+            RuledOut {
+                rule_id: RuleId::parse("triage.review.intent/unanchored")?,
+                anchor: None,
+                reason: "unanchored disproof".to_owned(),
+            },
+        ];
+        // Add 14 more distinct overlapping entries so total unique overlapping = 15 (> 12 cap).
+        for idx in 1..=14u32 {
+            ruled_out.push(RuledOut {
+                rule_id: RuleId::parse(format!("triage.review.intent/rule-{idx}"))?,
+                anchor: Some(CodeAnchor::single_line("src/config.rs", idx)),
+                reason: format!("verified safe path #{idx}"),
+            });
+        }
+
+        let mut out = String::new();
+        append_peer_ruled_out_section(&mut out, &candidates, &ruled_out);
+
+        assert!(out.starts_with("\n### Peer Analyzer Disproofs (overlapping files)\n"));
+        assert!(!out.contains("src/other.rs"));
+        assert!(!out.contains("unrelated file disproof"));
+        assert!(!out.contains("unanchored disproof"));
+
+        let bullets: Vec<&str> = out.lines().filter(|line| line.starts_with("- ")).collect();
+        assert_eq!(bullets.len(), MAX_PEER_RULED_OUT_ENTRIES);
+        let first_bullet = bullets.first().ok_or("missing first bullet")?;
+        let (_, rendered_reason) = first_bullet
+            .split_once("): ")
+            .ok_or("missing reason separator")?;
+        assert_eq!(
+            rendered_reason.chars().count(),
+            MAX_PEER_RULED_OUT_REASON_CHARS
+        );
+        assert!(rendered_reason.ends_with("..."));
+        // Entry #12..=#14 must be dropped by the 12-entry cap (1 long entry + entries #1..=#11 = 12).
+        assert!(out.contains("verified safe path #11"));
+        assert!(!out.contains("verified safe path #12"));
+        Ok(())
     }
 }

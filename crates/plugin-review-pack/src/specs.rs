@@ -25,8 +25,8 @@ const INTENT_INSTRUCTIONS: &str = "\
 ### Intent, Necessity & Scope
 Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
 1. Emit `kind: \"intent_drift\"` when the implementation diverges from stated requirements, explicit constraints, or negative and invariance claims in the pull request or linked specs (for example, claiming an existing deployment, API, or behavior is unchanged while forcing environment or config overrides such as single-user flags that alter shared state or defaults).
-2. Emit `kind: \"intent_drift\"` for undeclared behavioral changes or unfulfilled spec goals, and emit `kind: \"product_risk\"` when the diff introduces user-facing, UX, or operational behavior regressions.
-3. Inspect full changed files, callers, configs, and `git log` history in the workspace when needed to confirm concrete intent drift or product risk. Place minor scope or documentation remarks in `notes`.
+2. When a launcher or sidecar injects mode or auth environment overrides while inheriting a shared data directory, trace startup hooks on a stopped existing install (not only a running lock holder) to verify whether existing user data or auth routes are mutated against invariance claims.
+3. Emit `kind: \"intent_drift\"` for undeclared behavioral changes or unfulfilled spec goals, and emit `kind: \"product_risk\"` when the diff introduces user-facing, UX, or operational behavior regressions. Inspect full changed files, callers, configs, and `git log` history in the workspace when needed to confirm concrete intent drift or product risk. Place minor scope or documentation remarks in `notes`.
 4. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const ARCHITECTURE_INSTRUCTIONS: &str = "\
@@ -39,24 +39,25 @@ Review the pull request through this lens using the shared diff, linked document
 
 const LOGIC_INSTRUCTIONS: &str = "\
 ### Line-by-Line Logic & Edge-Case Audit
-Review changed production code line by line for concrete correctness defects:
+Review changed production code line by line strictly for concrete correctness defects (`kind: \"defect\"`):
 1. Read full changed functions and callers in the workspace to verify null, empty, zero, and boundary handling on realistic inputs from callers or external data.
 2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, and reachability.
-3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
-4. Emit `kind: \"defect\"` for concrete correctness bugs (or `kind: \"product_risk\"` when altered defaults or overrides silently shift user-facing behavior), and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+3. Never treat changed `decode*`, `parse*`, or `validate*` helpers as black boxes: open the actual schema definition (checking strict or reject-unknown-key rules) and compare it against real producer and caller payload shapes.
+4. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior.
+5. Emit strictly `kind: \"defect\"` for concrete correctness bugs (leave dead code and bloat to `simplicity`/`busywork`, and leave migrations to `architecture`). Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const CONTRACTS_INSTRUCTIONS: &str = "\
 ### Cross-File Contracts, State & Concurrency
-Review changed code for concrete cross-file contract, state-transition, and concurrency defects:
-1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules. Verify strict runtime schema or validator decoders (for example, rejecting extra fields) against actual producer payloads, and check env or config overrides injected into child processes against shared state and defaults.
-2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
-3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.
-4. Emit `kind: \"defect\"` for concrete cross-file contract or concurrency defects (or `kind: \"product_risk\"` when wire or data contract shifts break existing deployments or callers), and record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
+Review changed code strictly for concrete cross-file contract, state-transition, and concurrency defects (`kind: \"defect\"`):
+1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules. Never treat changed `decode*`, `parse*`, or `validate*` helpers as black boxes: open the actual schema definition (checking strict or reject-unknown-key rules) and compare it against real producer and caller payload shapes.
+2. Check coupled cross-process timeouts and wait budgets (for example, a waiter timeout shorter than the owner's startup budget) and duplicated, unshared cross-process wire or stdout contracts.
+3. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, retry behavior, shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.
+4. Emit strictly `kind: \"defect\"` for concrete cross-file contract or concurrency defects (leave dead code and bloat to `simplicity`/`busywork`, and leave migrations to `architecture`). Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";
 
 const SECURITY_INSTRUCTIONS: &str = "\
 ### Systems & Security Audit
 Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities and auth/default shifts:
-1. Verify effective authentication, authorization, auth-mode reachability before versus after the diff, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
+1. Verify effective authentication, authorization, auth-mode reachability before versus after the diff, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path. When a launcher or sidecar injects mode or auth environment overrides while inheriting a shared data directory, trace startup hooks on a stopped existing install (not only a running lock holder) to check whether existing user data or auth routes are mutated against invariance claims.
 2. Verify protections against SQL, command, template, and header injection, XSS, CSRF, SSRF, path traversal, and unsafe deserialization.
 3. Verify secret handling, cryptography, constant-time secret comparisons, sandbox boundaries, repo-wide lint or architecture boundary exemptions, and CI or deployment workflow safety.
 4. Emit `kind: \"defect\"` for concrete security vulnerabilities and `kind: \"product_risk\"` when authentication, authorization, or security defaults silently shift for users or deployments. Record up to 3 checked and dismissed concerns in `ruled_out` with exact file locations and reasons.";

@@ -13,7 +13,7 @@ use plugin_docs::DocsPluginPack;
 use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
 use plugin_review_pack::response::{
-    StructuredAnalyzerResponse, StructuredFinding, encode_analyzer_response,
+    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, encode_analyzer_response,
 };
 use plugin_review_pack::{
     AnalyzerSpec, LlmBriefSynthesizer, LlmSkepticVerifierBackend, PLUGIN_ID_ARCHITECTURE,
@@ -2068,4 +2068,159 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     assert!(brief_user.contains("Verification fallback:"));
     assert!(brief_user.contains("## Visible Findings (Unverified Fallback)"));
     Ok(())
+}
+
+fn assert_verifier_peer_ruled_out_and_kv_parity(recorded: &[ChatRequest]) -> TestResult {
+    assert_eq!(recorded.len(), 9);
+    assert_nested_kv_prefixes(recorded)?;
+
+    let intent_req = recorded
+        .iter()
+        .find(|r| {
+            r.messages
+                .get(1)
+                .is_some_and(|m| m.content.contains("Intent, Necessity & Scope"))
+        })
+        .ok_or("missing intent analyzer request")?;
+    let verifier_req = recorded
+        .iter()
+        .find(|r| {
+            r.messages
+                .get(1)
+                .is_some_and(|m| m.content.contains("### Skeptic Verifier Task"))
+        })
+        .ok_or("missing verifier request")?;
+
+    let full_sys = intent_req
+        .messages
+        .first()
+        .ok_or("missing intent system prompt")?
+        .content
+        .as_str();
+    let verifier_sys = verifier_req
+        .messages
+        .first()
+        .ok_or("missing verifier system prompt")?
+        .content
+        .as_str();
+    assert_eq!(
+        verifier_sys.as_bytes(),
+        full_sys.as_bytes(),
+        "verifier messages[0] must remain byte-identical to all 6 Full lenses"
+    );
+
+    let verifier_user = verifier_req
+        .messages
+        .get(1)
+        .ok_or("missing verifier user prompt")?
+        .content
+        .as_str();
+    assert!(verifier_user.contains("### Peer Analyzer Disproofs (overlapping files)"));
+    assert_eq!(
+        verifier_user
+            .matches("Confirmed unit test covers empty input returning 443.")
+            .count(),
+        1,
+        "duplicate overlapping peer ruled_out entry must be deduplicated"
+    );
+    assert!(!verifier_user.contains("src/unrelated.rs"));
+    assert!(!verifier_user.contains("Unrelated file path checked and dismissed."));
+    assert!(!verifier_user.contains("Unanchored dismissal should not enter"));
+    Ok(())
+}
+
+#[test]
+fn verifier_receives_overlapping_peer_ruled_out_and_keeps_full_kv_cache_parity() -> TestResult {
+    let fixture = build_verifier_fixture_repo("verifier-peer-ruled-out")?;
+    let finding_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            kind: Some(PrSignalKind::Defect),
+            rule: "zero-port-fallback".to_owned(),
+            title: "Invalid port falls back to zero".to_owned(),
+            summary: "Malformed port strings silently bind port 0.".to_owned(),
+            severity: PrSeverity::High,
+            confidence_bps: 9_000,
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 38)),
+            evidence: "raw.parse().unwrap_or(0)".to_owned(),
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+    let peer_ruled_out_payload = StructuredAnalyzerResponse {
+        findings: Vec::new(),
+        ruled_out: vec![
+            StructuredRuledOut {
+                rule: "empty-input-guard".to_owned(),
+                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+                reason: "Confirmed unit test covers empty input returning 443.".to_owned(),
+            },
+            StructuredRuledOut {
+                rule: "empty-input-guard".to_owned(),
+                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+                reason: "Confirmed unit test covers empty input returning 443.".to_owned(),
+            },
+            StructuredRuledOut {
+                rule: "unrelated-module".to_owned(),
+                anchor: Some(CodeAnchor::single_line("src/unrelated.rs", 12)),
+                reason: "Unrelated file path checked and dismissed.".to_owned(),
+            },
+            StructuredRuledOut {
+                rule: "unanchored-note".to_owned(),
+                anchor: None,
+                reason: "Unanchored dismissal should not enter overlapping file section."
+                    .to_owned(),
+            },
+        ],
+        notes: Vec::new(),
+    };
+
+    // 7 default lenses (6 Full + 1 LeanOnly security) + 1 Verifier + 1 Brief = 9 LLM calls.
+    let verifier_json = r#"{"verdicts":[{"id":1,"decision":"keep"}]}"#;
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(encode_analyzer_response(&finding_payload)),
+        ok_response(encode_analyzer_response(&peer_ruled_out_payload)),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(verifier_json),
+        ok_response("{\"summary\":\"One verified port fallback defect remains.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(DocsPluginPack::new())?
+        .with_pack(ReviewPluginPack::new(
+            Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+            Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+            "qwen4-35b-a3b",
+        ))?;
+
+    let docs = vec![LinkedDoc {
+        id: "SEC-101".to_owned(),
+        title: "Port Parser Spec".to_owned(),
+        source: "linear".to_owned(),
+        content: "Invalid ports must not silently fall back to port zero.".to_owned(),
+    }];
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        docs,
+    )?;
+    let dispatch = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
+    let report = dispatch.reviews.first().ok_or("missing review report")?;
+    assert_eq!(
+        report.analyze.verification,
+        VerificationStatus::Verified {
+            kept: 1,
+            dismissed: 0,
+        }
+    );
+
+    assert_verifier_peer_ruled_out_and_kv_parity(&client.recorded_requests())
 }
