@@ -1,5 +1,6 @@
 //! Declarative analyzer specifications, security path matching, and the 7 default review lenses.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
@@ -7,6 +8,8 @@ use triage_git::domain::{PrSeverity, PrSignalKind};
 use triage_llm::client::ReasoningEffort;
 use triage_proto::artifact::{ArtifactSpec, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
+
+const PLUGIN_ID_PREFIX: &str = "triage.review.";
 
 pub const PLUGIN_ID_ARCHITECTURE: &str = "triage.review.architecture";
 pub const PLUGIN_ID_BUSYWORK: &str = "triage.review.busywork";
@@ -221,4 +224,162 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
             max_severity: Some(PrSeverity::Low),
         },
     ])
+}
+
+fn lens_short_name(plugin_id: &str) -> &str {
+    plugin_id
+        .strip_prefix(PLUGIN_ID_PREFIX)
+        .unwrap_or(plugin_id)
+}
+
+fn resolve_lens_plugin_id(specs: &[AnalyzerSpec], raw: &str) -> Result<&'static str, String> {
+    let token = raw.trim();
+    if let Some(spec) = specs.iter().find(|spec| {
+        token.eq_ignore_ascii_case(spec.plugin_id)
+            || token.eq_ignore_ascii_case(lens_short_name(spec.plugin_id))
+    }) {
+        return Ok(spec.plugin_id);
+    }
+    let valid = specs
+        .iter()
+        .map(|spec| lens_short_name(spec.plugin_id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "unknown review lens '{token}'; valid lenses: {valid}"
+    ))
+}
+
+/// Filters analyzer specifications by optional allowlist (`include`) and denylist (`exclude`).
+///
+/// Each lens token matches either its short name (`intent`, `architecture`, `logic`, `contracts`,
+/// `security`, `simplicity`, `busywork`) or its full `plugin_id` (`triage.review.logic`),
+/// case-insensitively.
+///
+/// # Errors
+/// Returns an error if any requested lens name is unknown or if filtering leaves zero lenses.
+pub fn filter_analyzer_specs(
+    specs: Vec<AnalyzerSpec>,
+    include: Option<&[String]>,
+    exclude: &[String],
+) -> Result<Vec<AnalyzerSpec>, String> {
+    let include_ids = match include {
+        Some(tokens) => {
+            let mut ids = BTreeSet::new();
+            for token in tokens {
+                ids.insert(resolve_lens_plugin_id(&specs, token)?);
+            }
+            Some(ids)
+        }
+        None => None,
+    };
+    let mut exclude_ids = BTreeSet::new();
+    for token in exclude {
+        exclude_ids.insert(resolve_lens_plugin_id(&specs, token)?);
+    }
+
+    let filtered: Vec<AnalyzerSpec> = specs
+        .into_iter()
+        .filter(|spec| {
+            include_ids
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(spec.plugin_id))
+                && !exclude_ids.contains(spec.plugin_id)
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Err("at least one review lens must remain enabled".to_owned());
+    }
+    Ok(filtered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn filter_analyzer_specs_supports_short_names_full_ids_and_exclusions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let included = filter_analyzer_specs(
+            default_analyzer_specs()?,
+            Some(&to_strings(&["logic", "contracts", "security"])),
+            &[],
+        )?;
+        let included_ids: Vec<&str> = included.iter().map(|spec| spec.plugin_id).collect();
+        assert_eq!(
+            included_ids,
+            vec![PLUGIN_ID_LOGIC, PLUGIN_ID_CONTRACTS, PLUGIN_ID_SECURITY]
+        );
+
+        let full_and_mixed_case = filter_analyzer_specs(
+            default_analyzer_specs()?,
+            Some(&to_strings(&["SECURITY", "Triage.Review.Logic"])),
+            &[],
+        )?;
+        let mixed_ids: Vec<&str> = full_and_mixed_case
+            .iter()
+            .map(|spec| spec.plugin_id)
+            .collect();
+        assert_eq!(mixed_ids, vec![PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY]);
+
+        let excluded = filter_analyzer_specs(
+            default_analyzer_specs()?,
+            None,
+            &to_strings(&["simplicity", "busywork"]),
+        )?;
+        let excluded_ids: Vec<&str> = excluded.iter().map(|spec| spec.plugin_id).collect();
+        assert_eq!(
+            excluded_ids,
+            vec![
+                PLUGIN_ID_INTENT,
+                PLUGIN_ID_ARCHITECTURE,
+                PLUGIN_ID_LOGIC,
+                PLUGIN_ID_CONTRACTS,
+                PLUGIN_ID_SECURITY,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_analyzer_specs_rejects_unknown_lens_and_empty_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = filter_analyzer_specs(
+            default_analyzer_specs()?,
+            Some(&to_strings(&["logic", "nonexistent"])),
+            &[],
+        );
+        assert!(matches!(
+            unknown,
+            Err(msg) if msg.contains("nonexistent") && msg.contains("intent") && msg.contains("busywork")
+        ));
+
+        let unknown_exclude =
+            filter_analyzer_specs(default_analyzer_specs()?, None, &to_strings(&["bogus"]));
+        assert!(matches!(
+            unknown_exclude,
+            Err(msg) if msg.contains("bogus") && msg.contains("logic")
+        ));
+
+        let empty_include = filter_analyzer_specs(default_analyzer_specs()?, Some(&[]), &[]);
+        assert_eq!(
+            empty_include,
+            Err("at least one review lens must remain enabled".to_owned())
+        );
+
+        let cancelled_out = filter_analyzer_specs(
+            default_analyzer_specs()?,
+            Some(&to_strings(&["logic"])),
+            &to_strings(&["triage.review.logic"]),
+        );
+        assert_eq!(
+            cancelled_out,
+            Err("at least one review lens must remain enabled".to_owned())
+        );
+        Ok(())
+    }
 }

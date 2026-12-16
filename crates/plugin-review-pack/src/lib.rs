@@ -30,8 +30,8 @@ pub use sections::{
 pub use specs::{
     AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS,
     PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, PLUGIN_ID_SIMPLICITY,
-    default_analyzer_specs, default_signal_kind_for_plugin, has_security_sensitive_paths,
-    is_security_sensitive_path,
+    default_analyzer_specs, default_signal_kind_for_plugin, filter_analyzer_specs,
+    has_security_sensitive_paths, is_security_sensitive_path,
 };
 pub use verifier::{
     LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, build_verifier_evidence_pack,

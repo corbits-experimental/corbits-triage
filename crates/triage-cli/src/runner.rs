@@ -21,7 +21,10 @@ use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
 use plugin_isolation_apple_container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
-use plugin_review_pack::{ReasoningStrategy, ReviewPluginPack};
+use plugin_review_pack::{
+    AnalyzerSpec, ReasoningStrategy, ReviewPluginPack, default_analyzer_specs,
+    filter_analyzer_specs,
+};
 use serde::Serialize;
 use serde_json::json;
 use triage_git::CodePrDomain;
@@ -157,6 +160,12 @@ pub struct ReviewConfig {
     /// Disable Stage 3 Skeptic Verifier post-hook.
     #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
     pub enable_verifier: bool,
+    /// Comma-separated review lenses to enable (e.g. `logic,contracts,security`).
+    #[arg(long = "lenses", value_name = "LIST", value_delimiter = ',')]
+    pub lenses: Option<Vec<String>>,
+    /// Comma-separated review lenses to disable (e.g. `simplicity,busywork`).
+    #[arg(long = "disable-lenses", value_name = "LIST", value_delimiter = ',')]
+    pub disable_lenses: Option<Vec<String>>,
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
     #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
@@ -224,6 +233,8 @@ impl Default for ReviewConfig {
             auto_merge_on_clean: false,
             visibility: ActionVisibility::VisibleOnly,
             enable_verifier: true,
+            lenses: None,
+            disable_lenses: None,
             gather_packs: GatherPacksConfig::default(),
             sandbox: SandboxBackend::Seatbelt,
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
@@ -244,7 +255,7 @@ pub enum CliCommand {
     /// Display usage instructions.
     Help(String),
     /// Execute a local pull-request review.
-    Review(ReviewConfig),
+    Review(Box<ReviewConfig>),
 }
 
 /// Aggregated LLM call and token usage counters collected across one review run.
@@ -465,7 +476,7 @@ where
             if config.max_review_rounds == Some(0) {
                 config.max_review_rounds = None;
             }
-            Ok(CliCommand::Review(*config))
+            Ok(CliCommand::Review(config))
         }
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
@@ -572,8 +583,10 @@ pub fn run_review_with_clients(
         .reasoning_effort
         .unwrap_or(ReasoningStrategy::Adaptive);
     let turn_budget = resolve_turn_budget(config, None, None, None, None)?;
+    let analyzer_specs = resolve_analyzer_specs(config, None, None)?;
     let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning)
-        .with_turn_budget(turn_budget);
+        .with_turn_budget(turn_budget)
+        .with_analyzer_specs(analyzer_specs);
     execute_review(config, repo_root, &runtime, started)
 }
 
@@ -693,6 +706,7 @@ struct RuntimeWiring {
     model: String,
     turn_budget: TurnBudget,
     reasoning: ReasoningStrategy,
+    analyzer_specs: Option<Vec<AnalyzerSpec>>,
 }
 
 impl RuntimeWiring {
@@ -711,11 +725,17 @@ impl RuntimeWiring {
             model,
             turn_budget: TurnBudget::default(),
             reasoning,
+            analyzer_specs: None,
         }
     }
 
     const fn with_turn_budget(mut self, turn_budget: TurnBudget) -> Self {
         self.turn_budget = turn_budget;
+        self
+    }
+
+    fn with_analyzer_specs(mut self, specs: Vec<AnalyzerSpec>) -> Self {
+        self.analyzer_specs = Some(specs);
         self
     }
 
@@ -748,6 +768,11 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
         config.reasoning_effort,
         env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
     )?;
+    let analyzer_specs = resolve_analyzer_specs(
+        config,
+        env::var("TRIAGE_LENSES").ok().as_deref(),
+        env::var("TRIAGE_DISABLE_LENSES").ok().as_deref(),
+    )?;
 
     let mut client = OpenAiCompatClient::new(&base_url, api_key.as_deref())
         .map_err(|err| CliError::Config(format!("invalid LLM client config: {err}")))?
@@ -779,7 +804,8 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
 
     Ok(
         RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
-            .with_turn_budget(turn_budget),
+            .with_turn_budget(turn_budget)
+            .with_analyzer_specs(analyzer_specs),
     )
 }
 
@@ -796,6 +822,9 @@ fn build_engine(
     .with_agent_config(agent_config)
     .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
     .with_reasoning_strategy(runtime.reasoning);
+    if let Some(specs) = &runtime.analyzer_specs {
+        review_pack = review_pack.with_specs(specs.clone());
+    }
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
     }
@@ -908,6 +937,41 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
             review_round: config.review_round,
         },
     })))
+}
+
+fn parse_lens_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn resolve_lens_list(cli: Option<&[String]>, env_raw: Option<&str>) -> Option<Vec<String>> {
+    if let Some(values) = cli {
+        return Some(
+            values
+                .iter()
+                .flat_map(|item| parse_lens_list(item))
+                .collect(),
+        );
+    }
+    env_raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(parse_lens_list)
+}
+
+fn resolve_analyzer_specs(
+    config: &ReviewConfig,
+    env_lenses: Option<&str>,
+    env_disable_lenses: Option<&str>,
+) -> Result<Vec<AnalyzerSpec>, CliError> {
+    let include = resolve_lens_list(config.lenses.as_deref(), env_lenses);
+    let exclude =
+        resolve_lens_list(config.disable_lenses.as_deref(), env_disable_lenses).unwrap_or_default();
+    let specs = default_analyzer_specs()?;
+    filter_analyzer_specs(specs, include.as_deref(), &exclude).map_err(CliError::Config)
 }
 
 fn parse_turn_override(
@@ -1511,17 +1575,18 @@ mod tests {
     #[test]
     fn parse_args_handles_help_defaults_and_invalid_inputs()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            parse_args(["review"])?,
-            CliCommand::Review(ReviewConfig::default())
-        );
+        assert_eq!(parse_args(["review"])?, CliCommand::Review(Box::default()));
         assert!(
             matches!(parse_args(std::iter::empty::<&str>())?, CliCommand::Help(h) if h.contains("review"))
         );
         assert!(matches!(parse_args(["--help"])?, CliCommand::Help(h) if h.contains("review")));
-        assert!(
-            matches!(parse_args(["review", "--help"])?, CliCommand::Help(h) if h.contains("--reasoning-effort"))
-        );
+        assert!(matches!(
+            parse_args(["review", "--help"])?,
+            CliCommand::Help(h)
+                if h.contains("--reasoning-effort")
+                    && h.contains("--lenses")
+                    && h.contains("--disable-lenses")
+        ));
         assert!(matches!(parse_args(["unknown"]), Err(CliError::Args(_))));
         assert!(matches!(
             parse_args(["review", "--pr-title", "- Fix leading hyphen title"])?,
@@ -1936,5 +2001,61 @@ mod tests {
             executed_commands: AtomicU64::new(0),
         };
         assert_eq!(counting.policy(), custom);
+    }
+
+    #[test]
+    fn resolve_analyzer_specs_honors_cli_flags_env_precedence_and_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let CliCommand::Review(include_cfg) =
+            parse_args(["review", "--lenses", "logic,contracts,security"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let included = resolve_analyzer_specs(&include_cfg, Some("intent"), None)?;
+        let included_ids: Vec<&str> = included.iter().map(|spec| spec.plugin_id).collect();
+        assert_eq!(
+            included_ids,
+            vec![
+                plugin_review_pack::PLUGIN_ID_LOGIC,
+                plugin_review_pack::PLUGIN_ID_CONTRACTS,
+                plugin_review_pack::PLUGIN_ID_SECURITY,
+            ]
+        );
+
+        let CliCommand::Review(disable_cfg) =
+            parse_args(["review", "--disable-lenses", "simplicity,busywork"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let excluded = resolve_analyzer_specs(&disable_cfg, None, Some("intent"))?;
+        assert_eq!(excluded.len(), 5);
+        assert!(excluded.iter().all(|spec| {
+            spec.plugin_id != plugin_review_pack::PLUGIN_ID_SIMPLICITY
+                && spec.plugin_id != plugin_review_pack::PLUGIN_ID_BUSYWORK
+        }));
+
+        let from_env = resolve_analyzer_specs(
+            &ReviewConfig::default(),
+            Some("logic, security"),
+            Some("triage.review.security"),
+        )?;
+        assert_eq!(from_env.len(), 1);
+        assert_eq!(
+            from_env.first().map(|spec| spec.plugin_id),
+            Some(plugin_review_pack::PLUGIN_ID_LOGIC)
+        );
+
+        let unknown = resolve_analyzer_specs(&ReviewConfig::default(), Some("unknown"), None);
+        assert!(matches!(unknown, Err(CliError::Config(msg)) if msg.contains("unknown")));
+
+        let CliCommand::Review(empty_cfg) = parse_args(["review", "--lenses", ""])? else {
+            return Err("expected Review command".into());
+        };
+        let empty = resolve_analyzer_specs(&empty_cfg, None, None);
+        assert!(matches!(
+            empty,
+            Err(CliError::Config(msg)) if msg.contains("at least one review lens must remain enabled")
+        ));
+        Ok(())
     }
 }
