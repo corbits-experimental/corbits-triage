@@ -613,20 +613,24 @@ fn is_valid_json(input: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(input).is_ok()
 }
 
-/// Extracts the JSON payload from a model response that may wrap JSON in a markdown
-/// code fence (3+ backticks) or surround it with preamble or postamble prose.
-#[must_use]
-pub fn strip_json_code_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && is_valid_json(trimmed) {
-        return trimmed;
-    }
+struct ScannedJsonCandidates<'a> {
+    tagged_valid: Vec<&'a str>,
+    other_valid: Vec<&'a str>,
+    objects: Vec<&'a str>,
+    json_fallback: Option<&'a str>,
+    any_fallback: Option<&'a str>,
+}
+
+fn scan_json_candidates(trimmed: &str) -> ScannedJsonCandidates<'_> {
+    let mut out = ScannedJsonCandidates {
+        tagged_valid: Vec::new(),
+        other_valid: Vec::new(),
+        objects: Vec::new(),
+        json_fallback: None,
+        any_fallback: None,
+    };
     let mut offset = 0;
     let mut open_fence: Option<(usize, usize, bool)> = None;
-    let mut last_valid_tagged: Option<&str> = None;
-    let mut last_valid_any: Option<&str> = None;
-    let mut json_fallback: Option<&str> = None;
-    let mut any_fallback: Option<&str> = None;
     while let Some(rest) = trimmed.get(offset..).filter(|s| !s.is_empty()) {
         let (raw_line, next_offset) = match rest.split_once('\n') {
             Some((line, _)) => (line, offset.saturating_add(line.len()).saturating_add(1)),
@@ -639,15 +643,16 @@ pub fn strip_json_code_fence(raw: &str) -> &str {
                 let body = trimmed.get(body_start..offset).map_or("", str::trim);
                 if !body.is_empty() {
                     if is_valid_json(body) {
-                        last_valid_any = Some(body);
                         if is_json_tag {
-                            last_valid_tagged = Some(body);
+                            out.tagged_valid.push(body);
+                        } else {
+                            out.other_valid.push(body);
                         }
                     } else {
                         if is_json_tag {
-                            json_fallback = Some(body);
+                            out.json_fallback = Some(body);
                         }
-                        any_fallback = Some(body);
+                        out.any_fallback = Some(body);
                     }
                 }
                 open_fence = None;
@@ -664,11 +669,7 @@ pub fn strip_json_code_fence(raw: &str) -> &str {
         }
         offset = next_offset;
     }
-    if let Some(found) = last_valid_tagged.or(last_valid_any) {
-        return found;
-    }
 
-    let mut last_object: Option<&str> = None;
     let mut prev_end = 0_usize;
     let mut attempts = 0_usize;
     for (start, _) in trimmed.match_indices('{') {
@@ -684,14 +685,66 @@ pub fn strip_json_code_fence(raw: &str) -> &str {
             if matches!(stream.next(), Some(Ok(_)))
                 && let Some(found) = slice.get(..stream.byte_offset())
             {
-                last_object = Some(found);
+                out.objects.push(found);
                 prev_end = start.saturating_add(stream.byte_offset());
             }
         }
     }
-    last_object
-        .or(json_fallback)
-        .or(any_fallback)
+    out
+}
+
+/// Returns valid JSON candidates extracted from `raw` in preference order
+/// (whole response, `json`-tagged fenced blocks, other fenced blocks, top-level objects).
+#[must_use]
+pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && is_valid_json(trimmed) {
+        return vec![trimmed];
+    }
+    let scanned = scan_json_candidates(trimmed);
+    let mut candidates = Vec::with_capacity(
+        scanned
+            .tagged_valid
+            .len()
+            .saturating_add(scanned.other_valid.len())
+            .saturating_add(scanned.objects.len()),
+    );
+    for slice in scanned
+        .tagged_valid
+        .into_iter()
+        .chain(scanned.other_valid)
+        .chain(scanned.objects)
+    {
+        if !candidates.contains(&slice) {
+            candidates.push(slice);
+        }
+    }
+    candidates
+}
+
+/// Extracts the JSON payload from a model response that may wrap JSON in a markdown
+/// code fence (3+ backticks) or surround it with preamble or postamble prose.
+#[must_use]
+pub fn strip_json_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && is_valid_json(trimmed) {
+        return trimmed;
+    }
+    let scanned = scan_json_candidates(trimmed);
+    if let Some(found) = scanned
+        .tagged_valid
+        .last()
+        .copied()
+        .or_else(|| scanned.other_valid.last().copied())
+    {
+        return found;
+    }
+    scanned
+        .objects
+        .last()
+        .copied()
+        .or(scanned.json_fallback)
+        .or(scanned.any_fallback)
         .unwrap_or(trimmed)
 }
 

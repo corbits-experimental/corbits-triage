@@ -14,7 +14,10 @@ use crate::client::{
     TokenUsage, ToolCall,
 };
 use crate::error::LlmError;
-use crate::json::{is_empty_sse_stream_error, parse_shell_command_args, strip_json_code_fence};
+use crate::json::{
+    extract_json_candidates, is_empty_sse_stream_error, parse_shell_command_args,
+    strip_json_code_fence,
+};
 
 /// Tool feedback returned when the model repeats a previously executed shell command.
 pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
@@ -620,6 +623,18 @@ pub fn run_shell_agent_loop(
     }
 }
 
+fn try_decode_json_response<T, F>(raw: &str, decode: &mut F) -> Result<T, String>
+where
+    F: FnMut(&str) -> Result<T, String>,
+{
+    for candidate in extract_json_candidates(raw) {
+        if let Ok(val) = decode(candidate) {
+            return Ok(val);
+        }
+    }
+    decode(strip_json_code_fence(raw))
+}
+
 /// Decodes `previous` JSON directly or issues one hot-cache no-tools repair turn via `client`.
 ///
 /// # Errors
@@ -637,7 +652,7 @@ pub fn decode_or_repair_json<T, F>(
 where
     F: FnMut(&str) -> Result<T, String>,
 {
-    let parse_err = match decode(strip_json_code_fence(previous)) {
+    let parse_err = match try_decode_json_response(previous, &mut decode) {
         Ok(val) => return Ok((val, None)),
         Err(err) => err,
     };
@@ -665,7 +680,7 @@ where
         enable_shell_tool: false,
         reasoning_effort: config.reasoning_effort,
     })?;
-    let val = decode(strip_json_code_fence(&repaired.content))
+    let val = try_decode_json_response(&repaired.content, &mut decode)
         .map_err(|err| LlmError::json_parse(0, err))?;
     Ok((val, Some(repaired.usage)))
 }
@@ -2603,6 +2618,44 @@ mod tests {
             wrap_up_req.messages.last().map(|m| m.content.as_str()),
             Some(INVALID_TOOL_LOOP_WRAP_UP_PROMPT)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_or_repair_json_selects_schema_matching_candidate_before_trailing_example()
+    -> TestResult {
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct TargetPayload {
+            findings: Vec<String>,
+        }
+
+        let client = MockLlmClient::new(Vec::new());
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        let with_trailing_example = "\
+Review output:
+```json
+{\"findings\":[\"real-bug\"]}
+```
+For example, a fixed config looks like:
+```json
+{\"port\":8080}
+```";
+        let (decoded, repair_usage) = decode_or_repair_json(
+            &client,
+            &[],
+            with_trailing_example,
+            &cfg,
+            "{\"findings\":[]}",
+            |raw| serde_json::from_str::<TargetPayload>(raw).map_err(|e| e.to_string()),
+        )?;
+        assert_eq!(
+            decoded,
+            TargetPayload {
+                findings: vec!["real-bug".to_owned()]
+            }
+        );
+        assert!(repair_usage.is_none());
+        assert_eq!(client.recorded_requests().len(), 0);
         Ok(())
     }
 }

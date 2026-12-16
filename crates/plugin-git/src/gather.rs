@@ -7,14 +7,14 @@ use std::path::Path;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{
-    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact, LineageArtifact,
-    LineageCommit,
+    ChangeClustersArtifact, ChangedFileEntry, ChangedFilesArtifact, DiffArtifact,
+    FlowchartArtifact, LineageArtifact, LineageCommit,
 };
 use triage_git::diff::{ParsedDiff, parse_unified_diff};
 use triage_git::git::{
     DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff_bounded,
     git_diff_range_name_only, git_diff_summary_parsed, git_log_oneline, git_merge_base,
-    git_resolve_diff_base, git_rev_list_count, git_rev_parse,
+    git_resolve_branch_ref, git_resolve_diff_base, git_rev_list_count, git_rev_parse,
 };
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, ContextSection,
@@ -34,8 +34,7 @@ const MAX_CLUSTER_FILES: usize = 12;
 const MAX_CLUSTERS: usize = 24;
 const MAX_LINEAGE_COMMITS: usize = 30;
 const MAX_STACK_FILES: usize = 40;
-const MIN_CLUSTERS_TO_EMIT: usize = 2;
-const MIN_FILES_FOR_CLUSTERS: usize = 6;
+const MIN_FILES_FOR_CLUSTERS: usize = 16;
 
 /// Optional resource limits for [`GitContextGatherPlugin`] (`max_diff_bytes: None` defaults to
 /// [`DEFAULT_MAX_DIFF_BYTES`]; `max_flowchart_nodes: None` = unlimited).
@@ -111,6 +110,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         Ok(vec![
             DiffArtifact::descriptor()?,
             ChangedFilesArtifact::descriptor()?,
+            ChangeClustersArtifact::descriptor()?,
             FlowchartArtifact::descriptor()?,
             LineageArtifact::descriptor()?,
         ])
@@ -127,7 +127,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             [self.config.max_diff_bytes, self.config.max_flowchart_nodes]
                 .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
         let mut parts: Vec<&[u8]> = vec![
-            b"plugin-git:gather:v6",
+            b"plugin-git:gather:v7",
             base_sha.as_bytes(),
             diff_base.as_bytes(),
             head_sha.as_bytes(),
@@ -170,12 +170,14 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             diff: parsed,
         };
         let lineage = gather_lineage(&r.repo_root, &r.base_ref, &r.head_ref);
+        let (clusters, clusters_section) = build_clusters(&changed_files);
         let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
         builder.put(&diff_artifact)?;
-        if let Some(section) = render_clusters_section(&changed_files) {
-            builder.put_with_section(&changed_files, section)?;
+        builder.put(&changed_files)?;
+        if let Some(section) = clusters_section {
+            builder.put_with_section(&clusters, section)?;
         } else {
-            builder.put(&changed_files)?;
+            builder.put(&clusters)?;
         }
         builder.put(&flowchart)?;
         if let Some(section) = render_lineage_section(&lineage) {
@@ -205,9 +207,11 @@ pub fn extract_changed_files(diff: &ParsedDiff) -> ChangedFilesArtifact {
     ChangedFilesArtifact { files }
 }
 
-fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSection> {
+fn build_clusters(
+    changed: &ChangedFilesArtifact,
+) -> (ChangeClustersArtifact, Option<ContextSection>) {
     if changed.files.is_empty() {
-        return None;
+        return (ChangeClustersArtifact::default(), None);
     }
     let mut grouped: BTreeMap<String, Vec<&ChangedFileEntry>> = BTreeMap::new();
     for entry in &changed.files {
@@ -216,8 +220,12 @@ fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSect
             .or_default()
             .push(entry);
     }
-    if grouped.len() < MIN_CLUSTERS_TO_EMIT && changed.files.len() < MIN_FILES_FOR_CLUSTERS {
-        return None;
+    let artifact = ChangeClustersArtifact {
+        total_files: changed.files.len(),
+        cluster_count: grouped.len(),
+    };
+    if changed.files.len() < MIN_FILES_FOR_CLUSTERS {
+        return (artifact, None);
     }
 
     let mut clusters: Vec<(String, u64, u64, Vec<&ChangedFileEntry>)> = grouped
@@ -280,7 +288,10 @@ fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSect
     if extra_clusters > 0 {
         let _ = writeln!(out, "- ... and {extra_clusters} more change cluster(s)");
     }
-    Some(ContextSection::new(CLUSTERS_SECTION_TITLE, out))
+    (
+        artifact,
+        Some(ContextSection::new(CLUSTERS_SECTION_TITLE, out)),
+    )
 }
 
 fn entry_churn(entry: &ChangedFileEntry) -> u64 {
@@ -319,8 +330,17 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
     };
 
     if let Some((default_name, default_ref)) = git_detect_default_branch(repo_root) {
-        artifact.default_branch = Some(default_name);
-        let stack_count = git_rev_list_count(repo_root, &default_ref, &merge_base_sha).unwrap_or(0);
+        artifact.default_branch = Some(default_name.clone());
+        let default_full_ref = git_resolve_branch_ref(repo_root, &default_ref);
+        let is_named_non_default_branch =
+            git_resolve_branch_ref(repo_root, base_ref).is_some_and(|base_full_ref| {
+                !is_default_branch_ref(&base_full_ref, &default_name, default_full_ref.as_deref())
+            });
+        let stack_count = if is_named_non_default_branch {
+            git_rev_list_count(repo_root, &default_ref, &merge_base_sha).unwrap_or(0)
+        } else {
+            0
+        };
         if stack_count > 0
             && let Ok(stack_mb) = git_merge_base(repo_root, &default_ref, &merge_base_sha)
         {
@@ -340,6 +360,16 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
         }
     }
     artifact
+}
+
+fn is_default_branch_ref(
+    base_full_ref: &str,
+    default_name: &str,
+    default_full_ref: Option<&str>,
+) -> bool {
+    default_full_ref == Some(base_full_ref)
+        || base_full_ref == format!("refs/heads/{default_name}")
+        || base_full_ref == format!("refs/remotes/origin/{default_name}")
 }
 
 fn list_lineage_commits(repo_root: &Path, from_ref: &str, to_ref: &str) -> Vec<LineageCommit> {

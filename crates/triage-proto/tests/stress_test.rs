@@ -95,7 +95,6 @@ impl VerifierBackend<PrDomain> for SelectiveSkepticVerifier {
     fn verify(
         &self,
         findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         Ok(findings
@@ -125,7 +124,6 @@ impl VerifierBackend<PrDomain> for FailingVerifier {
     fn verify(
         &self,
         _findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         Err(VerifierError::new("upstream verifier timeout"))
@@ -138,7 +136,6 @@ impl VerifierBackend<PrDomain> for EmptyCollapseVerifier {
     fn verify(
         &self,
         _findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         Ok(Vec::new())
@@ -151,7 +148,6 @@ impl VerifierBackend<PrDomain> for BlankDismissalVerifier {
     fn verify(
         &self,
         findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         Ok(findings
@@ -172,7 +168,6 @@ impl VerifierBackend<PrDomain> for HallucinatedFpVerifier {
     fn verify(
         &self,
         findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         let mut out: Vec<FindingVerdict> = findings
@@ -198,7 +193,6 @@ impl VerifierBackend<PrDomain> for DuplicateVerdictVerifier {
     fn verify(
         &self,
         findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         let mut out = Vec::new();
@@ -226,7 +220,6 @@ impl VerifierBackend<PrDomain> for PartialCoverageVerifier {
     fn verify(
         &self,
         findings: &[Finding<PrDomain>],
-        _ruled_out: &[RuledOut<PrDomain>],
         _ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
         // Deliberately omit the last finding.

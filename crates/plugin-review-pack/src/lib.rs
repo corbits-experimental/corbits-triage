@@ -40,16 +40,14 @@ pub use verifier::{
 /// Semantic version reported by all analyzers in this review pack.
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Default shared base system prompt placed at the start of every analyzer's KV-cache prefix.
+/// Default shared role-neutral base system prompt placed at the start of every KV-cache prefix.
 pub const SYSTEM_BASE_PROMPT: &str = "\
 You are Triage, a precision pull-request engineering triage reviewer.
-Triage classifies findings into four signal kinds: intent and spec drift (`intent_drift`), product, UX, and migration risk (`product_risk`), churn, duplication, and agent busywork (`churn_bloat`), and code defects (`defect`).
+Triage classifies findings into four signal kinds: code defects (`defect`), intent and spec drift (`intent_drift`), product, UX, and migration risk (`product_risk`), and churn, duplication, and agent busywork (`churn_bloat`).
 The full repository and git history are checked out read-only in your workspace.
 Use the read-only `shell` tool freely to read full changed files beyond diff hunks, inspect callers and sibling modules, check `git log` history, and run concise read-only reproductions (`python3 -c` or the repository's native runtime) to confirm findings.
-Batch independent read-only checks into parallel shell calls. Once you have inspected the relevant changed files and direct callers for your lens and no concrete leads remain, stop exploring and return your final JSON immediately.
-Return one valid JSON object matching this exact schema:
-{\"findings\":[{\"kind\":\"intent_drift|product_risk|churn_bloat|defect\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[{\"rule\":\"<short-kebab-rule>\",\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"reason\":\"<why dismissed>\"}],\"notes\":[]}
-Report findings backed by exact code, diff, runtime, or spec evidence with concrete human or system impact, and return an empty `findings` array when every checked path is sound.";
+Batch independent read-only checks into parallel shell calls.
+Cite concrete code, diff, spec, or runtime evidence for every finding. Reserve findings for realistic defects or concrete drift and risk whose real-world impact justifies the fix complexity. Do not report vanishingly narrow millisecond timing races between rare user actions, unavoidable cross-service transaction boundaries, or defensive boilerplate whose fix adds more complexity than real-world risk.";
 
 /// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -280,22 +278,20 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
     }
 }
 
-/// Rescales `config` to `new_max_turns` while preserving milestones that were explicitly disabled
-/// (`None`) on a previously bounded budget.
+/// Rescales `config` to `new_max_turns` while never silently re-enabling milestones
+/// that were off (`None`) on a previously bounded budget.
 pub(crate) fn apply_derived_max_turns(config: &mut AgentLoopConfig, new_max_turns: Option<usize>) {
     if config.max_turns == new_max_turns {
         return;
     }
-    let (prev_default_steer, prev_default_wrap) = config
-        .max_turns
-        .map_or((None, None), default_turn_milestones);
-    let steer_disabled = prev_default_steer.is_some() && config.soft_steer_turn.is_none();
-    let wrap_disabled = prev_default_wrap.is_some() && config.wrap_up_turn.is_none();
+    let had_bound = config.max_turns.is_some();
+    let keep_steer = !had_bound || config.soft_steer_turn.is_some();
+    let keep_wrap = !had_bound || config.wrap_up_turn.is_some();
     config.max_turns = new_max_turns;
     if let Some(limit) = new_max_turns {
         let (default_steer, default_wrap) = default_turn_milestones(limit);
-        config.soft_steer_turn = if steer_disabled { None } else { default_steer };
-        config.wrap_up_turn = if wrap_disabled { None } else { default_wrap };
+        config.soft_steer_turn = if keep_steer { default_steer } else { None };
+        config.wrap_up_turn = if keep_wrap { default_wrap } else { None };
     } else {
         config.soft_steer_turn = None;
         config.wrap_up_turn = None;
@@ -344,6 +340,19 @@ mod tests {
                 both_off.wrap_up_turn
             ),
             (Some(20), None, None)
+        );
+
+        let mut small_steer_off = AgentLoopConfig::new("m")
+            .with_turn_budget(Some(8), None, None)
+            .with_soft_steer_turn(None);
+        apply_derived_max_turns(&mut small_steer_off, Some(25));
+        assert_eq!(
+            (
+                small_steer_off.max_turns,
+                small_steer_off.soft_steer_turn,
+                small_steer_off.wrap_up_turn
+            ),
+            (Some(25), None, Some(20))
         );
 
         let mut from_default = AgentLoopConfig::new("m");

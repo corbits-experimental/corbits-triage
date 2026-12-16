@@ -40,8 +40,7 @@ pub struct FindingVerdict {
 
 /// Backend invoked by [`SkepticVerifierPostHook`] to challenge raw Stage 3 findings.
 pub trait VerifierBackend<D: TriageDomain>: Send + Sync {
-    /// Evaluates every finding in `findings` alongside peer analyzer `ruled_out` entries
-    /// and returns one [`FindingVerdict`] per fingerprint.
+    /// Evaluates every finding in `findings` and returns one [`FindingVerdict`] per fingerprint.
     ///
     /// # Errors
     ///
@@ -50,7 +49,6 @@ pub trait VerifierBackend<D: TriageDomain>: Send + Sync {
     fn verify(
         &self,
         findings: &[Finding<D>],
-        ruled_out: &[RuledOut<D>],
         ctx: &ReadOnlyContext<D>,
     ) -> Result<Vec<FindingVerdict>, VerifierError>;
 }
@@ -120,10 +118,7 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
             return Ok(output);
         }
 
-        let verdicts = match self
-            .backend
-            .verify(&output.findings, &output.ruled_out, ctx)
-        {
+        let verdicts = match self.backend.verify(&output.findings, ctx) {
             Ok(v) => v,
             Err(err) => return Ok(fallback(output, format!("verifier error: {err}"))),
         };

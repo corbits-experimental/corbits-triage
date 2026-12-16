@@ -25,17 +25,17 @@ const BRIEF_SYSTEM_PROMPT: &str = "\
 You are the Triage Brief Synthesizer.
 Write a concise executive review summary in American English using ASD-STE100: active voice, short plain sentences of at most 25 words, and full words without contractions.
 Write `summary` and `open_questions` strictly in plain reviewer-facing language focused on the code changes and verified signals.
-Prioritize Intent & Drift, Product & Migration Risk, and Churn & Bloat Flags FIRST, then Human Decisions or unresolved leads in `open_questions`, and Verified Defects LAST.
+Prioritize Verified Defects FIRST, then Intent & Drift and Product & Migration Risk, then Open Questions, and Churn & Bloat Flags LAST.
 Set `route_to_person` strictly when the pull request requires an unresolved external human decision or approval (such as legal, compliance, partner notice, or an open stakeholder question with no binding answer in linked docs); set `route_to_person` to `null` for code fixes governed by existing specs or clean reviews.
 Return strict JSON with this schema:
 {\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[\"<optional concise reviewer question>\"],\"route_to_person\":null|{\"owner\":\"<team or role>\",\"reason\":\"<why human approval is required>\"}}";
 const LARGE_PR_CHANGED_FILES_THRESHOLD: usize = 15;
 const MAX_BRIEF_CHANGED_FILES: usize = 40;
 const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
+    PrSignalKind::Defect,
     PrSignalKind::IntentDrift,
     PrSignalKind::ProductRisk,
     PrSignalKind::ChurnBloat,
-    PrSignalKind::Defect,
 ];
 
 /// Single-turn no-tools Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
@@ -140,11 +140,17 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
 
         sort_brief_findings(&mut brief_findings);
 
-        let verdict_flags = policy.ext.blocking_policy.summarize_verdict(
-            brief_findings
-                .iter()
-                .map(|bf| (bf.effective_mode, bf.finding.ext.severity)),
-        );
+        let verdict_flags =
+            policy
+                .ext
+                .blocking_policy
+                .summarize_verdict(brief_findings.iter().map(|bf| {
+                    (
+                        bf.effective_mode,
+                        bf.finding.ext.severity,
+                        bf.finding.ext.kind,
+                    )
+                }));
         let failed_ids: Vec<&str> = input
             .failed_analyzers
             .iter()
@@ -478,6 +484,9 @@ mod tests {
             blocking: false,
             outcome: &PrOutcome::AuthorFix,
         });
+        let idx_defect = prompt
+            .find("### Verified Defects")
+            .ok_or("missing defect heading")?;
         let idx_intent = prompt
             .find("### Intent & Drift")
             .ok_or("missing intent heading")?;
@@ -487,12 +496,9 @@ mod tests {
         let idx_churn = prompt
             .find("### Churn & Bloat Flags")
             .ok_or("missing churn heading")?;
-        let idx_defect = prompt
-            .find("### Verified Defects")
-            .ok_or("missing defect heading")?;
+        assert!(idx_defect < idx_intent);
         assert!(idx_intent < idx_product);
         assert!(idx_product < idx_churn);
-        assert!(idx_churn < idx_defect);
         Ok(())
     }
 
@@ -605,8 +611,8 @@ mod tests {
             ordered_rules,
             vec![
                 "triage.review.logic/crash",
-                "triage.review.intent/drift",
                 "triage.review.logic/race",
+                "triage.review.intent/drift",
                 "triage.review.busywork/nit",
             ]
         );

@@ -311,7 +311,10 @@ fn count_visible_and_actionable(
                             RuleMode::Comment
                         }
                     };
-                    bf.finding.ext.severity.requires_author_fix(mode)
+                    bf.finding
+                        .ext
+                        .severity
+                        .requires_author_fix(mode, bf.finding.ext.kind)
                 })
                 .count();
             (findings.len(), actionable)
@@ -326,7 +329,7 @@ fn count_visible_and_actionable(
                     .finding
                     .ext
                     .severity
-                    .requires_author_fix(bf.effective_mode)
+                    .requires_author_fix(bf.effective_mode, bf.finding.ext.kind)
                 {
                     actionable += 1;
                 }
@@ -377,12 +380,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             let conclusion = if brief.blocking {
                 CiConclusion::Failure
             } else if has_failed_analyzers {
-                match brief.outcome {
-                    PrOutcome::AuthorFix => CiConclusion::Neutral,
-                    PrOutcome::Pass | PrOutcome::RouteToPerson { .. } => {
-                        CiConclusion::ActionRequired
-                    }
-                }
+                CiConclusion::ActionRequired
             } else {
                 match brief.outcome {
                     PrOutcome::Pass => CiConclusion::Success,

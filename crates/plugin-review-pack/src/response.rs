@@ -186,30 +186,22 @@ pub fn decode_analyzer_response(raw: &str) -> Result<StructuredAnalyzerResponse,
     })
 }
 
-fn parse_signal_kind(raw: Option<&str>) -> Result<Option<PrSignalKind>, LlmError> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
+fn parse_signal_kind(raw: Option<&str>) -> Option<PrSignalKind> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
     let normalized = raw.to_ascii_lowercase().replace('-', "_");
-    let kind = match normalized.as_str() {
-        "intent_drift" => PrSignalKind::IntentDrift,
-        "product_risk" => PrSignalKind::ProductRisk,
-        "churn_bloat" => PrSignalKind::ChurnBloat,
-        "defect" => PrSignalKind::Defect,
-        _ => {
-            return Err(LlmError::json_parse(
-                0,
-                format!(
-                    "invalid kind '{raw}'; expected intent_drift, product_risk, churn_bloat, or defect"
-                ),
-            ));
+    match normalized.as_str() {
+        "defect" | "bug" | "security" | "correctness" => Some(PrSignalKind::Defect),
+        "intent_drift" | "drift" | "intent" => Some(PrSignalKind::IntentDrift),
+        "product_risk" | "risk" | "ux" | "migration" => Some(PrSignalKind::ProductRisk),
+        "churn_bloat" | "churn" | "bloat" | "busywork" | "simplicity" => {
+            Some(PrSignalKind::ChurnBloat)
         }
-    };
-    Ok(Some(kind))
+        _ => None,
+    }
 }
 
 fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
-    let kind = parse_signal_kind(raw.kind.as_deref())?;
+    let kind = parse_signal_kind(raw.kind.as_deref());
     let severity = match raw.severity.trim().to_ascii_lowercase().as_str() {
         "info" => PrSeverity::Info,
         "low" => PrSeverity::Low,
@@ -370,9 +362,30 @@ mod tests {
 
         let bad_float_confidence = r#"{"findings":[{"rule":"r","title":"t","summary":"s","severity":"low","confidence_bps":1.5}]}"#;
         assert!(decode_analyzer_response(bad_float_confidence).is_err());
+    }
 
-        let bad_kind = r#"{"findings":[{"kind":"nitpick","rule":"r","title":"t","summary":"s","severity":"low"}]}"#;
-        assert!(decode_analyzer_response(bad_kind).is_err());
+    #[test]
+    fn normalizes_signal_kind_synonyms_and_falls_back_on_unknown_kind() -> TestResult {
+        let raw = r#"{"findings":[
+            {"kind":"bug","rule":"r1","title":"t1","summary":"s1","severity":"high"},
+            {"kind":"drift","rule":"r2","title":"t2","summary":"s2","severity":"medium"},
+            {"kind":"migration","rule":"r3","title":"t3","summary":"s3","severity":"medium"},
+            {"kind":"simplicity","rule":"r4","title":"t4","summary":"s4","severity":"low"},
+            {"kind":"nitpick","rule":"r5","title":"t5","summary":"s5","severity":"low"}
+        ]}"#;
+        let decoded = decode_analyzer_response(raw)?;
+        let kinds: Vec<Option<PrSignalKind>> = decoded.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Some(PrSignalKind::Defect),
+                Some(PrSignalKind::IntentDrift),
+                Some(PrSignalKind::ProductRisk),
+                Some(PrSignalKind::ChurnBloat),
+                None,
+            ]
+        );
+        Ok(())
     }
 
     #[test]

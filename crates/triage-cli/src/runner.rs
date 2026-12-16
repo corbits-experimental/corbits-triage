@@ -289,7 +289,7 @@ pub fn run_from_env() -> ExitCode {
         Ok(CliCommand::Review(config)) => match run_review(&config) {
             Ok(output) => {
                 println!("{}", output.rendered);
-                ExitCode::SUCCESS
+                exit_code_for_review(&config, &output)
             }
             Err(err) => {
                 eprintln!("error: {err}");
@@ -304,6 +304,20 @@ pub fn run_from_env() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+pub(crate) fn exit_code_for_review(config: &ReviewConfig, output: &CliReviewOutput) -> ExitCode {
+    let has_failed = !output.report.analyze.failed_analyzers.is_empty()
+        || output
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| !b.failed_analyzers.is_empty());
+    if has_failed && !config.allow_partial {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -688,20 +702,12 @@ fn resolve_turn_budget(
             TurnOverride::Disabled => None,
             TurnOverride::Value(turn) => Some(turn),
         };
-    let effective_env_wrap_up = if config.max_turns == Some(0) && config.wrap_up_turn.is_none() {
-        None
-    } else {
-        env.wrap_up_turn
-    };
-    let wrap_up_turn = match parse_turn_override(
-        config.wrap_up_turn,
-        effective_env_wrap_up,
-        "TRIAGE_WRAP_UP_TURN",
-    )? {
-        TurnOverride::Unset => default_wrap_up,
-        TurnOverride::Disabled => None,
-        TurnOverride::Value(turn) => Some(turn),
-    };
+    let wrap_up_turn =
+        match parse_turn_override(config.wrap_up_turn, env.wrap_up_turn, "TRIAGE_WRAP_UP_TURN")? {
+            TurnOverride::Unset => default_wrap_up,
+            TurnOverride::Disabled => None,
+            TurnOverride::Value(turn) => Some(turn),
+        };
     if max_turns.is_none() && wrap_up_turn.is_some() {
         return Err(CliError::Config(
             "cannot set --wrap-up-turn or TRIAGE_WRAP_UP_TURN when --max-turns is unbounded (0)"
@@ -823,8 +829,8 @@ mod tests {
                 verifier_max_turns: Some(5),
             })
         );
-        // Reject --wrap-up-turn > 0 when --max-turns is unbounded (0) from env,
-        // but ignore inherited TRIAGE_WRAP_UP_TURN when CLI explicitly passes --max-turns 0.
+        // Reject wrap-up-turn > 0 symmetrically whenever max-turns is unbounded (0),
+        // whether configured via TRIAGE_MAX_TURNS=0 or --max-turns 0.
         assert!(matches!(
             resolve_turn_budget(&cfg, turn_env(Some("0"), None, Some("10"), None)),
             Err(CliError::Config(msg)) if msg.contains("unbounded")
@@ -833,8 +839,20 @@ mod tests {
             max_turns: Some(0),
             ..ReviewConfig::default()
         };
-        assert_eq!(
+        assert!(matches!(
             resolve_turn_budget(&cli_unbounded, turn_env(None, None, Some("45"), None)),
+            Err(CliError::Config(msg)) if msg.contains("unbounded")
+        ));
+        let cli_unbounded_wrap_off = ReviewConfig {
+            max_turns: Some(0),
+            wrap_up_turn: Some(0),
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            resolve_turn_budget(
+                &cli_unbounded_wrap_off,
+                turn_env(None, None, Some("45"), None),
+            ),
             Ok(TurnBudget {
                 max_turns: None,
                 soft_steer_turn: None,
@@ -928,5 +946,67 @@ mod tests {
             executed_commands: AtomicU64::new(0),
         };
         assert_eq!(counting.policy(), custom);
+    }
+
+    #[test]
+    fn exit_code_for_review_fails_closed_on_partial_analyzers_unless_allowed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use triage_proto::keys::{PluginId, SubjectKey};
+        use triage_proto::stages::AnalyzerFailure;
+
+        let policy_hash = Policy::<CodePrDomain>::new(GateMode::Active)
+            .snapshot()
+            .hash;
+        let failed = vec![AnalyzerFailure {
+            plugin_id: PluginId::parse("triage.review.security")?,
+            error: "timed out".to_owned(),
+        }];
+        let output = CliReviewOutput {
+            report: ReviewRunReport {
+                run_id: RunId::parse("run-partial-exit")?,
+                subject: SubjectKey::parse("github:acme/repo#1")?,
+                revision: RevisionKey::parse("deadbeef")?,
+                policy_hash,
+                gather: GatherStageOutput { calls: Vec::new() },
+                analyze: AnalyzeStageOutput {
+                    per_analyzer: Vec::new(),
+                    findings: Vec::new(),
+                    ruled_out: Vec::new(),
+                    verification: VerificationStatus::NotRun,
+                    failed_analyzers: failed.clone(),
+                },
+                brief: Some(Brief {
+                    blocking: false,
+                    outcome: PrOutcome::partial_review_handoff(&["triage.review.security"]),
+                    summary: "Partial review.".to_owned(),
+                    findings: Vec::new(),
+                    open_questions: Vec::new(),
+                    renderable_keys: Vec::new(),
+                    failed_analyzers: failed,
+                }),
+                action_gate: None,
+                artifacts: Vec::new(),
+            },
+            duration: Duration::from_millis(10),
+            metrics: InferenceMetrics::default(),
+            executed_commands: 0,
+            rendered: "# Partial".to_owned(),
+        };
+
+        let strict_cfg = ReviewConfig::default();
+        assert_eq!(
+            exit_code_for_review(&strict_cfg, &output),
+            ExitCode::from(1)
+        );
+
+        let allow_partial_cfg = ReviewConfig {
+            allow_partial: true,
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            exit_code_for_review(&allow_partial_cfg, &output),
+            ExitCode::SUCCESS
+        );
+        Ok(())
     }
 }

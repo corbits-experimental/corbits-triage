@@ -21,7 +21,6 @@ const MIN_OVERFLOW_FILE_BYTES: usize = 12 * 1024;
 
 struct RankedDiffFile<'a> {
     tier: u8,
-    churn: u32,
     idx: usize,
     est_bytes: usize,
     file: &'a DiffFile,
@@ -131,15 +130,11 @@ pub fn render_full_sections(docs_bundle: &DocsBundleArtifact) -> Vec<(String, St
             body.push('\n');
         }
         let content = doc.content.trim_end_matches('\n');
-        if content.trim_start().starts_with('#') {
-            let _ = writeln!(body, "{content}");
-        } else {
-            let _ = writeln!(
-                body,
-                "### {}: {} (source: {})\n{content}",
-                doc.id, doc.title, doc.source
-            );
-        }
+        let _ = writeln!(
+            body,
+            "### {}: {} (source: {})\n{content}",
+            doc.id, doc.title, doc.source
+        );
     }
     vec![("Linked Context Documents".to_owned(), body)]
 }
@@ -244,13 +239,12 @@ fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
         .enumerate()
         .map(|(idx, file)| RankedDiffFile {
             tier: diff_file_tier(file),
-            churn: file.additions.saturating_add(file.deletions),
             idx,
             est_bytes: estimated_diff_file_bytes(file),
             file,
         })
         .collect();
-    ranked.sort_unstable_by_key(|item| (item.tier, std::cmp::Reverse(item.churn), item.idx));
+    ranked.sort_unstable_by_key(|item| (item.tier, item.est_bytes, item.idx));
 
     let mut tier_counts = [0usize; 4];
     let mut tier_bytes = [0usize; 4];
@@ -748,8 +742,9 @@ diff --git a/src/removed.py b/src/removed.py
         let full = extend_prefix(&lean_a, &full_sections);
         assert!(full.starts_with(&lean_a));
         assert_eq!(full.as_bytes().get(..lean_a.len()), Some(lean_a.as_bytes()));
-        assert!(full.contains("## Linked Context Documents\n# Update timeout\n"));
-        assert!(!full.contains("### pr-description: Update timeout"));
+        assert!(full.contains(
+            "## Linked Context Documents\n### pr-description: Update timeout (source: pull-request)\n# Update timeout\n"
+        ));
         assert!(full.contains(
             "### ADR-014: Service timeouts (source: linear)\nTimeouts must remain bounded."
         ));
@@ -891,7 +886,7 @@ diff --git a/src/app.rs b/src/app.rs
     }
 
     #[test]
-    fn oversized_tier0_ranks_churn_desc_and_caps_giant_file_fairly() {
+    fn oversized_tier0_inlines_small_files_first_and_caps_giant_files_fairly() {
         let wide_line = "c".repeat(120);
         let mut files = vec![
             added_diff_file("docs/guide.md".to_owned(), 20, "doc_line"),
@@ -901,10 +896,12 @@ diff --git a/src/app.rs b/src/app.rs
             added_diff_file("db/migrations/001_init.sql".to_owned(), 30, "SELECT 1"),
             added_diff_file("Dockerfile".to_owned(), 20, "RUN true"),
         ];
-        for idx in 0..10_u32 {
+        // Add several giant Tier 0 files that together exceed MAX_INLINED_DIFF_BYTES so only
+        // small-first ordering guarantees tiny production fixes stay inlined in full.
+        for idx in 0..8_u32 {
             files.push(added_diff_file(
-                format!("src/module_{idx:02}.rs"),
-                120,
+                format!("src/giant_{idx:02}.rs"),
+                800,
                 &wide_line,
             ));
         }
@@ -916,22 +913,17 @@ diff --git a/src/app.rs b/src/app.rs
         };
         let rendered = render_diff_body(&diff);
 
-        // Giant Tier 0 file is truncated fairly instead of evicting core siblings or being evicted by tiny docs.
-        assert!(rendered.contains("### File: src/core_engine.rs (added, +1600/-0)\n"));
-        assert!(rendered.contains(
-            "... [truncated; inspect full file diff via git diff 'origin/main...feat/big-pr' -- 'src/core_engine.rs']\n"
-        ));
-        // Priority Tier 0 configs and all sibling modules stay inlined.
+        // Small Tier 0 files and priority configs are ALWAYS inlined in full before huge files consume budget.
+        assert!(rendered.contains("### File: src/small_helper.rs (added, +10/-0)\n"));
+        assert!(rendered.contains("+small_0010\n"));
         assert!(rendered.contains("### File: .github/workflows/ci.yml"));
         assert!(rendered.contains("### File: db/migrations/001_init.sql"));
         assert!(rendered.contains("### File: Dockerfile"));
-        assert!(rendered.contains("### File: src/small_helper.rs"));
-        for idx in 0..10_u32 {
-            assert!(
-                rendered.contains(&format!("### File: src/module_{idx:02}.rs")),
-                "sibling module_{idx:02} must not be evicted by giant file"
-            );
-        }
+        // Huge Tier 0 files are truncated or omitted rather than evicting small production fixes.
+        assert!(
+            rendered.contains("... [truncated; inspect full file diff via git diff")
+                || rendered.contains("### Omitted Diffs")
+        );
         assert!(rendered.len() <= MAX_INLINED_DIFF_BYTES + 16 * 1024);
     }
 

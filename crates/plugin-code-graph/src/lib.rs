@@ -26,7 +26,7 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v5";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v6";
 const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ apply build call \
     check clear clone close constructor count create default delete destroy dispose empty equals \
     error exec execute from get handle hashcode index init into is_empty isempty items length \
@@ -524,6 +524,62 @@ fn ensure_parser(
     Ok(())
 }
 
+fn is_test_path(path: &str) -> bool {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let lower_name = name.to_ascii_lowercase();
+    dir.split('/').any(|s| {
+        s.eq_ignore_ascii_case("test")
+            || s.eq_ignore_ascii_case("tests")
+            || s.eq_ignore_ascii_case("__tests__")
+            || s.eq_ignore_ascii_case("__snapshots__")
+            || s.eq_ignore_ascii_case("fixtures")
+            || s.eq_ignore_ascii_case("testdata")
+    }) || lower_name.starts_with("test_")
+        || lower_name.contains(".test.")
+        || lower_name.contains(".spec.")
+        || lower_name.contains("_test.")
+}
+
+fn rank_caller_symbols<'a>(
+    files: &'a [FileSymbolSummary],
+    churn: &BTreeMap<String, u64>,
+) -> Vec<(&'a str, BTreeSet<&'a str>)> {
+    let mut origins: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    for file in files {
+        for def in &file.definitions {
+            if def.name.chars().count() >= MIN_CALLER_SYMBOL_LEN
+                && !GENERIC_CALLER_SYMBOLS
+                    .split(' ')
+                    .any(|g| g.eq_ignore_ascii_case(&def.name))
+            {
+                origins.entry(&def.name).or_default().insert(&file.path);
+            }
+        }
+    }
+    let mut ranked: Vec<(&'a str, BTreeSet<&'a str>, bool, u64)> = origins
+        .into_iter()
+        .map(|(symbol, sym_origins)| {
+            let has_non_test = sym_origins.iter().any(|p| !is_test_path(p));
+            let max_churn = sym_origins
+                .iter()
+                .filter(|p| !has_non_test || !is_test_path(p))
+                .map(|p| churn.get(*p).copied().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            (symbol, sym_origins, has_non_test, max_churn)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    ranked
+        .into_iter()
+        .map(|(symbol, sym_origins, _, _)| (symbol, sym_origins))
+        .collect()
+}
+
 fn build_code_graph(
     repo_root: &Path,
     diff_base: &str,
@@ -535,14 +591,23 @@ fn build_code_graph(
         .iter()
         .filter_map(|p| LanguageKind::from_path(p).map(|k| (p.as_str(), k)))
         .collect();
+    // Expected: fall back to zero churn if numstat fails.
+    let churn = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        git_diff_numstat_churn(repo_root, diff_base, head_sha, MAX_DIFF_NAMES_BYTES)
+            .unwrap_or_default()
+    };
     if targets.len() > MAX_PARSED_SOURCE_FILES {
-        // Expected: fall back to path order if numstat fails when capping giant PRs.
-        let churn = git_diff_numstat_churn(repo_root, diff_base, head_sha, MAX_DIFF_NAMES_BYTES)
-            .unwrap_or_default();
         targets.sort_by(|(path_a, _), (path_b, _)| {
+            let test_a = is_test_path(path_a);
+            let test_b = is_test_path(path_b);
             let churn_a = churn.get(*path_a).copied().unwrap_or(0);
             let churn_b = churn.get(*path_b).copied().unwrap_or(0);
-            churn_b.cmp(&churn_a).then_with(|| path_a.cmp(path_b))
+            test_a
+                .cmp(&test_b)
+                .then_with(|| churn_b.cmp(&churn_a))
+                .then_with(|| path_a.cmp(path_b))
         });
         targets.truncate(MAX_PARSED_SOURCE_FILES);
     }
@@ -564,7 +629,8 @@ fn build_code_graph(
             imports,
         });
     }
-    let callers = collect_callers(repo_root, head_sha, &files, limits)?;
+    let ranked_symbols = rank_caller_symbols(&files, &churn);
+    let callers = collect_callers(repo_root, head_sha, &ranked_symbols, limits)?;
     Ok(CodeGraphArtifact {
         languages_loaded: loaded.into_iter().collect(),
         files,
@@ -744,7 +810,7 @@ fn collect_import(
 fn collect_callers(
     repo_root: &Path,
     head_sha: &str,
-    files: &[FileSymbolSummary],
+    ranked_symbols: &[(&str, BTreeSet<&str>)],
     limits: CallerLimits,
 ) -> Result<Vec<CallerEdge>, StageError> {
     if limits.callers == Some(0)
@@ -753,21 +819,9 @@ fn collect_callers(
     {
         return Ok(Vec::new());
     }
-    let mut origins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for file in files {
-        for def in &file.definitions {
-            if def.name.chars().count() >= MIN_CALLER_SYMBOL_LEN
-                && !GENERIC_CALLER_SYMBOLS
-                    .split(' ')
-                    .any(|g| g.eq_ignore_ascii_case(&def.name))
-            {
-                origins.entry(&def.name).or_default().insert(&file.path);
-            }
-        }
-    }
     let prefix = format!("{head_sha}:");
     let (mut callers, mut seen, mut grep_calls) = (Vec::new(), BTreeSet::new(), 0_usize);
-    for (symbol, sym_origins) in origins {
+    for (symbol, sym_origins) in ranked_symbols {
         if grep_calls >= MAX_GREP_INVOCATIONS
             || limits.callers.is_some_and(|lim| callers.len() >= lim)
         {
@@ -808,7 +862,7 @@ fn collect_callers(
             let Some(&defined_in) = sym_origins.first() else {
                 continue;
             };
-            if !seen.insert((symbol.to_owned(), caller_path.to_owned(), caller_line)) {
+            if !seen.insert(((*symbol).to_owned(), caller_path.to_owned(), caller_line)) {
                 continue;
             }
             let trimmed = snippet_raw.trim();
@@ -817,7 +871,7 @@ fn collect_callers(
                 snippet.push_str("...");
             }
             callers.push(CallerEdge {
-                symbol: symbol.to_owned(),
+                symbol: (*symbol).to_owned(),
                 defined_in: defined_in.to_owned(),
                 caller_path: caller_path.to_owned(),
                 caller_line,
@@ -910,4 +964,53 @@ fn truncate_markdown_to_budget(mut out: String, max_bytes: usize) -> String {
 
 fn sanitize_md(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_caller_symbols_prioritizes_non_test_files_and_higher_churn() {
+        let files = vec![
+            FileSymbolSummary {
+                path: "tests/huge_test.rs".to_owned(),
+                language: "rust".to_owned(),
+                definitions: vec![SymbolDef {
+                    name: "aaa_test_helper".to_owned(),
+                    kind: "function".to_owned(),
+                    line: 1,
+                }],
+                imports: Vec::new(),
+            },
+            FileSymbolSummary {
+                path: "src/low_churn.rs".to_owned(),
+                language: "rust".to_owned(),
+                definitions: vec![SymbolDef {
+                    name: "alpha_prod".to_owned(),
+                    kind: "function".to_owned(),
+                    line: 1,
+                }],
+                imports: Vec::new(),
+            },
+            FileSymbolSummary {
+                path: "src/hot_path.rs".to_owned(),
+                language: "rust".to_owned(),
+                definitions: vec![SymbolDef {
+                    name: "zeta_prod".to_owned(),
+                    kind: "function".to_owned(),
+                    line: 1,
+                }],
+                imports: Vec::new(),
+            },
+        ];
+        let churn = BTreeMap::from([
+            ("tests/huge_test.rs".to_owned(), 500),
+            ("src/low_churn.rs".to_owned(), 10),
+            ("src/hot_path.rs".to_owned(), 120),
+        ]);
+        let ranked = rank_caller_symbols(&files, &churn);
+        let names: Vec<&str> = ranked.iter().map(|(sym, _)| *sym).collect();
+        assert_eq!(names, vec!["zeta_prod", "alpha_prod", "aaa_test_helper"]);
+    }
 }

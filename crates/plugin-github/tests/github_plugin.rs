@@ -1005,7 +1005,8 @@ fn auto_merge_emits_on_zero_visible_findings_pass() -> TestResult {
 }
 
 #[test]
-fn low_comment_advisory_findings_pass_succeed_and_allow_auto_merge() -> TestResult {
+fn churn_and_info_advisory_findings_allow_auto_merge_while_low_defect_requires_author_fix()
+-> TestResult {
     let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
         delivery_mode: PrDeliveryMode::Both,
         emit_ci_check: true,
@@ -1013,14 +1014,17 @@ fn low_comment_advisory_findings_pass_succeed_and_allow_auto_merge() -> TestResu
         ..PrPolicyExt::default()
     });
 
+    let mut churn_finding = make_finding(
+        "triage.lint/advisory-churn",
+        "Advisory Churn",
+        PrSeverity::Low,
+        Some(CodeAnchor::single_line("src/lib.rs", 3)),
+    )?;
+    churn_finding.ext.kind = PrSignalKind::ChurnBloat;
+
     let advisory_engine = build_engine(
         vec![
-            make_finding(
-                "triage.lint/advisory-low",
-                "Advisory Low",
-                PrSeverity::Low,
-                Some(CodeAnchor::single_line("src/lib.rs", 3)),
-            )?,
+            churn_finding,
             make_finding(
                 "triage.lint/advisory-info",
                 "Advisory Info",
@@ -1063,6 +1067,44 @@ fn low_comment_advisory_findings_pass_succeed_and_allow_auto_merge() -> TestResu
             pr_number: 42,
             ..
         } if repo == "acme/app"
+    )));
+
+    // Verified Low Defect MUST trigger AuthorFix and prevent AutoMerge.
+    let low_defect_engine = build_engine(
+        vec![make_finding(
+            "triage.lint/low-defect",
+            "Low Severity Defect",
+            PrSeverity::Low,
+            Some(CodeAnchor::single_line("src/lib.rs", 5)),
+        )?],
+        false,
+        StubSynthesizer::pass(),
+        GitHubPluginPack::new(),
+    )?;
+    let defect_rep = low_defect_engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("run-low-defect")?)),
+        &policy,
+    )?;
+    let defect_review = defect_rep.reviews.first().ok_or("missing defect review")?;
+    let defect_brief = defect_review.brief.as_ref().ok_or("missing defect brief")?;
+    assert_eq!(defect_brief.outcome, PrOutcome::AuthorFix);
+    assert!(!defect_brief.blocking);
+    let defect_gate = defect_review
+        .action_gate
+        .as_ref()
+        .ok_or("missing defect gate")?;
+    assert!(
+        !defect_gate
+            .emitted
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
+    );
+    assert!(defect_gate.emitted.iter().any(|a| matches!(
+        a,
+        PrOutboundAction::CheckRun {
+            conclusion: CiConclusion::Neutral,
+            ..
+        }
     )));
     Ok(())
 }
@@ -1551,5 +1593,62 @@ fn router_caps_reviews_above_max_review_rounds_with_human_handoff() -> TestResul
             && reason.contains("limit (2) reached on round 3")
             && body.contains("after 2 rounds")
     ));
+    Ok(())
+}
+
+#[test]
+fn partial_review_with_author_fix_keeps_action_required_check_run() -> TestResult {
+    use triage_proto::artifact::TypedBlobStore;
+    use triage_proto::stages::{ActionPlanner, AnalyzerFailure, ReviewPlan};
+
+    let finding = make_finding(
+        "triage.review.logic/bug",
+        "Concrete bug",
+        PrSeverity::Medium,
+        Some(CodeAnchor::single_line("src/lib.rs", 5)),
+    )?;
+    let brief = Brief {
+        blocking: false,
+        outcome: PrOutcome::AuthorFix,
+        summary: "Partial review with one defect.".to_owned(),
+        findings: vec![BriefFinding {
+            finding,
+            effective_mode: RuleMode::Comment,
+            weight_bps: 10_000,
+            placement: AnchorPlacement::Unanchored,
+        }],
+        open_questions: Vec::new(),
+        renderable_keys: Vec::new(),
+        failed_analyzers: vec![AnalyzerFailure {
+            plugin_id: PluginId::parse("triage.review.security")?,
+            error: "timed out".to_owned(),
+        }],
+    };
+    let ev = sample_pr_event("run-partial-author-fix")?;
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        emit_ci_check: true,
+        auto_merge_on_clean: true,
+        ..PrPolicyExt::default()
+    });
+    let ctx = ReadOnlyContext::new(
+        RunMeta::from_plan(
+            ReviewPlan {
+                run_id: ev.run_id,
+                subject: format_pr_subject(&ev.repo, ev.pr_number)?,
+                revision: ev.head_sha,
+                review: ev.context,
+            },
+            policy.snapshot(),
+        ),
+        TypedBlobStore::new(),
+    );
+    let plan = GitHubActionPlanner::new().plan_actions(&brief, &ctx)?;
+    assert!(plan.candidates.iter().any(|c| matches!(
+        c.action,
+        PrOutboundAction::CheckRun {
+            conclusion: CiConclusion::ActionRequired,
+            ..
+        }
+    )));
     Ok(())
 }

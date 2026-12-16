@@ -1,6 +1,5 @@
 //! Data-driven Stage 3 [`Analyzer`] executing a KV-cache-preserving shell agent loop.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
@@ -21,6 +20,11 @@ use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT, apply_derived_max_turns};
 
+const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "\
+Stop exploring once your evidence converges to confirm or rule out findings, and return your final JSON immediately.
+Return one valid JSON object matching this exact schema:
+{\"findings\":[{\"kind\":\"defect|intent_drift|product_risk|churn_bloat\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[],\"notes\":[]}
+Return an empty `findings` array when every checked path is sound.";
 const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
@@ -136,11 +140,11 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         };
         let round = meta.review.review_round;
         let user_prompt = if round > 1 {
-            Cow::Owned(format!(
-                "{base_prompt}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Place speculative edge cases on newly added defensive code into ruled_out instead of findings."
-            ))
+            format!(
+                "{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Do not report speculative edge cases on newly added defensive code."
+            )
         } else {
-            Cow::Borrowed(base_prompt)
+            format!("{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}")
         };
         let agent_result = run_shell_agent_loop(
             self.client.as_ref(),

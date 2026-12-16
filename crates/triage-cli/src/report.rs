@@ -13,6 +13,13 @@ use triage_proto::stages::{Brief, BriefFinding, VerificationStatus};
 use crate::cli::OutputFormat;
 use crate::runner::{CliError, InferenceMetrics};
 
+const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
+    PrSignalKind::Defect,
+    PrSignalKind::IntentDrift,
+    PrSignalKind::ProductRisk,
+    PrSignalKind::ChurnBloat,
+];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RunTelemetry {
     pub(crate) duration: Duration,
@@ -30,10 +37,10 @@ struct ActionCounts {
 
 #[derive(Default, Serialize)]
 struct FindingKindCounts {
+    defect: usize,
     intent_drift: usize,
     product_risk: usize,
     churn_bloat: usize,
-    defect: usize,
 }
 
 pub(crate) fn render_cli_report(
@@ -166,9 +173,9 @@ fn render_markdown_report(
         }
     }
 
-    append_markdown_finding_section(&mut out, findings, PrSignalKind::IntentDrift);
-    append_markdown_finding_section(&mut out, findings, PrSignalKind::ProductRisk);
-    append_markdown_finding_section(&mut out, findings, PrSignalKind::ChurnBloat);
+    for kind in SIGNAL_KIND_ORDER {
+        append_markdown_finding_section(&mut out, findings, kind);
+    }
 
     if let Some(b) = brief
         && !b.open_questions.is_empty()
@@ -178,8 +185,6 @@ fn render_markdown_report(
             let _ = writeln!(out, "- {question}");
         }
     }
-
-    append_markdown_finding_section(&mut out, findings, PrSignalKind::Defect);
 
     let _ = writeln!(
         out,
@@ -270,6 +275,13 @@ fn render_json_report(
     let brief = report.brief.as_ref();
     let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
     let verification = verification_json(&report.analyze.verification);
+    let (verification_status, verification_reason) = match &report.analyze.verification {
+        VerificationStatus::NotRun => ("not_run", None),
+        VerificationStatus::Verified { .. } => ("verified", None),
+        VerificationStatus::FallbackPreservedRaw { reason, .. } => {
+            ("fallback_preserved_raw", Some(reason.as_str()))
+        }
+    };
     let route_to_person = match brief.map(|b| &b.outcome) {
         Some(PrOutcome::RouteToPerson { owner, reason }) => {
             Some(json!({ "owner": owner, "reason": reason }))
@@ -325,6 +337,8 @@ fn render_json_report(
         "outcome": outcome_label(brief),
         "blocking": brief.is_some_and(|b| b.blocking),
         "verification": verification,
+        "verification_status": verification_status,
+        "verification_reason": verification_reason,
         "summary": brief.map_or("", |b| b.summary.as_str()),
         "route_to_person": route_to_person,
         "open_questions": brief.map_or(&[][..], |b| b.open_questions.as_slice()),
@@ -441,6 +455,7 @@ mod tests {
         for (ptr, expected) in [
             ("/outcome", "RouteToPerson"),
             ("/verification/status", "not_run"),
+            ("/verification_status", "not_run"),
             ("/route_to_person/owner", "Legal & Compliance"),
             (
                 "/route_to_person/reason",
@@ -456,11 +471,9 @@ mod tests {
                 Some(expected)
             );
         }
-        assert!(
-            parsed
-                .pointer("/verification/reason")
-                .is_some_and(serde_json::Value::is_null)
-        );
+        for ptr in ["/verification/reason", "/verification_reason"] {
+            assert!(parsed.pointer(ptr).is_some_and(serde_json::Value::is_null));
+        }
 
         let mut fallback_report = report;
         fallback_report.analyze.verification = VerificationStatus::FallbackPreservedRaw {
@@ -473,18 +486,17 @@ mod tests {
         ));
         let fallback_json = render_json_report(&fallback_report, telemetry)?;
         let fallback: serde_json::Value = serde_json::from_str(&fallback_json)?;
-        assert_eq!(
-            fallback
-                .pointer("/verification/status")
-                .and_then(serde_json::Value::as_str),
-            Some("fallback_preserved_raw")
-        );
-        assert_eq!(
-            fallback
-                .pointer("/verification/reason")
-                .and_then(serde_json::Value::as_str),
-            Some("verifier error: invalid JSON")
-        );
+        for (ptr, expected) in [
+            ("/verification/status", "fallback_preserved_raw"),
+            ("/verification_status", "fallback_preserved_raw"),
+            ("/verification/reason", "verifier error: invalid JSON"),
+            ("/verification_reason", "verifier error: invalid JSON"),
+        ] {
+            assert_eq!(
+                fallback.pointer(ptr).and_then(serde_json::Value::as_str),
+                Some(expected)
+            );
+        }
         assert_eq!(
             fallback
                 .pointer("/verification/raw_count")
@@ -556,6 +568,9 @@ mod tests {
             executed_commands: 0,
         };
         let md = render_markdown_report(&report, telemetry);
+        let idx_defects = md
+            .find("## Verified Defects")
+            .ok_or("missing Verified Defects")?;
         let idx_intent = md
             .find("## Intent & Drift")
             .ok_or("missing Intent & Drift")?;
@@ -568,13 +583,10 @@ mod tests {
         let idx_questions = md
             .find("## Open Questions")
             .ok_or("missing Open Questions")?;
-        let idx_defects = md
-            .find("## Verified Defects")
-            .ok_or("missing Verified Defects")?;
+        assert!(idx_defects < idx_intent);
         assert!(idx_intent < idx_product);
         assert!(idx_product < idx_churn);
         assert!(idx_churn < idx_questions);
-        assert!(idx_questions < idx_defects);
 
         let json_raw = render_json_report(&report, telemetry)?;
         let parsed: serde_json::Value = serde_json::from_str(&json_raw)?;

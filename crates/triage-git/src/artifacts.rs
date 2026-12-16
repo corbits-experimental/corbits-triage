@@ -76,7 +76,7 @@ pub struct LineageCommit {
     pub subject: String,
 }
 
-/// Lean git commit and stack lineage artifact (`triage.git/git.lineage`).
+/// Full-audience git commit and stack lineage artifact (`triage.git/git.lineage`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageArtifact {
     pub default_branch: Option<String>,
@@ -99,7 +99,21 @@ impl_artifact_spec!(
     "triage.git",
     "git.lineage",
     "triage.git.lineage.v1",
-    Audience::Lean
+    Audience::Full
+);
+
+/// Full-audience grouped change-clusters artifact (`triage.git/change-clusters`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeClustersArtifact {
+    pub total_files: usize,
+    pub cluster_count: usize,
+}
+impl_artifact_spec!(
+    ChangeClustersArtifact,
+    "triage.git",
+    "change-clusters",
+    "triage.git.change-clusters.v1",
+    Audience::Full
 );
 
 /// Full-audience linked-documents bundle artifact (`triage.docs/context`).

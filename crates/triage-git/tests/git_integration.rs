@@ -347,9 +347,9 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
         serde_json::from_slice::<PrFindingExt>(&serde_json::to_vec(&ext)?)?,
         ext
     );
+    assert!(PrSignalKind::Defect < PrSignalKind::IntentDrift);
     assert!(PrSignalKind::IntentDrift < PrSignalKind::ProductRisk);
     assert!(PrSignalKind::ProductRisk < PrSignalKind::ChurnBloat);
-    assert!(PrSignalKind::ChurnBloat < PrSignalKind::Defect);
     // Omitted `kind` defaults to `PrSignalKind::Defect`.
     let legacy_ext: PrFindingExt =
         serde_json::from_str(r#"{"severity":"Low","evidence":"legacy","fixes":[]}"#)?;

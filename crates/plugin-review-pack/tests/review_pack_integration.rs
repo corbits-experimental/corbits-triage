@@ -13,7 +13,7 @@ use plugin_docs::DocsPluginPack;
 use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
 use plugin_review_pack::response::{
-    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, encode_analyzer_response,
+    StructuredAnalyzerResponse, StructuredFinding, encode_analyzer_response,
 };
 use plugin_review_pack::{
     AnalyzerSpec, LlmBriefSynthesizer, LlmSkepticVerifierBackend, PLUGIN_ID_ARCHITECTURE,
@@ -161,6 +161,7 @@ fn build_pr_trigger(
 }
 
 fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
+    let mut lean_prefixes: Vec<(&str, &str)> = Vec::new();
     let mut full_prefixes: Vec<(&str, &str)> = Vec::new();
 
     for req in recorded.iter().filter(|r| r.enable_shell_tool) {
@@ -177,25 +178,43 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         } else if msg1.content.contains("Busywork & Maintenance Drag") {
             full_prefixes.push((PLUGIN_ID_BUSYWORK, msg0.content.as_str()));
         } else if msg1.content.contains("Line-by-Line Logic") {
-            full_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
+            lean_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
         } else if msg1.content.contains("Cross-File Contracts") {
-            full_prefixes.push((PLUGIN_ID_CONTRACTS, msg0.content.as_str()));
+            lean_prefixes.push((PLUGIN_ID_CONTRACTS, msg0.content.as_str()));
         } else if msg1.content.contains("Systems & Security Audit") {
-            full_prefixes.push((PLUGIN_ID_SECURITY, msg0.content.as_str()));
+            lean_prefixes.push((PLUGIN_ID_SECURITY, msg0.content.as_str()));
         }
     }
 
     assert!(
-        full_prefixes
+        lean_prefixes
             .iter()
             .any(|(id, _)| *id == PLUGIN_ID_SECURITY)
     );
-    assert!(full_prefixes.len() >= 7);
+    assert!(lean_prefixes.len() >= 3);
+    assert!(full_prefixes.len() >= 4);
+
+    let canonical_lean = lean_prefixes
+        .first()
+        .map(|(_, prefix)| *prefix)
+        .ok_or("missing lean prefix")?;
+    for (name, prefix) in &lean_prefixes {
+        assert_eq!(
+            prefix.as_bytes(),
+            canonical_lean.as_bytes(),
+            "lean analyzer {name} broke byte-for-byte lean KV-cache prefix sharing"
+        );
+        assert!(!prefix.contains("SEC-101"));
+    }
 
     let canonical_full = full_prefixes
         .first()
         .map(|(_, prefix)| *prefix)
         .ok_or("missing full prefix")?;
+    assert!(
+        canonical_full.starts_with(canonical_lean),
+        "full prefix must start with byte-identical lean prefix"
+    );
     for (name, prefix) in &full_prefixes {
         assert_eq!(
             prefix.as_bytes(),
@@ -1697,7 +1716,8 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
 
     // LeanOnly automatically gets Lean sections in sorted key order, never Full sections.
     assert!(lean.contains("## Workspace Resource Map"));
-    assert!(lean.contains("Unified Diff, Dependency Deltas, Code Graph, Git & Stack Lineage\n"));
+    assert!(lean.contains("Unified Diff, Dependency Deltas, Code Graph\n"));
+    assert!(!lean.contains("Git & Stack Lineage"));
     assert!(!lean.contains("Empty Section"));
     assert!(lean.contains("## Dependency Deltas\n| cargo | serde | 1.0 |"));
     assert!(lean.contains("## Code Graph\nLanguages loaded: rust"));
@@ -1707,6 +1727,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
 
     // Full lens shares byte-identical lean prefix, then Linked Context Documents, then Full sections.
     assert!(full.starts_with(lean));
+    assert!(full.contains("## Git & Stack Lineage"));
     assert!(full.contains("## Architecture Notes\nService owns port validation."));
     let dep_pos = full
         .find("## Dependency Deltas")
@@ -2053,163 +2074,6 @@ fn simplicity_and_busywork_lenses_clamp_severity_to_low_and_never_block_escalate
     assert!(brief_user.contains("Verification fallback:"));
     assert!(brief_user.contains("## Visible Findings (Unverified Fallback)"));
     Ok(())
-}
-
-fn assert_verifier_peer_ruled_out_and_kv_parity(recorded: &[ChatRequest]) -> TestResult {
-    assert_eq!(recorded.len(), 9);
-    assert_nested_kv_prefixes(recorded)?;
-
-    let intent_req = recorded
-        .iter()
-        .find(|r| {
-            r.messages
-                .get(1)
-                .is_some_and(|m| m.content.contains("Intent, Necessity & Scope"))
-        })
-        .ok_or("missing intent analyzer request")?;
-    let verifier_req = recorded
-        .iter()
-        .find(|r| {
-            r.messages
-                .get(1)
-                .is_some_and(|m| m.content.contains("### Skeptic Verifier Task"))
-        })
-        .ok_or("missing verifier request")?;
-
-    let full_sys = intent_req
-        .messages
-        .first()
-        .ok_or("missing intent system prompt")?
-        .content
-        .as_str();
-    let verifier_sys = verifier_req
-        .messages
-        .first()
-        .ok_or("missing verifier system prompt")?
-        .content
-        .as_str();
-    assert_eq!(
-        verifier_sys.as_bytes(),
-        full_sys.as_bytes(),
-        "verifier messages[0] must remain byte-identical to all 7 Full lenses"
-    );
-
-    let verifier_user = verifier_req
-        .messages
-        .get(1)
-        .ok_or("missing verifier user prompt")?
-        .content
-        .as_str();
-    assert!(verifier_user.contains(
-        "### Peer Analyzer Ruled-Out Notes (Leads to Cross-Check — Verify Directly on Disk Before Dismissing)"
-    ));
-    assert_eq!(
-        verifier_user
-            .matches("Confirmed unit test covers empty input returning 443.")
-            .count(),
-        1,
-        "duplicate overlapping peer ruled_out entry must be deduplicated"
-    );
-    assert!(!verifier_user.contains("src/unrelated.rs"));
-    assert!(!verifier_user.contains("Unrelated file path checked and dismissed."));
-    assert!(!verifier_user.contains("Unanchored dismissal should not enter"));
-    Ok(())
-}
-
-#[test]
-fn verifier_receives_overlapping_peer_ruled_out_and_keeps_full_kv_cache_parity() -> TestResult {
-    let fixture = build_verifier_fixture_repo("verifier-peer-ruled-out")?;
-    let finding_payload = StructuredAnalyzerResponse {
-        findings: vec![StructuredFinding {
-            kind: Some(PrSignalKind::Defect),
-            rule: "zero-port-fallback".to_owned(),
-            title: "Invalid port falls back to zero".to_owned(),
-            summary: "Malformed port strings silently bind port 0.".to_owned(),
-            severity: PrSeverity::High,
-            confidence_bps: 9_000,
-            anchor: Some(CodeAnchor::single_line("src/config.rs", 38)),
-            evidence: "raw.parse().unwrap_or(0)".to_owned(),
-            fixes: Vec::new(),
-        }],
-        ruled_out: Vec::new(),
-        notes: Vec::new(),
-    };
-    let peer_ruled_out_payload = StructuredAnalyzerResponse {
-        findings: Vec::new(),
-        ruled_out: vec![
-            StructuredRuledOut {
-                rule: "empty-input-guard".to_owned(),
-                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
-                reason: "Confirmed unit test covers empty input returning 443.".to_owned(),
-            },
-            StructuredRuledOut {
-                rule: "empty-input-guard".to_owned(),
-                anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
-                reason: "Confirmed unit test covers empty input returning 443.".to_owned(),
-            },
-            StructuredRuledOut {
-                rule: "unrelated-module".to_owned(),
-                anchor: Some(CodeAnchor::single_line("src/unrelated.rs", 12)),
-                reason: "Unrelated file path checked and dismissed.".to_owned(),
-            },
-            StructuredRuledOut {
-                rule: "unanchored-note".to_owned(),
-                anchor: None,
-                reason: "Unanchored dismissal should not enter overlapping file section."
-                    .to_owned(),
-            },
-        ],
-        notes: Vec::new(),
-    };
-
-    // 7 default Full lenses + 1 Verifier + 1 Brief = 9 LLM calls.
-    let verifier_json = r#"{"verdicts":[{"id":1,"decision":"keep"}]}"#;
-    let client = Arc::new(MockLlmClient::new(vec![
-        ok_response(encode_analyzer_response(&finding_payload)),
-        ok_response(encode_analyzer_response(&peer_ruled_out_payload)),
-        ok_response(empty_analyzer_json()),
-        ok_response(empty_analyzer_json()),
-        ok_response(empty_analyzer_json()),
-        ok_response(empty_analyzer_json()),
-        ok_response(empty_analyzer_json()),
-        ok_response(verifier_json),
-        ok_response("{\"summary\":\"One verified port fallback defect remains.\"}"),
-    ]));
-    let isolation = Arc::new(MockIsolation::new(Vec::new()));
-
-    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
-        .with_pack(GitPluginPack::new())?
-        .with_pack(DocsPluginPack::new())?
-        .with_pack(ReviewPluginPack::new(
-            Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
-            Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
-            "qwen4-35b-a3b",
-        ))?;
-
-    let docs = vec![LinkedDoc {
-        id: "SEC-101".to_owned(),
-        title: "Port Parser Spec".to_owned(),
-        source: "linear".to_owned(),
-        content: "Invalid ports must not silently fall back to port zero.".to_owned(),
-    }];
-    let trigger = build_pr_trigger(
-        fixture.repo.path(),
-        &fixture.base_sha,
-        &fixture.head_sha,
-        "Update port parser",
-        docs,
-    )?;
-    let dispatch = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
-    let report = dispatch.reviews.first().ok_or("missing review report")?;
-    assert_eq!(
-        report.analyze.verification,
-        VerificationStatus::Verified {
-            kept: 1,
-            dismissed: 0,
-        }
-    );
-
-    assert_verifier_peer_ruled_out_and_kv_parity(&client.recorded_requests())
 }
 
 #[test]

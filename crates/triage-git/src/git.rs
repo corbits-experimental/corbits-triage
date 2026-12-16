@@ -807,6 +807,31 @@ pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+/// Resolves `rev` to its canonical full branch ref (`refs/heads/...` or `refs/remotes/...`)
+/// if and only if `rev` names an actual local or remote-tracking branch.
+///
+/// Returns `None` for raw commit SHAs, relative revisions (`HEAD~1`, `main^`), tags, or `HEAD`.
+#[must_use]
+pub fn git_resolve_branch_ref(repo_root: &Path, rev: &str) -> Option<String> {
+    if validate_git_ref(rev).is_err() || rev == "HEAD" || rev.contains(['~', '^', '@']) {
+        return None;
+    }
+    let candidates: Vec<String> =
+        if rev.starts_with("refs/heads/") || rev.starts_with("refs/remotes/") {
+            vec![rev.to_owned()]
+        } else {
+            vec![format!("refs/heads/{rev}"), format!("refs/remotes/{rev}")]
+        };
+    candidates.into_iter().find(|full_ref| {
+        run_git_bounded(
+            repo_root,
+            &["show-ref", "--verify", "--quiet", full_ref],
+            GitRunOptions::strict(1024),
+        )
+        .is_ok()
+    })
+}
+
 /// Formats a 1-based line-numbered excerpt covering `anchor.start_line - radius` through
 /// `anchor.end_line + radius` from `content`.
 ///

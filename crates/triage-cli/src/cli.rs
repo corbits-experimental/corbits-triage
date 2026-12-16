@@ -173,6 +173,9 @@ pub struct ReviewConfig {
         value_parser = bool_flag_parser(OutputFormat::Json, OutputFormat::Markdown),
     )]
     pub output_format: OutputFormat,
+    /// Exit 0 even if one or more analyzer lenses fail during the review.
+    #[arg(long = "allow-partial")]
+    pub allow_partial: bool,
 }
 
 impl Default for ReviewConfig {
@@ -202,6 +205,7 @@ impl Default for ReviewConfig {
             wrap_up_turn: None,
             verifier_max_turns: None,
             output_format: OutputFormat::Markdown,
+            allow_partial: false,
         }
     }
 }
@@ -527,6 +531,10 @@ mod tests {
                     && cfg.wrap_up_turn == Some(95)
                     && cfg.verifier_max_turns == Some(40)
         ));
+        assert!(matches!(
+            parse_args(["review", "--allow-partial"])?,
+            CliCommand::Review(cfg) if cfg.allow_partial
+        ));
         Ok(())
     }
 
@@ -582,6 +590,10 @@ mod tests {
         assert!(matches!(
             empty,
             Err(CliError::Config(msg)) if msg.contains("at least one review lens must remain enabled")
+        ));
+        assert!(matches!(
+            parse_args(["review", "--allow-partial"])?,
+            CliCommand::Review(cfg) if cfg.allow_partial
         ));
         Ok(())
     }

@@ -328,6 +328,7 @@ fn engine_gather_emits_three_artifacts_and_enforces_audience() -> TestResult {
         BTreeSet::from([
             "triage.git/diff",
             "triage.git/changed-files",
+            "triage.git/change-clusters",
             "triage.git/flowchart",
             "triage.git/git.lineage",
         ])
@@ -501,7 +502,7 @@ impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
         ExecutionMode::PureCompute
     }
     fn context_scope(&self) -> ContextScope {
-        ContextScope::LeanOnly
+        ContextScope::Full
     }
     fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
         Ok(vec![LineageArtifact::key()?])
@@ -512,7 +513,13 @@ impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
         artifacts: ArtifactReader<'_>,
     ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
         let lineage = artifacts.get_required::<LineageArtifact>()?.payload;
-        let sections = artifacts.context_sections_for(Audience::Lean);
+        assert!(
+            artifacts
+                .context_sections_for(Audience::Lean)
+                .iter()
+                .all(|s| s.heading != "Git & Stack Lineage" && s.heading != "Change Clusters")
+        );
+        let sections = artifacts.context_sections_for(Audience::Full);
         let mut slot = self
             .captured
             .lock()
@@ -606,61 +613,71 @@ fn gather_lineage_via_engine(
 }
 
 #[test]
-fn stacked_pr_detects_foundation_commits_files_and_emits_lean_lineage_section() -> TestResult {
+fn stacked_pr_detects_named_branch_and_rejects_raw_sha_or_relative_refs() -> TestResult {
     let tmp = TempDir::new("plugin-git-stacked")?;
     let (parent_sha, child_sha) = setup_stacked_repo(tmp.path())?;
 
-    for (base, head) in [
-        ("feat/parent", "feat/child"),
-        (parent_sha.as_str(), child_sha.as_str()),
-    ] {
-        let (lineage, section) = gather_lineage_via_engine(tmp.path(), base, head)?;
-        assert!(lineage.is_stacked);
-        assert_eq!(lineage.default_branch.as_deref(), Some("main"));
-        assert_eq!(lineage.own_commit_count, 2);
-        assert_eq!(lineage.stack_commit_count, 2);
-        assert_eq!(lineage.stack_changed_file_count, 2);
-        assert_eq!(
-            lineage.stack_changed_files,
-            vec!["src/parent_contract.rs", "src/shared.rs"]
-        );
-        let own_subjects: Vec<&str> = lineage
-            .own_commits
-            .iter()
-            .map(|c| c.subject.as_str())
-            .collect();
-        assert_eq!(
-            own_subjects,
-            vec!["fix: child return value", "feat: wire child feature"]
-        );
-        let stack_subjects: Vec<&str> = lineage
-            .stack_commits
-            .iter()
-            .map(|c| c.subject.as_str())
-            .collect();
-        assert_eq!(
-            stack_subjects,
-            vec!["feat: add shared version", "feat: add parent contract"]
-        );
+    let (lineage, section) = gather_lineage_via_engine(tmp.path(), "feat/parent", "feat/child")?;
+    assert!(lineage.is_stacked);
+    assert_eq!(lineage.default_branch.as_deref(), Some("main"));
+    assert_eq!(lineage.own_commit_count, 2);
+    assert_eq!(lineage.stack_commit_count, 2);
+    assert_eq!(lineage.stack_changed_file_count, 2);
+    assert_eq!(
+        lineage.stack_changed_files,
+        vec!["src/parent_contract.rs", "src/shared.rs"]
+    );
+    let own_subjects: Vec<&str> = lineage
+        .own_commits
+        .iter()
+        .map(|c| c.subject.as_str())
+        .collect();
+    assert_eq!(
+        own_subjects,
+        vec!["fix: child return value", "feat: wire child feature"]
+    );
+    let stack_subjects: Vec<&str> = lineage
+        .stack_commits
+        .iter()
+        .map(|c| c.subject.as_str())
+        .collect();
+    assert_eq!(
+        stack_subjects,
+        vec!["feat: add shared version", "feat: add parent contract"]
+    );
 
-        assert!(section.body.contains("Judge this PR only on"));
-        assert!(section.body.contains("(2 commits)"));
-        assert!(section.body.contains(
-            "The 2 foundation commits and files below belong to parent PRs in the stack"
-        ));
-        assert!(
-            section
-                .body
-                .contains("never report foundation changes as this PR's bugs")
-        );
-        assert!(section.body.contains("feat: wire child feature"));
-        assert!(section.body.contains("feat: add parent contract"));
-        assert!(
-            section
-                .body
-                .contains("Foundation files (2): src/parent_contract.rs, src/shared.rs")
-        );
-    }
+    assert!(section.body.contains("Judge this PR only on"));
+    assert!(section.body.contains("(2 commits)"));
+    assert!(
+        section
+            .body
+            .contains("The 2 foundation commits and files below belong to parent PRs in the stack")
+    );
+    assert!(
+        section
+            .body
+            .contains("never report foundation changes as this PR's bugs")
+    );
+    assert!(section.body.contains("feat: wire child feature"));
+    assert!(section.body.contains("feat: add parent contract"));
+    assert!(
+        section
+            .body
+            .contains("Foundation files (2): src/parent_contract.rs, src/shared.rs")
+    );
+
+    // Raw commit SHA base_ref and HEAD~1 relative base_ref must NOT trigger false stacked detection.
+    let (sha_lineage, sha_section) =
+        gather_lineage_via_engine(tmp.path(), parent_sha.as_str(), child_sha.as_str())?;
+    assert!(!sha_lineage.is_stacked);
+    assert_eq!(sha_lineage.stack_commit_count, 0);
+    assert!(!sha_section.body.contains("parent PRs in the stack"));
+
+    run_git(tmp.path(), &["checkout", "-q", "feat/child"])?;
+    let (rel_lineage, rel_section) = gather_lineage_via_engine(tmp.path(), "HEAD~1", "HEAD")?;
+    assert!(!rel_lineage.is_stacked);
+    assert_eq!(rel_lineage.stack_commit_count, 0);
+    assert!(!rel_section.body.contains("parent PRs in the stack"));
 
     Ok(())
 }
@@ -713,7 +730,7 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
         ExecutionMode::PureCompute
     }
     fn context_scope(&self) -> ContextScope {
-        ContextScope::LeanOnly
+        ContextScope::Full
     }
     fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
         Ok(vec![DiffArtifact::key()?, ChangedFilesArtifact::key()?])
@@ -725,7 +742,13 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
     ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
         let diff = artifacts.get_required::<DiffArtifact>()?.payload;
         let changed = artifacts.get_required::<ChangedFilesArtifact>()?.payload;
-        let sections = artifacts.context_sections_for(Audience::Lean);
+        assert!(
+            artifacts
+                .context_sections_for(Audience::Lean)
+                .iter()
+                .all(|s| s.heading != "Change Clusters" && s.heading != "Git & Stack Lineage")
+        );
+        let sections = artifacts.context_sections_for(Audience::Full);
         let mut slot = self
             .captured
             .lock()
@@ -819,28 +842,10 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
     let multi_sha = git_rev_parse(repo, "HEAD")?;
 
     let (_, _, sections) = gather_snapshot_via_engine(repo, &base_sha, &multi_sha)?;
-    let clusters = sections
-        .iter()
-        .find(|s| s.heading == "Change Clusters")
-        .ok_or("expected Change Clusters section on multi-subsystem diff")?;
-    let lines: Vec<&str> = clusters.body.lines().collect();
-    assert_eq!(lines.len(), 3);
-    assert_eq!(
-        lines.first().copied(),
-        Some(
-            "- **packages/api** (2 files, +10/-0): `packages/api/src/routes.ts` (+8/-0), `packages/api/src/types.ts` (+2/-0)"
-        )
-    );
-    assert_eq!(
-        lines.get(1).copied(),
-        Some("- **crates/core** (1 file, +4/-0): `crates/core/src/lib.rs` (+4/-0)")
-    );
-    assert_eq!(
-        lines.get(2).copied(),
-        Some("- **migrations** (1 file, +1/-0): `migrations/001.sql` (+1/-0)")
-    );
+    // Small/medium diffs (<= 15 files) do not duplicate the changed-files list with Change Clusters.
+    assert!(sections.iter().all(|s| s.heading != "Change Clusters"));
 
-    // Single-cluster diff with 15 files triggers >= 6 threshold and caps list at 12 with `+3 more`.
+    // 15 files stays below the > 15 threshold; 16 files triggers Change Clusters with `+4 more` cap.
     run_git(repo, &["checkout", "-q", "-b", "single-large", &base_sha])?;
     fs::create_dir_all(repo.join("crates/big/src"))?;
     for idx in 0..15_usize {
@@ -849,30 +854,41 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
     }
     run_git(repo, &["add", "-A"])?;
     run_git(repo, &["commit", "-q", "-m", "15 files in one cluster"])?;
+    let fifteen_sha = git_rev_parse(repo, "HEAD")?;
+    let (_, _, fifteen_sections) = gather_snapshot_via_engine(repo, &base_sha, &fifteen_sha)?;
+    assert!(
+        fifteen_sections
+            .iter()
+            .all(|s| s.heading != "Change Clusters")
+    );
+
+    fs::write(repo.join("crates/big/src/f15.rs"), "line\n".repeat(16))?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "16th file triggers clusters"])?;
     let large_sha = git_rev_parse(repo, "HEAD")?;
 
     let (_, _, large_sections) = gather_snapshot_via_engine(repo, &base_sha, &large_sha)?;
     let large_clusters = large_sections
         .iter()
         .find(|s| s.heading == "Change Clusters")
-        .ok_or("expected Change Clusters section for 15-file single cluster")?;
+        .ok_or("expected Change Clusters section for 16-file diff")?;
     assert!(
         large_clusters
             .body
-            .contains("**crates/big** (15 files, +120/-0)")
+            .contains("**crates/big** (16 files, +136/-0)")
     );
     assert!(
         large_clusters
             .body
-            .contains("`crates/big/src/f14.rs` (+15/-0)")
+            .contains("`crates/big/src/f15.rs` (+16/-0)")
     );
     assert!(
         large_clusters
             .body
-            .contains("`crates/big/src/f03.rs` (+4/-0)")
+            .contains("`crates/big/src/f04.rs` (+5/-0)")
     );
-    assert!(!large_clusters.body.contains("f02.rs"));
-    assert!(large_clusters.body.ends_with(", +3 more\n"));
+    assert!(!large_clusters.body.contains("f03.rs"));
+    assert!(large_clusters.body.ends_with(", +4 more\n"));
 
     // >24 distinct clusters are capped at 24 with an explicit overflow note.
     run_git(repo, &["checkout", "-q", "-b", "many-clusters", &base_sha])?;

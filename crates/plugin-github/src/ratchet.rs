@@ -65,12 +65,17 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
             };
         }
 
-        let verdict_flags = policy.ext.blocking_policy.summarize_verdict(
-            brief
-                .findings
-                .iter()
-                .map(|bf| (bf.effective_mode, bf.finding.ext.severity)),
-        );
+        let verdict_flags =
+            policy
+                .ext
+                .blocking_policy
+                .summarize_verdict(brief.findings.iter().map(|bf| {
+                    (
+                        bf.effective_mode,
+                        bf.finding.ext.severity,
+                        bf.finding.ext.kind,
+                    )
+                }));
         if brief.failed_analyzers.is_empty() && !input.failed_analyzers.is_empty() {
             brief.failed_analyzers.clone_from(&input.failed_analyzers);
         }
