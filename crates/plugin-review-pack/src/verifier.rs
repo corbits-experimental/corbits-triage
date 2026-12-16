@@ -41,19 +41,19 @@ pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 const MAX_PEER_RULED_OUT_ENTRIES: usize = 12;
 const MAX_PEER_RULED_OUT_REASON_CHARS: usize = 320;
 
-const VERIFIER_KINDS_GUIDE: &str = "\
-Evaluate each finding according to its `kind`:
-- `intent_drift`: verify against the pull request description, linked specs, and actual diff or workspace files (does not require a runtime crash).
-- `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
-- `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
-- `defect`: verify against a reachable execution path and concrete failure mode on disk.";
+const VERIFIER_DISMISSAL_CRITERIA: &str = "\
+Dismiss a finding when concrete evidence:
+- disproves the claim via surrounding guards, types, schemas, control flow, diff history, linked specs, or runtime output;
+- proves the code path is unreachable, the trigger is impossible, or the claim is speculative noise;
+- shows it duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines across lenses or kinds (keep the single strongest copy with the highest severity and most precise anchor and evidence, and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\"); or
+- shows it is a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate or a minor style nitpick whose fix adds more complexity than real-world risk.";
 
-const VERIFIER_DISMISSAL_GATES: &str = "\
-Dismiss a finding ONLY when one of these four gates is proved:
-1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
-2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
-3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
-4. It duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines, even across different lenses or kinds (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
+const VERIFIER_KEEP_BAR: &str = "\
+Keep a finding ONLY when concrete code, runtime, diff, or linked-spec evidence proves a real issue whose real-world impact justifies the fix complexity, evaluated by `kind`:
+- `defect`: a reachable execution path with a concrete, realistic failure mode on disk.
+- `intent_drift`: a concrete contradiction against stated pull request claims, linked specs, or explicit invariants (does not require a runtime crash).
+- `product_risk`: a real user-facing, default, migration, boundary, or operational hazard verified on disk (does not require a runtime crash).
+- `churn_bloat`: concrete dead code, repository duplication, test-only hooks, unrequested scaffolding, or maintenance drag verified on disk (does not require a runtime crash).";
 
 const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
@@ -69,12 +69,12 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
         ""
     };
     let test_hint = if with_shell {
-        "inspect sibling test files (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`) via `shell` (tests may be omitted on large diffs)"
+        "inspect sibling test files via `shell` (tests may be omitted on large diffs)"
     } else {
-        "check sibling test files (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`) in the diff or context"
+        "check sibling test files in the diff or context"
     };
     let shell_guidance = if with_shell {
-        " When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output."
+        "When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output.\n"
     } else {
         ""
     };
@@ -88,7 +88,8 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
         "### Skeptic Verifier Task\n\
          You are now acting as the Triage Skeptic Verifier.\n\
          Verify every candidate finding below against {sources}.\n\
-         {VERIFIER_KINDS_GUIDE}\n\
+         {VERIFIER_KEEP_BAR}\n\
+         {VERIFIER_DISMISSAL_CRITERIA}\n\
          Apply these six verification rules:\n\
          - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
          - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
@@ -96,8 +97,7 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
          - Sibling test check (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`): before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
          - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
          - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
-         Keep every evidenced finding by default.{shell_guidance}\n\
-         {VERIFIER_DISMISSAL_GATES}\n\
+         {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
     )
