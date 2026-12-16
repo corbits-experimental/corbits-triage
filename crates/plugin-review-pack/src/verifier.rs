@@ -186,9 +186,11 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
          You are acting as the Triage Skeptic Verifier.\n\
          Verify every candidate finding below against {sources}.\n\
          Keep a finding when concrete code, diff, spec, or runtime evidence proves a realistic defect, intent drift, or product risk whose real-world impact justifies the fix complexity (`intent_drift` and `product_risk` findings do not require a runtime crash when verified against code, diff, or specs).\n\
+         Keep verified defects on lines the pull request adds, rewrites, refactors, moves, or newly relies on, even if a similar bug also existed before; dismiss as pre-existing only when the buggy code is completely untouched and unrelated to the pull request's changes.\n\
+         Never dismiss concrete SSRF, XSS, nil or null dereferences, auth or permission gaps, or leaked or orphaned state solely because an admin configures the input, a background job might eventually clean it up, or current callers happen not to pass nil yet.\n\
          Dismiss a finding ONLY when:\n\
-         1. Concrete evidence disproves the claim or proves the path unreachable (check removed `-` diff lines if a finding specifically claims a regression on unchanged pre-existing code, not moved or refactored code).\n\
-         2. It duplicates the exact same root defect as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", and never collapse distinct files or distinct bugs).\n\
+         1. Concrete evidence disproves the claim or proves the path unreachable, or the buggy code is completely untouched and unrelated to the pull request's changes.\n\
+         2. It reports the exact same root cause in the same file or symbol as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", never collapse distinct broken files into one coarse summary finding, and keep distinct root-cause mechanisms separate).\n\
          3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
          Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
          Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
@@ -210,7 +212,7 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
         String::new()
     } else {
         let mut s = String::from(
-            "Already kept higher-priority findings (read-only; dismiss any `churn_bloat` candidate that overlaps one of these with reason \"Overlaps kept core finding: <title>\"):\n",
+            "Already kept Pass A findings (read-only; dismiss a `churn_bloat` candidate only when it duplicates the exact same defect already kept below, using reason \"Overlaps kept core finding: <title>\", and keep distinct high-risk churn or maintenance drag even when it touches the same file):\n",
         );
         for item in kept_pass_a {
             let _ = writeln!(s, "- {item}");
@@ -221,9 +223,9 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
     format!(
         "### Skeptic Verifier Task (Churn & Bloat Pass)\n\
          You are acting as the Triage Skeptic Verifier reviewing `churn_bloat` candidates.\n\
-         Verify each candidate on disk against {sources} and keep only material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding).\n\
+         Verify each candidate on disk against {sources} and keep material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding), including distinct high-risk churn or maintenance drag that touches the same file as a kept Pass A defect.\n\
          {kept_block}\
-         Dismiss any candidate that is disproved on disk, overlaps a kept core finding listed above (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
+         Dismiss a candidate when it is disproved on disk, duplicates the exact same defect already kept in Pass A (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
@@ -953,5 +955,41 @@ mod tests {
             Some(VerifierDecision::Keep)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn pass_a_instructions_encode_modified_code_no_soft_dismissal_and_distinct_file_dedup() {
+        let with_shell = build_pass_a_instructions(true);
+        let without_shell = build_pass_a_instructions(false);
+
+        for prompt in [&with_shell, &without_shell] {
+            assert!(prompt.contains(VERIFIER_OUTPUT_SCHEMA));
+            assert!(prompt.contains("pre-existing"));
+            assert!(prompt.contains("untouched"));
+            assert!(prompt.contains("SSRF"));
+            assert!(prompt.contains("Duplicate of #<kept-id>"));
+            assert!(prompt.contains("distinct broken files"));
+        }
+        assert!(with_shell.contains("via `shell`"));
+        assert!(!without_shell.contains("via `shell`"));
+    }
+
+    #[test]
+    fn pass_b_instructions_keep_same_file_churn_and_render_pass_a_list_when_present() {
+        let empty_kept = build_pass_b_instructions(false, &[]);
+        assert!(empty_kept.contains(VERIFIER_OUTPUT_SCHEMA));
+        assert!(!empty_kept.contains("Already kept Pass A findings"));
+        assert!(empty_kept.contains("exact same defect"));
+        assert!(empty_kept.contains("same file"));
+
+        let with_kept = build_pass_b_instructions(
+            true,
+            &["[high] src/auth.rs:42 Missing token expiry check".to_owned()],
+        );
+        assert!(with_kept.contains("Already kept Pass A findings"));
+        assert!(with_kept.contains("- [high] src/auth.rs:42 Missing token expiry check"));
+        assert!(with_kept.contains("Overlaps kept core finding: <title>"));
+        assert!(with_kept.contains("exact same defect"));
+        assert!(with_kept.contains("via `shell`"));
     }
 }
