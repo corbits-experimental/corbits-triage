@@ -9,6 +9,7 @@ use triage_git::artifacts::{ChangedFilesArtifact, DocsBundleArtifact};
 use triage_git::domain::{PrOutcome, PrSignalKind};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
+use triage_llm::json::is_empty_sse_stream_error;
 use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
@@ -108,16 +109,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             })
             .collect();
 
-        brief_findings.sort_by(|a, b| {
-            (b.effective_mode == RuleMode::Block)
-                .cmp(&(a.effective_mode == RuleMode::Block))
-                .then_with(|| a.finding.ext.kind.cmp(&b.finding.ext.kind))
-                .then_with(|| b.weight_bps.cmp(&a.weight_bps))
-                .then_with(|| b.finding.ext.severity.cmp(&a.finding.ext.severity))
-                .then_with(|| b.finding.confidence_bps.cmp(&a.finding.confidence_bps))
-                .then_with(|| a.finding.rule_id.cmp(&b.finding.rule_id))
-                .then_with(|| a.finding.fingerprint.cmp(&b.finding.fingerprint))
-        });
+        sort_brief_findings(&mut brief_findings);
 
         let (mut has_actionable, mut blocking) = (false, false);
         for bf in &brief_findings {
@@ -150,18 +142,24 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
                 &default_outcome,
             )),
         ];
-        let response = self
-            .client
-            .complete(&ChatRequest {
-                model: self.model.clone(),
-                messages: messages.clone(),
-                temperature_milli: self.temperature_milli,
-                max_output_tokens: self.max_output_tokens,
-                json_mode: true,
-                enable_shell_tool: false,
-                reasoning_effort: self.reasoning_effort,
-            })
-            .map_err(|err| StageError::execution("brief", format!("brief LLM failed: {err}")))?;
+        let raw_content = match self.client.complete(&ChatRequest {
+            model: self.model.clone(),
+            messages: messages.clone(),
+            temperature_milli: self.temperature_milli,
+            max_output_tokens: self.max_output_tokens,
+            json_mode: true,
+            enable_shell_tool: false,
+            reasoning_effort: self.reasoning_effort,
+        }) {
+            Ok(resp) => resp.content,
+            Err(err) if is_empty_sse_stream_error(&err) => String::new(),
+            Err(err) => {
+                return Err(StageError::execution(
+                    "brief",
+                    format!("brief LLM failed: {err}"),
+                ));
+            }
+        };
 
         let mut repair_cfg = AgentLoopConfig::new(self.model.clone());
         repair_cfg.temperature_milli = self.temperature_milli;
@@ -171,7 +169,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
         let (decoded, _) = decode_or_repair_json(
             self.client.as_ref(),
             &messages,
-            &response.content,
+            &raw_content,
             &repair_cfg,
             BRIEF_SCHEMA_HINT,
             decode_brief_response,
@@ -191,6 +189,19 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             renderable_keys,
         })
     }
+}
+
+fn sort_brief_findings(brief_findings: &mut [BriefFinding<CodePrDomain>]) {
+    brief_findings.sort_by(|a, b| {
+        (b.effective_mode == RuleMode::Block)
+            .cmp(&(a.effective_mode == RuleMode::Block))
+            .then_with(|| b.finding.ext.severity.cmp(&a.finding.ext.severity))
+            .then_with(|| a.finding.ext.kind.cmp(&b.finding.ext.kind))
+            .then_with(|| b.weight_bps.cmp(&a.weight_bps))
+            .then_with(|| b.finding.confidence_bps.cmp(&a.finding.confidence_bps))
+            .then_with(|| a.finding.rule_id.cmp(&b.finding.rule_id))
+            .then_with(|| a.finding.fingerprint.cmp(&b.finding.fingerprint))
+    });
 }
 
 fn build_brief_prompt(
@@ -464,6 +475,122 @@ mod tests {
         assert!(idx_intent < idx_product);
         assert!(idx_product < idx_churn);
         assert!(idx_churn < idx_defect);
+        Ok(())
+    }
+
+    fn make_raw_finding(
+        rule: &str,
+        kind: PrSignalKind,
+        severity: triage_git::domain::PrSeverity,
+    ) -> Result<triage_proto::domain::Finding<CodePrDomain>, Box<dyn std::error::Error>> {
+        let rule_id = triage_proto::keys::RuleId::parse(rule)?;
+        Ok(triage_proto::domain::Finding {
+            fingerprint: triage_proto::keys::Fingerprint::derive(&rule_id, "src/lib.rs", rule),
+            rule_id,
+            title: rule.to_owned(),
+            summary: "detail".to_owned(),
+            anchor: None,
+            confidence_bps: 9_000,
+            ext: triage_git::domain::PrFindingExt {
+                kind,
+                severity,
+                evidence: String::new(),
+                fixes: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn brief_sorts_high_severity_before_low_churn_and_recovers_empty_sse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::PathBuf;
+
+        use triage_git::domain::{PrReviewContext, PrSeverity};
+        use triage_llm::client::{ChatResponse, MockLlmClient, TokenUsage};
+        use triage_llm::error::LlmError;
+        use triage_proto::artifact::TypedBlobStore;
+        use triage_proto::domain::{GateMode, Policy};
+        use triage_proto::keys::{RevisionKey, RunId, SubjectKey};
+        use triage_proto::stages::{ReviewPlan, RunMeta};
+
+        let input = BriefStageInput {
+            findings: vec![
+                make_raw_finding(
+                    "triage.review.busywork/nit",
+                    PrSignalKind::ChurnBloat,
+                    PrSeverity::Low,
+                )?,
+                make_raw_finding(
+                    "triage.review.logic/crash",
+                    PrSignalKind::Defect,
+                    PrSeverity::Critical,
+                )?,
+                make_raw_finding(
+                    "triage.review.logic/race",
+                    PrSignalKind::Defect,
+                    PrSeverity::High,
+                )?,
+                make_raw_finding(
+                    "triage.review.intent/drift",
+                    PrSignalKind::IntentDrift,
+                    PrSeverity::High,
+                )?,
+            ],
+            ruled_out: Vec::new(),
+            verification: VerificationStatus::Verified {
+                kept: 4,
+                dismissed: 0,
+            },
+        };
+        let plan = ReviewPlan {
+            run_id: RunId::parse("run-brief-sev")?,
+            subject: SubjectKey::parse("github:acme/repo#9")?,
+            revision: RevisionKey::parse("deadbeef")?,
+            review: PrReviewContext {
+                repo_root: PathBuf::from("."),
+                base_ref: "main".to_owned(),
+                head_ref: "HEAD".to_owned(),
+                pr_title: "Fix".to_owned(),
+                pr_body: String::new(),
+                linked_docs: Vec::new(),
+                changed_paths_override: None,
+                review_round: 1,
+            },
+        };
+        let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+        let ctx = ReadOnlyContext::new(
+            RunMeta::from_plan(plan, policy.snapshot()),
+            TypedBlobStore::new(),
+        );
+        let client = Arc::new(MockLlmClient::from_results(vec![
+            Err(LlmError::json_parse(
+                0,
+                "SSE stream completed without content or tool_calls",
+            )),
+            Ok(ChatResponse {
+                content: "{\"summary\":\"Recovered after empty SSE.\",\"open_questions\":[]}"
+                    .to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            }),
+        ]));
+        let synth = LlmBriefSynthesizer::new(client, "qwen3-coder");
+        let brief = synth.synthesize(&input, &ctx)?;
+        assert_eq!(brief.summary, "Recovered after empty SSE.");
+        let ordered_rules: Vec<&str> = brief
+            .findings
+            .iter()
+            .map(|bf| bf.finding.rule_id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_rules,
+            vec![
+                "triage.review.logic/crash",
+                "triage.review.intent/drift",
+                "triage.review.logic/race",
+                "triage.review.busywork/nit",
+            ]
+        );
         Ok(())
     }
 }

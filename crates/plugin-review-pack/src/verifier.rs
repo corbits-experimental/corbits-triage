@@ -13,9 +13,12 @@ use triage_git::domain::CodeAnchor;
 #[cfg(feature = "native")]
 use triage_git::extract_line_window;
 #[cfg(feature = "native")]
-use triage_git::git::{DEFAULT_MAX_OUTPUT_BYTES, git_show_bounded, read_line_window_bounded};
+use triage_git::git::{
+    DEFAULT_MAX_OUTPUT_BYTES, git_resolve_diff_base, git_show_bounded, read_line_window_bounded,
+};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
+use triage_llm::json::is_empty_sse_stream_error;
 use triage_proto::artifact::ContextScope;
 use triage_proto::builtin::verifier::{
     FindingVerdict, VerifierBackend, VerifierDecision, VerifierError,
@@ -66,9 +69,9 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
         ""
     };
     let test_hint = if with_shell {
-        "inspect sibling `*.test.*` files via `shell` (tests may be omitted on large diffs)"
+        "inspect sibling test files (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`) via `shell` (tests may be omitted on large diffs)"
     } else {
-        "check sibling `*.test.*` files in the diff or context"
+        "check sibling test files (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`) in the diff or context"
     };
     let shell_guidance = if with_shell {
         " When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output."
@@ -90,7 +93,7 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
          - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
          - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
          - Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.\n\
-         - Sibling `*.test.*` check: before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
+         - Sibling test check (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`): before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
          - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
          - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
          Keep every evidenced finding by default.{shell_guidance}\n\
@@ -201,6 +204,7 @@ fn unique_candidates(findings: &[Finding<CodePrDomain>]) -> Vec<(usize, &Finding
 fn read_verifier_excerpt(
     repo_root: &Path,
     head_ref: Option<&str>,
+    base_ref: Option<&str>,
     anchor: &CodeAnchor,
     radius: u32,
     max_file_bytes: usize,
@@ -210,11 +214,23 @@ fn read_verifier_excerpt(
         start_line: anchor.start_line,
         end_line: anchor.end_line,
     };
-    // Read git object at head_ref without falling back to disk so historical reviews never leak stale working-tree lines.
+    // Read git object at head_ref (falling back to base_ref for deleted files) without falling back to disk so historical reviews never leak stale working-tree lines.
     if let Some(rev) = head_ref.map(str::trim).filter(|rev| !rev.is_empty()) {
-        return git_show_bounded(repo_root, rev, &normalized_anchor.path, max_file_bytes)
-            .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius))
-            .map_err(|err| err.to_string());
+        let primary = git_show_bounded(repo_root, rev, &normalized_anchor.path, max_file_bytes)
+            .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius));
+        if primary.is_ok() {
+            return primary.map_err(|err| err.to_string());
+        }
+        if let Some(base) = base_ref
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b != rev)
+            && let Ok(excerpt) =
+                git_show_bounded(repo_root, base, &normalized_anchor.path, max_file_bytes)
+                    .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius))
+        {
+            return Ok(excerpt);
+        }
+        return primary.map_err(|err| err.to_string());
     }
     read_line_window_bounded(repo_root, &normalized_anchor, radius, max_file_bytes)
         .map_err(|err| err.to_string())
@@ -224,6 +240,7 @@ fn read_verifier_excerpt(
 fn read_verifier_excerpt(
     _repo_root: &Path,
     _head_ref: Option<&str>,
+    _base_ref: Option<&str>,
     _anchor: &CodeAnchor,
     _radius: u32,
     _max_file_bytes: usize,
@@ -241,7 +258,15 @@ pub fn build_verifier_evidence_pack(
     max_file_bytes: usize,
 ) -> String {
     let candidates = unique_candidates(findings);
-    render_verifier_evidence_pack(repo_root, None, &candidates, &[], radius, max_file_bytes)
+    render_verifier_evidence_pack(
+        repo_root,
+        None,
+        None,
+        &candidates,
+        &[],
+        radius,
+        max_file_bytes,
+    )
 }
 
 fn truncate_peer_reason(text: &str, max_chars: usize) -> String {
@@ -331,6 +356,7 @@ fn append_peer_ruled_out_section(
 fn render_verifier_evidence_pack(
     repo_root: &Path,
     head_ref: Option<&str>,
+    base_ref: Option<&str>,
     candidates: &[(usize, &Finding<CodePrDomain>)],
     ruled_out: &[RuledOut<CodePrDomain>],
     radius: u32,
@@ -360,7 +386,14 @@ fn render_verifier_evidence_pack(
                     "- anchor: {}:{}..={}",
                     anchor.path, anchor.start_line, anchor.end_line
                 );
-                match read_verifier_excerpt(repo_root, head_ref, anchor, radius, max_file_bytes) {
+                match read_verifier_excerpt(
+                    repo_root,
+                    head_ref,
+                    base_ref,
+                    anchor,
+                    radius,
+                    max_file_bytes,
+                ) {
                     Ok(excerpt) => {
                         let fence = markdown_code_fence(&excerpt);
                         let nl = if excerpt.ends_with('\n') { "" } else { "\n" };
@@ -397,9 +430,18 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         } else {
             self.system_base.clone()
         };
+        #[cfg(feature = "native")]
+        let resolved_base = git_resolve_diff_base(
+            &ctx.review().repo_root,
+            &ctx.review().base_ref,
+            &ctx.review().head_ref,
+        );
+        #[cfg(not(feature = "native"))]
+        let resolved_base = ctx.review().base_ref.clone();
         let evidence_pack = render_verifier_evidence_pack(
             &ctx.review().repo_root,
             Some(ctx.review().head_ref.as_str()),
+            Some(resolved_base.as_str()),
             &candidates,
             ruled_out,
             self.excerpt_radius,
@@ -422,19 +464,24 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
                 ChatMessage::system(system_prompt),
                 ChatMessage::user(user_prompt),
             ];
-            let resp = self
-                .client
-                .complete(&ChatRequest {
-                    model: self.agent_config.model.clone(),
-                    messages: messages.clone(),
-                    temperature_milli: self.agent_config.temperature_milli,
-                    max_output_tokens: self.agent_config.max_output_tokens,
-                    json_mode: true,
-                    enable_shell_tool: false,
-                    reasoning_effort: self.agent_config.reasoning_effort,
-                })
-                .map_err(|err| VerifierError::new(format!("verifier LLM request failed: {err}")))?;
-            (messages, resp.content)
+            let content = match self.client.complete(&ChatRequest {
+                model: self.agent_config.model.clone(),
+                messages: messages.clone(),
+                temperature_milli: self.agent_config.temperature_milli,
+                max_output_tokens: self.agent_config.max_output_tokens,
+                json_mode: true,
+                enable_shell_tool: false,
+                reasoning_effort: self.agent_config.reasoning_effort,
+            }) {
+                Ok(resp) => resp.content,
+                Err(err) if is_empty_sse_stream_error(&err) => String::new(),
+                Err(err) => {
+                    return Err(VerifierError::new(format!(
+                        "verifier LLM request failed: {err}"
+                    )));
+                }
+            };
+            (messages, content)
         };
 
         let schema_hint = format!(
@@ -594,6 +641,25 @@ mod tests {
 
     use super::*;
 
+    fn run_test_git(root: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
     #[test]
     fn read_verifier_excerpt_errors_instead_of_reading_working_tree_when_missing_at_head_ref()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -606,47 +672,52 @@ mod tests {
         ));
         fs::create_dir_all(root.join("src"))?;
 
-        let run_git = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
-            let out = Command::new("git")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .output()?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git {:?} failed: {}",
-                    args,
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .into());
-            }
-            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-        };
-
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            run_git(&["init"])?;
-            run_git(&["config", "user.name", "Triage Test"])?;
-            run_git(&["config", "user.email", "triage@example.com"])?;
+            run_test_git(&root, &["init"])?;
+            run_test_git(&root, &["config", "user.name", "Triage Test"])?;
+            run_test_git(&root, &["config", "user.email", "triage@example.com"])?;
             fs::write(root.join("src/tracked.rs"), "pub fn tracked() {}\n")?;
-            run_git(&["add", "-A"])?;
-            run_git(&["commit", "-m", "initial"])?;
-            let head_sha = run_git(&["rev-parse", "HEAD"])?;
+            fs::write(root.join("src/deleted.rs"), "pub fn removed_fn() {}\n")?;
+            run_test_git(&root, &["add", "-A"])?;
+            run_test_git(&root, &["commit", "-m", "initial"])?;
+            let base_sha = run_test_git(&root, &["rev-parse", "HEAD"])?;
 
-            // Exists on disk in working tree, but NOT in the committed head_ref tree.
+            fs::remove_file(root.join("src/deleted.rs"))?;
+            run_test_git(&root, &["add", "-A"])?;
+            run_test_git(&root, &["commit", "-m", "delete file"])?;
+            let head_sha = run_test_git(&root, &["rev-parse", "HEAD"])?;
+
+            // Deleted file absent at head_ref falls back cleanly to base_ref.
+            let deleted_anchor = CodeAnchor::single_line("src/deleted.rs", 1);
+            let deleted_excerpt = read_verifier_excerpt(
+                &root,
+                Some(&head_sha),
+                Some(&base_sha),
+                &deleted_anchor,
+                5,
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )?;
+            assert_eq!(deleted_excerpt, "1: pub fn removed_fn() {}");
+
+            // Exists on disk in working tree, but NOT in committed head_ref or base_ref.
             fs::write(root.join("src/untracked.rs"), "pub fn stale_disk() {}\n")?;
             let anchor = CodeAnchor::single_line("src/untracked.rs", 1);
 
-            let with_head_ref =
-                read_verifier_excerpt(&root, Some(&head_sha), &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES);
+            let with_head_ref = read_verifier_excerpt(
+                &root,
+                Some(&head_sha),
+                Some(&base_sha),
+                &anchor,
+                5,
+                DEFAULT_MAX_OUTPUT_BYTES,
+            );
             assert!(
                 with_head_ref.is_err(),
-                "expected error when file is absent at head_ref, got {with_head_ref:?}"
+                "expected error when file is absent at head_ref and base_ref, got {with_head_ref:?}"
             );
 
             let without_head_ref =
-                read_verifier_excerpt(&root, None, &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES)?;
+                read_verifier_excerpt(&root, None, None, &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES)?;
             assert_eq!(without_head_ref, "1: pub fn stale_disk() {}");
 
             // Leading whitespace and repeated `./` normalize cleanly while absolute and `..` paths fail closed.
@@ -654,6 +725,7 @@ mod tests {
             let tracked_excerpt = read_verifier_excerpt(
                 &root,
                 Some(&head_sha),
+                Some(&base_sha),
                 &dot_slash,
                 5,
                 DEFAULT_MAX_OUTPUT_BYTES,
@@ -666,6 +738,7 @@ mod tests {
                     read_verifier_excerpt(
                         &root,
                         Some(&head_sha),
+                        Some(&base_sha),
                         &bad,
                         5,
                         DEFAULT_MAX_OUTPUT_BYTES
@@ -674,7 +747,8 @@ mod tests {
                     "unsafe path '{unsafe_path}' must be rejected at head_ref"
                 );
                 assert!(
-                    read_verifier_excerpt(&root, None, &bad, 5, DEFAULT_MAX_OUTPUT_BYTES).is_err(),
+                    read_verifier_excerpt(&root, None, None, &bad, 5, DEFAULT_MAX_OUTPUT_BYTES)
+                        .is_err(),
                     "unsafe path '{unsafe_path}' must be rejected on working tree"
                 );
             }
@@ -825,6 +899,75 @@ mod tests {
                 "- foo/bar.ts:10..=10 (triage.review.contracts/earlier-guard): Earlier guard at line 10 prevents race"
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn toolless_verifier_recovers_from_empty_reasoning_only_sse_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::PathBuf;
+
+        use triage_git::domain::{PrFindingExt, PrReviewContext, PrSeverity, PrSignalKind};
+        use triage_llm::client::{ChatResponse, MockLlmClient, TokenUsage};
+        use triage_llm::error::LlmError;
+        use triage_proto::artifact::TypedBlobStore;
+        use triage_proto::domain::{GateMode, Policy};
+        use triage_proto::keys::{RevisionKey, RuleId, RunId, SubjectKey};
+        use triage_proto::stages::{ReviewPlan, RunMeta};
+
+        let rule = RuleId::parse("triage.review.logic/bug")?;
+        let finding = Finding {
+            rule_id: rule.clone(),
+            fingerprint: Fingerprint::derive(&rule, "src/lib.rs", "1"),
+            title: "Bug".to_owned(),
+            summary: "Real bug".to_owned(),
+            anchor: None,
+            confidence_bps: 9_000,
+            ext: PrFindingExt {
+                kind: PrSignalKind::Defect,
+                severity: PrSeverity::High,
+                evidence: "proof".to_owned(),
+                fixes: Vec::new(),
+            },
+        };
+        let plan = ReviewPlan {
+            run_id: RunId::parse("run-ver-sse")?,
+            subject: SubjectKey::parse("github:acme/repo#1")?,
+            revision: RevisionKey::parse("deadbeef")?,
+            review: PrReviewContext {
+                repo_root: PathBuf::from("."),
+                base_ref: "main".to_owned(),
+                head_ref: "HEAD".to_owned(),
+                pr_title: "Fix".to_owned(),
+                pr_body: String::new(),
+                linked_docs: Vec::new(),
+                changed_paths_override: None,
+                review_round: 1,
+            },
+        };
+        let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+        let ctx = ReadOnlyContext::new(
+            RunMeta::from_plan(plan, policy.snapshot()),
+            TypedBlobStore::new(),
+        );
+        let client = Arc::new(MockLlmClient::from_results(vec![
+            Err(LlmError::json_parse(
+                0,
+                "SSE stream completed without content or tool_calls",
+            )),
+            Ok(ChatResponse {
+                content: "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"}]}".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            }),
+        ]));
+        let backend = LlmSkepticVerifierBackend::new(client, "qwen3-coder");
+        let verdicts = backend.verify(&[finding], &[], &ctx)?;
+        assert_eq!(verdicts.len(), 1);
+        assert!(matches!(
+            verdicts.first().map(|v| &v.decision),
+            Some(VerifierDecision::Keep)
+        ));
         Ok(())
     }
 }

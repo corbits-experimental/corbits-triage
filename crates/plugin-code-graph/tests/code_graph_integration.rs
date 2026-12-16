@@ -799,3 +799,56 @@ fn large_symbol_list_cannot_starve_one_hop_callers() {
     assert!(bounded.contains("### 1-Hop Callers"));
     assert!(bounded.contains("crates/api/src/handler_01.rs"));
 }
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-scale")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::write(repo.join("README.md"), "# Scale\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    for idx in 0..70_usize {
+        fs::write(
+            repo.join(format!("src/a_small_{idx:02}.rs")),
+            format!("pub fn small_fn_{idx:02}() {{}}\n"),
+        )?;
+    }
+    // Alphabetically last, but highest churn — must be prioritized into the 64-file cap.
+    let mut big_body = String::from("pub fn z_hot_entrypoint() {\n");
+    for line in 0..40_usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(big_body, "    let _v{line} = {line};");
+    }
+    big_body.push_str("}\n");
+    fs::write(repo.join("src/z_hot_file.rs"), big_body)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "71 rust files"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-scale", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+    assert_eq!(artifact.files.len(), 64);
+    assert!(
+        artifact.files.iter().any(|f| f.path == "src/z_hot_file.rs"),
+        "highest-churn file must be kept inside the 64-file cap"
+    );
+    Ok(())
+}

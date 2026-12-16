@@ -59,7 +59,7 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 Analyzers and the verifier inspect the repository with read-only shell commands. Every review runs those commands inside an L2 isolation plugin:
 
 - `--sandbox seatbelt` (default, `plugin-isolation-seatbelt`): Uses macOS `/usr/bin/sandbox-exec`. The profile allows read-only access to the repository, denies network egress, denies `$HOME` reads, and clears the child environment to `PATH`, `LANG`, `LC_ALL`, `HOME=/tmp`, and `TMPDIR=/tmp`.
-- `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. The microVM is removed with `container rm -f` when the review exits.
+- `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. For full shell inspection, `--container-image` must provide `git` (and optionally `rg` and `python3`); bare `debian:bookworm-slim` does not pre-install `git`. The microVM is removed with `container rm -f` when the review exits.
 
 ```sh
 cargo run --release -p triage-cli -- review \
@@ -86,7 +86,7 @@ Use CLI flags to control review rounds, PR context, comment delivery, and report
 - `--lenses <LIST>` and `--disable-lenses <LIST>`: Enable or skip comma-separated review lenses (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`, or full `triage.review.<lens>` IDs); overrides `TRIAGE_LENSES` and `TRIAGE_DISABLE_LENSES`.
 - `--json`: Emit a structured JSON report instead of Markdown.
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
-- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files (up to 64 files, 2 MiB per file, 8 MiB total; symlinks are rejected) into Stage 2.
+- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files into Stage 2 (up to 64 files, 2 MiB per file, 8 MiB total, truncated to 128 KiB per prompt document; symlinks escaping `--docs-dir` and excess files/bytes are skipped or truncated with a stderr warning).
 - `--pr-title <TITLE>` and `--pr-body-file <FILE>`: Pass pull request title and body text (up to 2 MiB) into Stage 2.
 
 Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.

@@ -18,9 +18,9 @@ use triage_git::domain::{
     PrPolicyExt, PrPolicyPatch, PrSeverity, PrSignalKind, apply_pr_policy_patch,
 };
 use triage_git::git::{
-    GitError, git_detect_default_branch, git_diff, git_diff_bounded, git_diff_parsed,
-    git_resolve_diff_base, git_rev_parse, git_show, git_show_bounded, read_line_window,
-    read_line_window_bounded,
+    DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff, git_diff_bounded,
+    git_diff_parsed, git_diff_summary_parsed, git_grep_bounded, git_resolve_diff_base,
+    git_rev_parse, git_show, git_show_bounded, read_line_window, read_line_window_bounded,
 };
 use triage_proto::artifact::{ArtifactSpec, ContextScope, StoreError, TypedBlobStore};
 use triage_proto::domain::{GateMode, Policy, PolicyError, PolicyProposal};
@@ -644,5 +644,66 @@ fn resolve_diff_base_returns_merge_base_on_diverged_branch_and_falls_back_on_orp
     run_git(repo, &["commit", "-q", "-m", "orphan root"])?;
 
     assert_eq!(git_resolve_diff_base(repo, "main", "unrelated"), "main");
+    Ok(())
+}
+
+#[test]
+fn lossy_utf8_diff_grep_and_summary_diff_handle_latin1_and_renames() -> TestResult {
+    let tmp = TempDir::new("triage-git-latin1")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("latin1.txt"), b"hello caf\xe9\nold_name\n")?;
+    fs::write(repo.join("rename_me.rs"), "pub fn alpha() {}\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Invalid UTF-8 (Latin-1 0xe9) in both modified line and grep target.
+    fs::write(
+        repo.join("latin1.txt"),
+        b"hello caf\xe9\nlatin1_symbol caf\xe9\n",
+    )?;
+    fs::rename(repo.join("rename_me.rs"), repo.join("renamed.rs"))?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "head"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let diff_text = git_diff(repo, &base_sha, &head_sha)?;
+    assert!(diff_text.contains("latin1_symbol"));
+    assert!(diff_text.contains('\u{FFFD}'));
+
+    let grep_text = git_grep_bounded(
+        repo,
+        &head_sha,
+        "latin1_symbol",
+        Some(4),
+        &["."],
+        DEFAULT_MAX_OUTPUT_BYTES,
+    )?;
+    assert!(grep_text.contains("latin1.txt"));
+    assert!(grep_text.contains('\u{FFFD}'));
+
+    let summary = git_diff_summary_parsed(repo, &base_sha, &head_sha, DEFAULT_MAX_OUTPUT_BYTES)?;
+    assert_eq!(summary.files.len(), 2);
+    let renamed = summary
+        .files
+        .iter()
+        .find(|f| f.status == FileStatus::Renamed)
+        .ok_or("missing renamed file in summary diff")?;
+    assert_eq!(renamed.old_path.as_deref(), Some("rename_me.rs"));
+    assert_eq!(renamed.new_path.as_deref(), Some("renamed.rs"));
+    assert_eq!(renamed.hunks.len(), 0);
+    let latin1 = summary
+        .files
+        .iter()
+        .find(|f| f.display_path() == Some("latin1.txt"))
+        .ok_or("missing latin1.txt in summary diff")?;
+    assert_eq!(latin1.status, FileStatus::Modified);
+    assert_eq!(latin1.additions, 1);
+    assert_eq!(latin1.deletions, 1);
     Ok(())
 }

@@ -22,7 +22,7 @@ pub use client::{
 pub use error::LlmError;
 pub use json::{
     SseStreamDecoder, decode_chat_response, decode_sse_chat_response, encode_chat_request,
-    strip_json_code_fence,
+    is_empty_sse_stream_error, strip_json_code_fence,
 };
 pub use prefix::{build_shared_prefix, extend_prefix};
 pub use shell::MockIsolation;

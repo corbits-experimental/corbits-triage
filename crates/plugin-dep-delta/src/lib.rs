@@ -11,7 +11,7 @@ use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
 use triage_git::diff::{DiffFile, DiffLineKind, ParsedDiff};
 #[cfg(feature = "native")]
-use triage_git::git::{git_diff_bounded_paths, git_resolve_diff_base, git_rev_parse};
+use triage_git::git::{GitError, git_diff_bounded_paths, git_resolve_diff_base, git_rev_parse};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
@@ -217,15 +217,19 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
                 &meta.review.base_ref,
                 &meta.review.head_ref,
             );
-            let raw = git_diff_bounded_paths(
+            let parsed = match git_diff_bounded_paths(
                 &meta.review.repo_root,
                 &diff_base,
                 &meta.review.head_ref,
                 MANIFEST_PATHSPECS,
                 DEFAULT_MAX_DIFF_BYTES,
-            )
-            .map_err(|e| StageError::execution("gather", e.to_string()))?;
-            self.gather_from_diff(&parse_unified_diff(&raw))
+            ) {
+                Ok(raw) => parse_unified_diff(&raw),
+                // Expected: oversized manifest diffs degrade to an empty delta instead of aborting Stage 2.
+                Err(GitError::OutputLimitExceeded { .. }) => ParsedDiff::default(),
+                Err(e) => return Err(StageError::execution("gather", e.to_string())),
+            };
+            self.gather_from_diff(&parsed)
         }
         #[cfg(not(feature = "native"))]
         {

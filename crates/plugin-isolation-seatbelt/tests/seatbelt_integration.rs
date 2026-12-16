@@ -82,6 +82,11 @@ fn seatbelt_isolation_enforces_profile_and_cwd_bounds() -> TestResult {
     assert!(profile.contains("(deny default)"));
     assert!(profile.contains("(deny network*)"));
     assert!(profile.contains("(deny file-write*"));
+    assert!(
+        !profile.contains("(allow mach-lookup)\n"),
+        "profile must not contain wildcard (allow mach-lookup)"
+    );
+    assert!(profile.contains("(global-name \"com.apple.system.logger\")"));
 
     assert!(matches!(
         isolation.clone().with_cwd(outside.path()),
@@ -125,6 +130,122 @@ fn seatbelt_isolation_enforces_profile_and_cwd_bounds() -> TestResult {
         assert_eq!(orphan_out.exit_code, 0, "stderr: {}", orphan_out.stderr);
         assert!(!orphan_out.timed_out);
         assert_eq!(orphan_out.stdout.trim(), "done");
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_git_test_cmd(cwd: &Path, args: &[&str]) -> TestResult {
+    let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_profile_grants_readonly_worktree_git_dirs_and_blocks_ipc_services() -> TestResult {
+    let main_repo = TempDir::create("wt-main")?;
+    let worktree_parent = TempDir::create("wt-linked")?;
+    let worktree_dir = worktree_parent.path().join("feature-wt");
+
+    run_git_test_cmd(main_repo.path(), &["init", "-q", "-b", "main"])?;
+    run_git_test_cmd(main_repo.path(), &["config", "user.name", "Triage Test"])?;
+    run_git_test_cmd(
+        main_repo.path(),
+        &["config", "user.email", "triage@example.com"],
+    )?;
+    run_git_test_cmd(main_repo.path(), &["config", "commit.gpgsign", "false"])?;
+    fs::write(main_repo.path().join("lib.rs"), "pub fn v1() {}\n")?;
+    run_git_test_cmd(main_repo.path(), &["add", "-A"])?;
+    run_git_test_cmd(main_repo.path(), &["commit", "-q", "-m", "base"])?;
+    run_git_test_cmd(
+        main_repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt",
+            worktree_dir.to_str().ok_or("utf8 worktree path")?,
+        ],
+    )?;
+    fs::write(worktree_dir.join("lib.rs"), "pub fn v2() {}\n")?;
+    run_git_test_cmd(&worktree_dir, &["add", "-A"])?;
+    run_git_test_cmd(&worktree_dir, &["commit", "-q", "-m", "wt change"])?;
+
+    let isolation = MacOsSeatbeltIsolation::new(&worktree_dir)?;
+    let profile = isolation.build_seatbelt_profile()?;
+    let canonical_main_git = fs::canonicalize(main_repo.path().join(".git"))?;
+    let main_git_str = canonical_main_git.to_str().ok_or("utf8 main git dir")?;
+    assert!(
+        !profile.contains("(allow mach-lookup)\n"),
+        "wildcard mach-lookup must not be present"
+    );
+    assert!(
+        profile.contains(&format!("(subpath \"{main_git_str}\")")),
+        "expected read-only worktree common gitdir in profile:\n{profile}"
+    );
+    assert!(
+        profile.contains(&format!("(deny file-write* (subpath \"{main_git_str}\"))")),
+        "expected write-deny for worktree common gitdir in profile:\n{profile}"
+    );
+
+    // Malicious `.git` file pointing at a non-git directory must NOT be added to profile.
+    let spoof_repo = TempDir::create("wt-spoof")?;
+    let secret_dir = TempDir::create("wt-secret")?;
+    fs::write(secret_dir.path().join("id_rsa"), "secret")?;
+    fs::write(
+        spoof_repo.path().join(".git"),
+        format!("gitdir: {}\n", secret_dir.path().display()),
+    )?;
+    let spoof_iso = MacOsSeatbeltIsolation::new(spoof_repo.path())?;
+    let spoof_profile = spoof_iso.build_seatbelt_profile()?;
+    let canonical_secret = fs::canonicalize(secret_dir.path())?;
+    assert!(
+        !spoof_profile.contains(canonical_secret.to_str().ok_or("utf8 secret dir")?),
+        "non-git directory referenced by .git must not be allowed in profile"
+    );
+
+    if sandbox_exec_supports_nested_apply() {
+        let git_out = isolation.exec(
+            &IsolatedCommand::new("git diff HEAD~1 HEAD && git status --short")
+                .with_timeout_ms(5_000),
+        )?;
+        assert_eq!(git_out.exit_code, 0, "git stderr: {}", git_out.stderr);
+        assert!(git_out.stdout.contains("+pub fn v2()"));
+
+        let py_out = isolation
+            .exec(&IsolatedCommand::new("python3 -c 'print(1)'").with_timeout_ms(5_000))?;
+        assert_eq!(py_out.exit_code, 0, "python3 stderr: {}", py_out.stderr);
+        assert_eq!(py_out.stdout.trim(), "1");
+
+        let pbpaste_out =
+            isolation.exec(&IsolatedCommand::new("/usr/bin/pbpaste").with_timeout_ms(5_000))?;
+        assert_ne!(
+            pbpaste_out.exit_code, 0,
+            "pbpaste must fail closed under narrowed mach-lookup"
+        );
+
+        let open_out =
+            isolation.exec(&IsolatedCommand::new("/usr/bin/open /tmp").with_timeout_ms(5_000))?;
+        assert_ne!(
+            open_out.exit_code, 0,
+            "open must fail closed under narrowed mach-lookup"
+        );
     }
 
     Ok(())

@@ -8,6 +8,7 @@ use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::{CodeAnchor, PrFindingExt, PrSeverity};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
+use triage_llm::error::LlmError;
 use triage_proto::artifact::{ArtifactReader, ContextScope};
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, Finding, RuledOut};
 use triage_proto::hooks::StageError;
@@ -148,10 +149,19 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             &self.config,
         )
         .map_err(|err| {
-            StageError::execution(
-                "analyze",
-                format!("analyzer '{}' loop failed: {err}", self.plugin_id),
-            )
+            let msg = format!("analyzer '{}' loop failed: {err}", self.plugin_id);
+            if matches!(
+                err,
+                LlmError::InvalidEndpoint { .. }
+                    | LlmError::InvalidRequest { .. }
+                    | LlmError::SandboxViolation { .. }
+                    | LlmError::SandboxUnavailable { .. }
+                    | LlmError::ApprovalRequired { .. }
+            ) {
+                StageError::fatal("analyze", msg)
+            } else {
+                StageError::execution("analyze", msg)
+            }
         })?;
 
         let (decoded, _) = decode_or_repair_json(

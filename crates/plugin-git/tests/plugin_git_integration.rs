@@ -417,15 +417,35 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
     assert_eq!(cache_store.misses(), 2);
     assert_eq!(cache_store.writes(), 2);
 
-    // Tiny max_diff_bytes fails cleanly in Gather instead of silently truncating.
+    // Tiny max_diff_bytes degrades gracefully via numstat/name-status instead of hard-failing Stage 2.
+    let captured_fallback: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
     let mut engine_tiny_diff = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
     let tiny_cfg = GitGatherConfig::new().with_max_diff_bytes(Some(16));
     engine_tiny_diff.register_pack(GitPluginPack::new().with_config(tiny_cfg))?;
+    engine_tiny_diff.add_analyzer(GatherSnapshotProbe {
+        id: PluginId::parse("test.fallback-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured_fallback),
+    });
     let trigger4 = make_pr_trigger("run-4", tmp.path(), &base_sha, &head_sha, "initial body")?;
-    assert!(
-        engine_tiny_diff.handle_trigger(trigger4, &policy).is_err(),
-        "expected diff byte limit error"
-    );
+    engine_tiny_diff.handle_trigger(trigger4, &policy)?;
+    let (fallback_diff, fallback_changed, _) = captured_fallback
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or("expected fallback snapshot")?;
+    assert_eq!(fallback_changed.files.len(), 3);
+    assert_eq!(fallback_diff.diff.files.len(), 3);
+    assert!(fallback_diff.diff.files.iter().all(|f| f.hunks.is_empty()));
+    let routes = fallback_diff
+        .diff
+        .files
+        .iter()
+        .find(|f| f.display_path() == Some("packages/api/src/routes.ts"))
+        .ok_or("missing routes.ts in fallback diff")?;
+    assert_eq!(routes.status, FileStatus::Modified);
+    assert_eq!(routes.additions, 1);
+    assert_eq!(routes.deletions, 1);
 
     Ok(())
 }
@@ -850,6 +870,28 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
     );
     assert!(!large_clusters.body.contains("f02.rs"));
     assert!(large_clusters.body.ends_with(", +3 more\n"));
+
+    // >24 distinct clusters are capped at 24 with an explicit overflow note.
+    run_git(repo, &["checkout", "-q", "-b", "many-clusters", &base_sha])?;
+    for idx in 0..27_usize {
+        let dir = repo.join(format!("mod_{idx:02}"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lib.rs"), "pub fn f() {}\n")?;
+    }
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "27 clusters"])?;
+    let many_clusters_sha = git_rev_parse(repo, "HEAD")?;
+    let (_, _, many_sections) = gather_snapshot_via_engine(repo, &base_sha, &many_clusters_sha)?;
+    let capped_clusters = many_sections
+        .iter()
+        .find(|s| s.heading == "Change Clusters")
+        .ok_or("expected Change Clusters section for 27 clusters")?;
+    assert_eq!(capped_clusters.body.lines().count(), 25);
+    assert!(
+        capped_clusters
+            .body
+            .ends_with("- ... and 3 more change cluster(s)\n")
+    );
 
     Ok(())
 }

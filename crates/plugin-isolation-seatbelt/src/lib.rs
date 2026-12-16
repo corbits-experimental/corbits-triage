@@ -4,6 +4,8 @@
 //! bounded stdout/stderr capture, and wall-clock timeout termination with child reaping.
 //! Fails closed with [`IsolationError::Unavailable`] on non-macOS hosts.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -105,13 +107,27 @@ impl MacOsSeatbeltIsolation {
     /// Returns [`IsolationError::InvalidCommand`] if `repo_root` cannot be escaped for SBPL.
     pub fn build_seatbelt_profile(&self) -> Result<String, IsolationError> {
         let escaped_root = escape_sbpl_path(&self.repo_root)?;
-        let home_deny = std::env::var_os("HOME")
+        let home_path = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .and_then(|p| fs::canonicalize(p).ok())
-            .and_then(|p| escape_sbpl_path(&p).ok())
+            .and_then(|p| fs::canonicalize(p).ok());
+        let home_deny = home_path
+            .as_deref()
+            .and_then(|p| escape_sbpl_path(p).ok())
             .map_or_else(String::new, |escaped_home| {
                 format!("(deny file-read* (subpath \"{escaped_home}\"))\n")
             });
+
+        let worktree_dirs = resolve_worktree_git_dirs(&self.repo_root, home_path.as_deref());
+        let mut extra_read_rules = String::new();
+        let mut extra_write_denies = String::new();
+        for dir in &worktree_dirs {
+            let escaped = escape_sbpl_path(dir)?;
+            let _ = writeln!(extra_read_rules, "  (subpath \"{escaped}\")");
+            let _ = writeln!(
+                extra_write_denies,
+                "(deny file-write* (subpath \"{escaped}\"))"
+            );
+        }
 
         Ok(format!(
             "(version 1)\n\
@@ -120,25 +136,32 @@ impl MacOsSeatbeltIsolation {
              (allow process-info* (target self))\n\
              (allow signal (target self))\n\
              (allow sysctl-read)\n\
-             (allow mach-lookup)\n\
+             (allow mach-lookup\n\
+               (global-name \"com.apple.system.logger\")\n\
+               (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+               (global-name \"com.apple.system.opendirectoryd.membership\")\n\
+               (global-name \"com.apple.bsd.dirhelper\"))\n\
              (allow file-map-executable\n\
                (subpath \"/bin\")\n\
                (subpath \"/sbin\")\n\
                (subpath \"/usr\")\n\
                (subpath \"/System\")\n\
                (subpath \"/Library\")\n\
-               (subpath \"/opt/homebrew\"))\n\
+               (subpath \"/opt/homebrew\")\n\
+               (subpath \"/Applications/Xcode.app/Contents/Developer\"))\n\
              (allow file-read-metadata)\n\
              {home_deny}\
              (allow file-read*\n\
                (literal \"/\")\n\
                (subpath \"{escaped_root}\")\n\
+             {extra_read_rules}\
                (subpath \"/bin\")\n\
                (subpath \"/sbin\")\n\
                (subpath \"/usr\")\n\
                (subpath \"/System\")\n\
                (subpath \"/Library\")\n\
                (subpath \"/opt/homebrew\")\n\
+               (subpath \"/Applications/Xcode.app/Contents/Developer\")\n\
                (subpath \"/private/etc\")\n\
                (subpath \"/etc\")\n\
                (subpath \"/private/var/db\")\n\
@@ -151,6 +174,7 @@ impl MacOsSeatbeltIsolation {
                (literal \"/dev/null\")\n\
                (literal \"/dev/zero\"))\n\
              (deny file-write* (subpath \"{escaped_root}\"))\n\
+             {extra_write_denies}\
              (deny network*)\n"
         ))
     }
@@ -205,6 +229,70 @@ fn resolve_safe_cwd(repo_root: &Path, candidate: &Path) -> Result<PathBuf, Isola
         )));
     }
     Ok(canonical)
+}
+
+fn is_valid_git_metadata_dir(dir: &Path, home_path: Option<&Path>) -> bool {
+    if !dir.is_dir() || dir.parent().is_none() || home_path.is_some_and(|h| dir == h) {
+        return false;
+    }
+    let has_head = dir.join("HEAD").is_file();
+    let has_objects_or_common = dir.join("objects").is_dir() || dir.join("commondir").is_file();
+    has_head && has_objects_or_common
+}
+
+fn resolve_worktree_git_dirs(repo_root: &Path, home_path: Option<&Path>) -> Vec<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(gitdir_raw) = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let candidate = if Path::new(gitdir_raw).is_absolute() {
+        PathBuf::from(gitdir_raw)
+    } else {
+        repo_root.join(gitdir_raw)
+    };
+    let Ok(canonical_gitdir) = fs::canonicalize(&candidate) else {
+        return Vec::new();
+    };
+    if !is_valid_git_metadata_dir(&canonical_gitdir, home_path) {
+        return Vec::new();
+    }
+
+    let mut dirs = BTreeSet::new();
+    if !canonical_gitdir.starts_with(repo_root) {
+        dirs.insert(canonical_gitdir.clone());
+    }
+
+    let commondir_file = canonical_gitdir.join("commondir");
+    if commondir_file.is_file()
+        && let Ok(common_raw) = fs::read_to_string(&commondir_file)
+    {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let common_candidate = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                canonical_gitdir.join(trimmed)
+            };
+            if let Ok(canonical_common) = fs::canonicalize(&common_candidate)
+                && is_valid_git_metadata_dir(&canonical_common, home_path)
+                && !canonical_common.starts_with(repo_root)
+            {
+                dirs.insert(canonical_common);
+            }
+        }
+    }
+    dirs.into_iter().collect()
 }
 
 fn escape_sbpl_path(path: &Path) -> Result<String, IsolationError> {
@@ -263,7 +351,7 @@ mod macos {
     const MAX_DRAIN_OVERFLOW_BYTES: usize = 256 * 1024;
     const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
-    const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin";
     const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
     #[derive(Default)]

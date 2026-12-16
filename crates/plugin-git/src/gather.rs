@@ -12,9 +12,9 @@ use triage_git::artifacts::{
 };
 use triage_git::diff::{ParsedDiff, parse_unified_diff};
 use triage_git::git::{
-    DEFAULT_MAX_OUTPUT_BYTES, git_detect_default_branch, git_diff_bounded,
-    git_diff_range_name_only, git_log_oneline, git_merge_base, git_resolve_diff_base,
-    git_rev_list_count, git_rev_parse,
+    DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff_bounded,
+    git_diff_range_name_only, git_diff_summary_parsed, git_log_oneline, git_merge_base,
+    git_resolve_diff_base, git_rev_list_count, git_rev_parse,
 };
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, ContextSection,
@@ -27,10 +27,11 @@ use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
-/// Default upper bound on captured unified `git diff` bytes (32 MiB) when `max_diff_bytes` is `None`.
-pub const DEFAULT_MAX_DIFF_BYTES: usize = 32 * 1024 * 1024;
+/// Default upper bound on inline-parsed unified `git diff` bytes (64 MiB) when `max_diff_bytes` is `None`.
+pub const DEFAULT_MAX_DIFF_BYTES: usize = 64 * 1024 * 1024;
 const LINEAGE_SECTION_TITLE: &str = "Git & Stack Lineage";
 const MAX_CLUSTER_FILES: usize = 12;
+const MAX_CLUSTERS: usize = 24;
 const MAX_LINEAGE_COMMITS: usize = 30;
 const MAX_STACK_FILES: usize = 40;
 const MIN_CLUSTERS_TO_EMIT: usize = 2;
@@ -144,7 +145,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             [self.config.max_diff_bytes, self.config.max_flowchart_nodes]
                 .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
         let mut parts: Vec<&[u8]> = vec![
-            b"plugin-git:gather:v5",
+            b"plugin-git:gather:v6",
             base_sha.as_bytes(),
             diff_base.as_bytes(),
             head_sha.as_bytes(),
@@ -163,14 +164,22 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
     fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
         let r = &meta.review;
         let diff_base = git_resolve_diff_base(&r.repo_root, &r.base_ref, &r.head_ref);
-        let raw_diff = git_diff_bounded(
+        let parsed = match git_diff_bounded(
             &r.repo_root,
             &diff_base,
             &r.head_ref,
             self.config.max_diff_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
-        )
-        .map_err(|err| StageError::execution("gather", err.to_string()))?;
-        let parsed = parse_unified_diff(&raw_diff);
+        ) {
+            Ok(raw_diff) => parse_unified_diff(&raw_diff),
+            Err(GitError::OutputLimitExceeded { .. }) => git_diff_summary_parsed(
+                &r.repo_root,
+                &diff_base,
+                &r.head_ref,
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )
+            .map_err(|err| StageError::execution("gather", err.to_string()))?,
+            Err(err) => return Err(StageError::execution("gather", err.to_string())),
+        };
         let changed_files = extract_changed_files(&parsed);
         let flowchart = build_mermaid_flowchart(&changed_files, self.config.max_flowchart_nodes);
         let diff_artifact = DiffArtifact {
@@ -234,8 +243,9 @@ fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSect
             .then_with(|| a.0.cmp(&b.0))
     });
 
+    let extra_clusters = clusters.len().saturating_sub(MAX_CLUSTERS);
     let mut out = String::new();
-    for (name, adds, dels, files) in clusters {
+    for (name, adds, dels, files) in clusters.into_iter().take(MAX_CLUSTERS) {
         let file_word = if files.len() == 1 { "file" } else { "files" };
         let listed = files
             .iter()
@@ -266,6 +276,9 @@ fn render_clusters_section(changed: &ChangedFilesArtifact) -> Option<ContextSect
                 files.len(),
             );
         }
+    }
+    if extra_clusters > 0 {
+        let _ = writeln!(out, "- ... and {extra_clusters} more change cluster(s)");
     }
     Some(ContextSection::new(CLUSTERS_SECTION_TITLE, out))
 }

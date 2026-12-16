@@ -560,6 +560,15 @@ fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
     let defaults = ReviewConfig::default();
     assert!(defaults.gather_packs.dep_delta);
     assert!(defaults.gather_packs.code_graph);
+    assert_eq!(defaults.blocking_policy, PrBlockingPolicy::EscalateCritical);
+
+    let CliCommand::Review(default_parsed) = parse_args(["review"])? else {
+        return Err("expected CliCommand::Review".into());
+    };
+    assert_eq!(
+        default_parsed.blocking_policy,
+        PrBlockingPolicy::EscalateCritical
+    );
 
     let parsed = parse_args([
         "review",
@@ -595,5 +604,77 @@ fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
     assert!(parse_args(["review", "--bogus-flag"]).is_err());
     assert!(parse_args(["review", "--reasoning-effort", "ultra"]).is_err());
 
+    Ok(())
+}
+
+#[test]
+fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
+    let (anchor, evidence) = first_added_anchor(&diff).map_or_else(
+        || (None, "diff change detected".to_owned()),
+        |(a, line)| (Some(a), line.trim().to_owned()),
+    );
+    let critical_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            kind: None,
+            rule: "critical-auth-bypass".to_owned(),
+            title: "Critical auth bypass".to_owned(),
+            summary: "Verified critical defect.".to_owned(),
+            severity: PrSeverity::Critical,
+            confidence_bps: 9_500,
+            anchor,
+            evidence,
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+    let make_client = || -> Arc<dyn LlmClient> {
+        Arc::new(ScriptedTestClient {
+            logic_content: encode_analyzer_response(&critical_payload),
+            empty_content: encode_analyzer_response(&StructuredAnalyzerResponse::default()),
+        })
+    };
+
+    let default_cfg = ReviewConfig {
+        repo_root: repo.path().to_path_buf(),
+        base_ref: "HEAD~1".to_owned(),
+        head_ref: "HEAD".to_owned(),
+        ..ReviewConfig::default()
+    };
+    let default_out = run_review_with_clients(
+        &default_cfg,
+        make_client(),
+        Arc::new(MockIsolation::new(Vec::new())),
+        TEST_MODEL_NAME,
+    )?;
+    assert!(
+        default_out
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| b.blocking),
+        "default blocking_policy (EscalateCritical) must block on Critical findings"
+    );
+
+    let advisory_cfg = ReviewConfig {
+        blocking_policy: PrBlockingPolicy::AdvisoryOnly,
+        ..default_cfg
+    };
+    let advisory_out = run_review_with_clients(
+        &advisory_cfg,
+        make_client(),
+        Arc::new(MockIsolation::new(Vec::new())),
+        TEST_MODEL_NAME,
+    )?;
+    assert!(
+        !advisory_out
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| b.blocking),
+        "--advisory-only must keep blocking=false even on Critical findings"
+    );
     Ok(())
 }

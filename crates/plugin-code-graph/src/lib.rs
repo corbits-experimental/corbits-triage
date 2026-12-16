@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Language, Node, Parser};
 use triage_git::CodePrDomain;
 use triage_git::git::{
-    git_diff_name_only, git_grep_bounded, git_resolve_diff_base, git_rev_parse, git_show_bounded,
+    git_diff_name_only, git_diff_numstat_churn, git_grep_bounded, git_resolve_diff_base,
+    git_rev_parse, git_show_bounded,
 };
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
@@ -25,7 +26,7 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v4";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v5";
 const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ apply build call \
     check clear clone close constructor count create default delete destroy dispose empty equals \
     error exec execute from get handle hashcode index init into is_empty isempty items length \
@@ -43,6 +44,8 @@ const GREP_EXCLUDED_PATHSPECS: &[&str] = &[
 ];
 const MAX_DIFF_NAMES_BYTES: usize = 1024 * 1024;
 const MAX_GREP_BYTES_PER_SYMBOL: usize = 256 * 1024;
+const MAX_GREP_INVOCATIONS: usize = 48;
+const MAX_PARSED_SOURCE_FILES: usize = 64;
 const MAX_SNIPPET_CHARS: usize = 120;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MIN_CALLER_SYMBOL_LEN: usize = 4;
@@ -357,7 +360,7 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
             &head_sha,
             r.changed_paths_override.as_deref(),
         )?;
-        let artifact = build_code_graph(&r.repo_root, &head_sha, &paths, self.limits)?;
+        let artifact = build_code_graph(&r.repo_root, &diff_base, &head_sha, &paths, self.limits)?;
         let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
         if artifact.files.is_empty() && artifact.callers.is_empty() {
             builder.put(&artifact)?;
@@ -523,14 +526,26 @@ fn ensure_parser(
 
 fn build_code_graph(
     repo_root: &Path,
+    diff_base: &str,
     head_sha: &str,
     changed_paths: &[String],
     limits: CallerLimits,
 ) -> Result<CodeGraphArtifact, StageError> {
-    let targets: Vec<(&str, LanguageKind)> = changed_paths
+    let mut targets: Vec<(&str, LanguageKind)> = changed_paths
         .iter()
         .filter_map(|p| LanguageKind::from_path(p).map(|k| (p.as_str(), k)))
         .collect();
+    if targets.len() > MAX_PARSED_SOURCE_FILES {
+        // Expected: fall back to path order if numstat fails when capping giant PRs.
+        let churn = git_diff_numstat_churn(repo_root, diff_base, head_sha, MAX_DIFF_NAMES_BYTES)
+            .unwrap_or_default();
+        targets.sort_by(|(path_a, _), (path_b, _)| {
+            let churn_a = churn.get(*path_a).copied().unwrap_or(0);
+            let churn_b = churn.get(*path_b).copied().unwrap_or(0);
+            churn_b.cmp(&churn_a).then_with(|| path_a.cmp(path_b))
+        });
+        targets.truncate(MAX_PARSED_SOURCE_FILES);
+    }
     let (mut parsers, mut loaded, mut files) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
     for (path, kind) in targets {
         ensure_parser(kind, &mut parsers, &mut loaded)?;
@@ -751,11 +766,14 @@ fn collect_callers(
         }
     }
     let prefix = format!("{head_sha}:");
-    let (mut callers, mut seen) = (Vec::new(), BTreeSet::new());
+    let (mut callers, mut seen, mut grep_calls) = (Vec::new(), BTreeSet::new(), 0_usize);
     for (symbol, sym_origins) in origins {
-        if limits.callers.is_some_and(|lim| callers.len() >= lim) {
+        if grep_calls >= MAX_GREP_INVOCATIONS
+            || limits.callers.is_some_and(|lim| callers.len() >= lim)
+        {
             break;
         }
+        grep_calls = grep_calls.saturating_add(1);
         let raw = git_grep_bounded(
             repo_root,
             head_sha,

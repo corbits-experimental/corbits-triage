@@ -24,8 +24,17 @@ const SHELL_TOOLS_JSON: &str = "[{\"type\":\"function\",\"function\":{\"name\":\
 pub(crate) const EMPTY_SSE_STREAM_ERROR: &str =
     "SSE stream completed without content or tool_calls";
 
-pub(crate) fn is_empty_sse_stream_error(err: &LlmError) -> bool {
+/// Reports whether `err` represents an empty or reasoning-only SSE stream
+/// that completed without emitting visible content or tool calls.
+#[must_use]
+pub fn is_empty_sse_stream_error(err: &LlmError) -> bool {
     matches!(err, LlmError::JsonParse { detail, .. } if detail == EMPTY_SSE_STREAM_ERROR)
+}
+
+pub(crate) fn parse_shell_command_args(raw: &str) -> Result<String, String> {
+    serde_json::from_str::<ShellArgs<'_>>(raw)
+        .map(|args| args.command.into_owned())
+        .map_err(|err| err.to_string())
 }
 
 #[derive(Serialize)]
@@ -172,10 +181,10 @@ fn to_wire_message(msg: &ChatMessage) -> Result<WireOutMessage<'_>, LlmError> {
         .tool_calls
         .iter()
         .map(|call| {
-            let arguments = if call.name == SHELL_TOOL_NAME {
-                Cow::Owned(encode_shell_args(&call.command)?)
-            } else if let Some(raw) = &call.raw_arguments {
+            let arguments = if let Some(raw) = &call.raw_arguments {
                 Cow::Borrowed(raw.as_str())
+            } else if call.name == SHELL_TOOL_NAME {
+                Cow::Owned(encode_shell_args(&call.command)?)
             } else if call.command.is_empty() {
                 Cow::Borrowed("{}")
             } else {
@@ -563,14 +572,21 @@ fn build_tool_call(id: String, name: String, arguments_str: String) -> Result<To
         ));
     }
     if name == SHELL_TOOL_NAME {
-        let args: ShellArgs<'_> =
-            serde_json::from_str(&arguments_str).map_err(|e| serde_parse_err(&e))?;
-        Ok(ToolCall {
-            id,
-            name,
-            command: args.command.into_owned(),
-            raw_arguments: None,
-        })
+        match serde_json::from_str::<ShellArgs<'_>>(&arguments_str) {
+            Ok(args) => Ok(ToolCall {
+                id,
+                name,
+                command: args.command.into_owned(),
+                raw_arguments: None,
+            }),
+            // Preserve malformed shell arguments so the agent loop can return a tool error and let the model self-correct.
+            Err(_) => Ok(ToolCall {
+                id,
+                name,
+                command: String::new(),
+                raw_arguments: Some(arguments_str),
+            }),
+        }
     } else {
         Ok(ToolCall {
             id,
@@ -598,7 +614,7 @@ fn is_valid_json(input: &str) -> bool {
 }
 
 /// Extracts the JSON payload from a model response that may wrap JSON in a markdown
-/// code fence or surround it with preamble or postamble prose.
+/// code fence (3+ backticks) or surround it with preamble or postamble prose.
 #[must_use]
 pub fn strip_json_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -606,45 +622,77 @@ pub fn strip_json_code_fence(raw: &str) -> &str {
         return trimmed;
     }
     let mut offset = 0;
-    let mut open_fence: Option<(usize, bool)> = None;
+    let mut open_fence: Option<(usize, usize, bool)> = None;
+    let mut last_valid_tagged: Option<&str> = None;
+    let mut last_valid_any: Option<&str> = None;
     let mut json_fallback: Option<&str> = None;
-    let mut first_fallback: Option<&str> = None;
+    let mut any_fallback: Option<&str> = None;
     while let Some(rest) = trimmed.get(offset..).filter(|s| !s.is_empty()) {
         let (raw_line, next_offset) = match rest.split_once('\n') {
             Some((line, _)) => (line, offset.saturating_add(line.len()).saturating_add(1)),
             None => (rest, trimmed.len()),
         };
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
-        if let Some((body_start, is_json_tag)) = open_fence {
-            if line == "```" {
+        let tick_count = line.bytes().take_while(|&b| b == b'`').count();
+        if let Some((body_start, open_len, is_json_tag)) = open_fence {
+            if tick_count >= open_len && line.len() == tick_count {
                 let body = trimmed.get(body_start..offset).map_or("", str::trim);
                 if !body.is_empty() {
                     if is_valid_json(body) {
-                        return body;
+                        last_valid_any = Some(body);
+                        if is_json_tag {
+                            last_valid_tagged = Some(body);
+                        }
+                    } else {
+                        if is_json_tag {
+                            json_fallback = Some(body);
+                        }
+                        any_fallback = Some(body);
                     }
-                    if is_json_tag && json_fallback.is_none() {
-                        json_fallback = Some(body);
-                    }
-                    first_fallback = first_fallback.or(Some(body));
                 }
                 open_fence = None;
             }
-        } else if let Some(tag) = line.strip_prefix("```") {
-            open_fence = Some((next_offset, tag.trim().eq_ignore_ascii_case("json")));
+        } else if tick_count >= 3
+            && let Some(tag_raw) = line.get(tick_count..)
+            && !tag_raw.contains('`')
+        {
+            open_fence = Some((
+                next_offset,
+                tick_count,
+                tag_raw.trim().eq_ignore_ascii_case("json"),
+            ));
         }
         offset = next_offset;
     }
-    for (start, _) in trimmed.match_indices('{').take(MAX_OBJECT_SCAN_ATTEMPTS) {
+    if let Some(found) = last_valid_tagged.or(last_valid_any) {
+        return found;
+    }
+
+    let mut last_object: Option<&str> = None;
+    let mut prev_end = 0_usize;
+    let mut attempts = 0_usize;
+    for (start, _) in trimmed.match_indices('{') {
+        if start < prev_end {
+            continue;
+        }
+        if attempts >= MAX_OBJECT_SCAN_ATTEMPTS {
+            break;
+        }
+        attempts = attempts.saturating_add(1);
         if let Some(slice) = trimmed.get(start..) {
             let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<IgnoredAny>();
             if matches!(stream.next(), Some(Ok(_)))
                 && let Some(found) = slice.get(..stream.byte_offset())
             {
-                return found;
+                last_object = Some(found);
+                prev_end = start.saturating_add(stream.byte_offset());
             }
         }
     }
-    json_fallback.or(first_fallback).unwrap_or(trimmed)
+    last_object
+        .or(json_fallback)
+        .or(any_fallback)
+        .unwrap_or(trimmed)
 }
 
 #[cfg(test)]
@@ -906,10 +954,16 @@ mod tests {
                 }
             }]
         }"#;
-        assert!(matches!(
-            decode_chat_response(bad_args),
-            Err(LlmError::JsonParse { .. })
-        ));
+        let bad_decoded = decode_chat_response(bad_args)?;
+        assert_eq!(
+            bad_decoded.tool_calls,
+            vec![ToolCall {
+                id: "call_bad".to_owned(),
+                name: "shell".to_owned(),
+                command: String::new(),
+                raw_arguments: Some("{\"wrong_key\": \"ls\"}".to_owned()),
+            }]
+        );
         Ok(())
     }
 
@@ -1085,6 +1139,31 @@ mod tests {
         assert_eq!(
             inline_parsed.pointer("/notes/0").and_then(Value::as_str),
             Some("```rs fn ok() {} ```")
+        );
+
+        // 4-backtick fence containing inner 3-backtick code examples.
+        let four_ticks = "Analysis:\n````json\n{\"notes\":[\"```rs\\nfn x() {}\\n```\"]}\n````\n";
+        let four_parsed: Value = serde_json::from_str(strip_json_code_fence(four_ticks))?;
+        assert_eq!(
+            four_parsed.pointer("/notes/0").and_then(Value::as_str),
+            Some("```rs\nfn x() {}\n```")
+        );
+
+        // Prefer the last valid JSON block/object when preamble prose contains an inline JSON snippet.
+        let preamble_snippet =
+            "Checked {\"probe\":true} earlier.\nFinal output:\n{\"findings\":[{\"id\":1}]}\n";
+        let last_obj: Value = serde_json::from_str(strip_json_code_fence(preamble_snippet))?;
+        assert_eq!(
+            last_obj.pointer("/findings/0/id").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let multi_fence =
+            "First:\n```json\n{\"draft\":1}\n```\nFinal:\n```json\n{\"final\":2}\n```";
+        let last_fence: Value = serde_json::from_str(strip_json_code_fence(multi_fence))?;
+        assert_eq!(
+            last_fence.pointer("/final").and_then(Value::as_u64),
+            Some(2)
         );
         Ok(())
     }

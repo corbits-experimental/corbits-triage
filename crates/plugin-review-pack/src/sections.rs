@@ -1,5 +1,6 @@
 //! Git PR Gather-artifact-to-markdown section renderers feeding [`triage_llm::prefix`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -23,6 +24,7 @@ struct RankedDiffFile<'a> {
 pub const MAX_INLINED_DIFF_BYTES: usize = 256 * 1024;
 const MAX_OMITTED_SUMMARY_FILES: usize = 200;
 const MAX_OVERFLOW_FILE_BYTES: usize = 40 * 1024;
+const MAX_RENDERED_CHANGED_FILES: usize = 120;
 const MIN_OVERFLOW_FILE_BYTES: usize = 12 * 1024;
 
 /// Builds the shared `Audience::Lean` system prompt prefix from `system_base`, `diff`,
@@ -156,16 +158,26 @@ fn render_changed_files_body(changed_files: &ChangedFilesArtifact, diff: &DiffAr
         }
     }
     let mut out = String::new();
-    for entry in &changed_files.files {
+    for entry in changed_files.files.iter().take(MAX_RENDERED_CHANGED_FILES) {
+        let diff_file = by_path.get(entry.path.as_str()).copied();
+        let display_path: Cow<'_, str> = if entry.status == FileStatus::Renamed
+            && let Some(file) = diff_file
+            && let (Some(old), Some(new)) = (file.old_path.as_deref(), file.new_path.as_deref())
+            && old != new
+        {
+            Cow::Owned(format!("{old} -> {new}"))
+        } else {
+            Cow::Borrowed(entry.path.as_str())
+        };
         let _ = write!(
             out,
             "- [{}] {} (+{}/-{})",
             file_status_label(entry.status),
-            entry.path,
+            display_path,
             entry.additions,
             entry.deletions
         );
-        if let Some(file) = by_path.get(entry.path.as_str()) {
+        if let Some(file) = diff_file {
             let ranges: Vec<String> = file
                 .hunks
                 .iter()
@@ -184,6 +196,17 @@ fn render_changed_files_body(changed_files: &ChangedFilesArtifact, diff: &DiffAr
         }
         out.push('\n');
     }
+    let extra = changed_files
+        .files
+        .len()
+        .saturating_sub(MAX_RENDERED_CHANGED_FILES);
+    if extra > 0 {
+        let range = shell_quote(&format!("{}...{}", diff.base_ref, diff.head_ref));
+        let _ = writeln!(
+            out,
+            "- ... and {extra} more changed file(s); run git diff --stat {range}"
+        );
+    }
     out
 }
 
@@ -201,7 +224,7 @@ fn render_diff_body(diff: &DiffArtifact) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        write_diff_file(&mut out, file);
+        write_diff_file(&mut out, file, &diff.base_ref, &diff.head_ref);
         if out.len() > MAX_INLINED_DIFF_BYTES {
             overflowed = true;
             break;
@@ -269,7 +292,7 @@ fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
                 continue;
             }
             let mut block = String::new();
-            write_diff_file(&mut block, item.file);
+            write_diff_file(&mut block, item.file, &diff.base_ref, &diff.head_ref);
             if block.len() <= avail {
                 remaining = remaining.saturating_sub(block.len().saturating_add(sep));
                 inlined.push((item.idx, block));
@@ -319,15 +342,16 @@ fn write_omitted_diffs_footer(
     if !out.is_empty() {
         out.push('\n');
     }
+    let range = shell_quote(&format!("{base_ref}...{head_ref}"));
     let _ = writeln!(
         out,
-        "### Omitted Diffs (inspect via git diff {base_ref}...{head_ref} -- <path>)"
+        "### Omitted Diffs (inspect via git diff {range} -- <path>)"
     );
     for file in omitted.iter().take(MAX_OMITTED_SUMMARY_FILES) {
         let _ = writeln!(
             out,
             "- {} (+{}/-{})",
-            file.display_path().unwrap_or("<unknown>"),
+            format_diff_file_path(file),
             file.additions,
             file.deletions
         );
@@ -336,7 +360,7 @@ fn write_omitted_diffs_footer(
     if extra > 0 {
         let _ = writeln!(
             out,
-            "- ... and {extra} more files; run git diff --stat {base_ref}...{head_ref}"
+            "- ... and {extra} more files; run git diff --stat {range}"
         );
     }
 }
@@ -349,11 +373,21 @@ const fn diff_line_marker(kind: DiffLineKind) -> char {
     }
 }
 
+fn format_diff_file_path(file: &DiffFile) -> Cow<'_, str> {
+    if file.status == FileStatus::Renamed
+        && let (Some(old), Some(new)) = (file.old_path.as_deref(), file.new_path.as_deref())
+        && old != new
+    {
+        return Cow::Owned(format!("{old} -> {new}"));
+    }
+    Cow::Borrowed(file.display_path().unwrap_or("<unknown>"))
+}
+
 fn write_diff_file_header(out: &mut String, file: &DiffFile) {
     let _ = writeln!(
         out,
         "### File: {} ({}, +{}/-{})",
-        file.display_path().unwrap_or("<unknown>"),
+        format_diff_file_path(file),
         file_status_label(file.status),
         file.additions,
         file.deletions
@@ -395,6 +429,19 @@ fn render_diff_file_capped(
         return None;
     }
 
+    let range = shell_quote(&format!("{base_ref}...{head_ref}"));
+    if file.hunks.is_empty() && (file.additions > 0 || file.deletions > 0) {
+        let note = format!(
+            "... [hunks omitted; inspect via git diff {range} -- {}]\n",
+            shell_quote(path)
+        );
+        if block.len().saturating_add(note.len()) > max_bytes {
+            return None;
+        }
+        block.push_str(&note);
+        return Some(block);
+    }
+
     let mut truncated = false;
     'hunks: for h in &file.hunks {
         let hunk_header = format_hunk_header(h);
@@ -421,7 +468,7 @@ fn render_diff_file_capped(
     }
 
     let trailer = format!(
-        "... [truncated; inspect full file diff via git diff {base_ref}...{head_ref} -- {}]\n",
+        "... [truncated; inspect full file diff via git diff {range} -- {}]\n",
         shell_quote(path)
     );
     let content_limit = max_bytes.checked_sub(trailer.len())?;
@@ -453,8 +500,18 @@ fn render_diff_file_capped(
     Some(block)
 }
 
-fn write_diff_file(out: &mut String, file: &DiffFile) {
+fn write_diff_file(out: &mut String, file: &DiffFile, base_ref: &str, head_ref: &str) {
     write_diff_file_header(out, file);
+    if file.hunks.is_empty() && (file.additions > 0 || file.deletions > 0) {
+        let path = file.display_path().unwrap_or("<unknown>");
+        let range = shell_quote(&format!("{base_ref}...{head_ref}"));
+        let _ = writeln!(
+            out,
+            "... [hunks omitted; inspect via git diff {range} -- {}]",
+            shell_quote(path)
+        );
+        return;
+    }
     for h in &file.hunks {
         out.push_str(&format_hunk_header(h));
         for line in &h.lines {
@@ -536,17 +593,15 @@ fn diff_file_tier(file: &DiffFile) -> u8 {
         return 3;
     }
 
-    let is_tier2 = file.status == FileStatus::Deleted
-        || dir.split('/').any(|s| {
-            s.eq_ignore_ascii_case("test")
-                || s.eq_ignore_ascii_case("tests")
-                || s.eq_ignore_ascii_case("__tests__")
-                || s.eq_ignore_ascii_case("__snapshots__")
-                || s.eq_ignore_ascii_case("fixtures")
-                || s.eq_ignore_ascii_case("testdata")
-                || s.eq_ignore_ascii_case("snapshots")
-        })
-        || lower_name.starts_with("test_")
+    let is_tier2 = dir.split('/').any(|s| {
+        s.eq_ignore_ascii_case("test")
+            || s.eq_ignore_ascii_case("tests")
+            || s.eq_ignore_ascii_case("__tests__")
+            || s.eq_ignore_ascii_case("__snapshots__")
+            || s.eq_ignore_ascii_case("fixtures")
+            || s.eq_ignore_ascii_case("testdata")
+            || s.eq_ignore_ascii_case("snapshots")
+    }) || lower_name.starts_with("test_")
         || ext_str == "snap"
         || lower_name.contains(".test.")
         || lower_name.contains(".spec.")
@@ -803,10 +858,10 @@ diff --git a/src/app.rs b/src/app.rs
         assert!(rendered.contains("### File: tests/app_test.rs (modified, +1/-0)\n"));
         assert!(!rendered.contains("### File: vendor/big_bundle.go"));
         assert!(rendered.contains(
-            "### Omitted Diffs (inspect via git diff main...feat/drop-vendor -- <path>)\n"
+            "### Omitted Diffs (inspect via git diff 'main...feat/drop-vendor' -- <path>)\n"
         ));
         assert!(rendered.contains("- vendor/pkg/mod_"));
-        assert!(rendered.contains("more files; run git diff --stat main...feat/drop-vendor\n"));
+        assert!(rendered.contains("more files; run git diff --stat 'main...feat/drop-vendor'\n"));
         assert!(rendered.len() <= MAX_INLINED_DIFF_BYTES + 32 * 1024);
     }
 
@@ -864,7 +919,7 @@ diff --git a/src/app.rs b/src/app.rs
         // Giant Tier 0 file is truncated fairly instead of evicting core siblings or being evicted by tiny docs.
         assert!(rendered.contains("### File: src/core_engine.rs (added, +1600/-0)\n"));
         assert!(rendered.contains(
-            "... [truncated; inspect full file diff via git diff origin/main...feat/big-pr -- 'src/core_engine.rs']\n"
+            "... [truncated; inspect full file diff via git diff 'origin/main...feat/big-pr' -- 'src/core_engine.rs']\n"
         ));
         // Priority Tier 0 configs and all sibling modules stay inlined.
         assert!(rendered.contains("### File: .github/workflows/ci.yml"));
@@ -910,7 +965,10 @@ diff --git a/src/app.rs b/src/app.rs
         assert_eq!(tier("src/service.test.ts", FileStatus::Modified), 2);
         assert_eq!(tier("tests/integration.rs", FileStatus::Modified), 2);
         assert_eq!(tier("fixtures/sample.json", FileStatus::Added), 2);
-        assert_eq!(tier("src/old_file.rs", FileStatus::Deleted), 2);
+        // Deleted production code stays in Tier 0 and deleted docs stay in Tier 1.
+        assert_eq!(tier("src/old_file.rs", FileStatus::Deleted), 0);
+        assert_eq!(tier("docs/old.md", FileStatus::Deleted), 1);
+        assert_eq!(tier("tests/old_test.rs", FileStatus::Deleted), 2);
 
         assert_eq!(tier("Cargo.lock", FileStatus::Modified), 3);
         assert_eq!(tier("package-lock.json", FileStatus::Modified), 3);
@@ -941,7 +999,7 @@ diff --git a/src/service.rs b/src/service.rs
 ",
         );
         let file = parsed.files.first().ok_or("missing parsed diff file")?;
-        let trailer = "... [truncated; inspect full file diff via git diff main...head -- 'src/service.rs']\n";
+        let trailer = "... [truncated; inspect full file diff via git diff 'main...head' -- 'src/service.rs']\n";
         let prefix_with_bare_hunk = "\
 ### File: src/service.rs (modified, +2/-2)
 @@ -1,1 +1,1 @@
@@ -957,5 +1015,63 @@ diff --git a/src/service.rs b/src/service.rs
         assert!(!rendered.contains("@@ -50,1 +50,1 @@"));
         assert!(rendered.ends_with(trailer));
         Ok(())
+    }
+
+    #[test]
+    fn changed_files_caps_at_120_renders_renames_and_empty_hunk_fallback_hint() {
+        let mut entries = Vec::new();
+        let mut diff_files = Vec::new();
+        entries.push(ChangedFileEntry {
+            path: "src/new_name.rs".to_owned(),
+            status: FileStatus::Renamed,
+            additions: 5,
+            deletions: 2,
+        });
+        diff_files.push(DiffFile {
+            old_path: Some("src/old_name.rs".to_owned()),
+            new_path: Some("src/new_name.rs".to_owned()),
+            status: FileStatus::Renamed,
+            additions: 5,
+            deletions: 2,
+            hunks: Vec::new(),
+        });
+        for idx in 1..125_usize {
+            let path = format!("src/f{idx:03}.rs");
+            entries.push(ChangedFileEntry {
+                path: path.clone(),
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 0,
+            });
+            diff_files.push(DiffFile {
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 0,
+                hunks: Vec::new(),
+            });
+        }
+        let changed = ChangedFilesArtifact { files: entries };
+        let diff = DiffArtifact {
+            base_ref: "origin/main".to_owned(),
+            head_ref: "feat/huge".to_owned(),
+            diff: ParsedDiff { files: diff_files },
+        };
+
+        let files_body = render_changed_files_body(&changed, &diff);
+        assert_eq!(files_body.lines().count(), MAX_RENDERED_CHANGED_FILES + 1);
+        assert!(files_body.contains("- [renamed] src/old_name.rs -> src/new_name.rs (+5/-2)"));
+        assert!(files_body.ends_with(
+            "- ... and 5 more changed file(s); run git diff --stat 'origin/main...feat/huge'\n"
+        ));
+
+        let diff_body = render_diff_body(&diff);
+        assert!(
+            diff_body.contains("### File: src/old_name.rs -> src/new_name.rs (renamed, +5/-2)")
+        );
+        assert!(diff_body.contains(
+            "... [hunks omitted; inspect via git diff 'origin/main...feat/huge' -- 'src/new_name.rs']"
+        ));
     }
 }

@@ -1,5 +1,6 @@
 //! CLI argument parsing, composition root, metrics accounting, and report rendering.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -17,7 +18,7 @@ use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
 use plugin_code_graph::CodeGraphPluginPack;
 use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
-use plugin_git::GitPluginPack;
+use plugin_git::{GitGatherConfig, GitPluginPack};
 use plugin_github::GitHubPluginPack;
 use plugin_isolation_apple_container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
@@ -59,6 +60,8 @@ const MAX_CODE_GRAPH_MATCHES_PER_FILE: usize = 2;
 const MAX_DOC_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DOC_FILES: usize = 64;
 const MAX_DOCS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FLOWCHART_NODES: usize = 40;
+const MAX_PROMPT_DOC_BYTES: usize = 128 * 1024;
 
 /// Output format for the rendered CLI review report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,7 +143,7 @@ pub struct ReviewConfig {
         default_missing_value = "true",
         value_parser = bool_flag_parser(
             PrBlockingPolicy::AdvisoryOnly,
-            PrBlockingPolicy::BlockRulesOnly,
+            PrBlockingPolicy::EscalateCritical,
         ),
     )]
     pub blocking_policy: PrBlockingPolicy,
@@ -231,7 +234,7 @@ impl Default for ReviewConfig {
             docs_dir: None,
             delivery: PrDeliveryMode::Both,
             reasoning_effort: None,
-            blocking_policy: PrBlockingPolicy::BlockRulesOnly,
+            blocking_policy: PrBlockingPolicy::EscalateCritical,
             auto_merge_on_clean: false,
             visibility: ActionVisibility::VisibleOnly,
             enable_verifier: true,
@@ -563,8 +566,33 @@ pub fn run_from_env() -> ExitCode {
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
+    let trigger = build_trigger(config, repo_root.clone())?;
+    let policy = build_policy(config);
+    if config
+        .max_review_rounds
+        .is_some_and(|cap| config.review_round > cap)
+    {
+        let router_only = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router());
+        let dispatch = router_only.handle_trigger(&trigger, &policy)?;
+        let report = build_handoff_report(
+            &trigger,
+            policy.hash(),
+            dispatch.direct_outbound,
+            dispatch.direct_shadowed,
+        )?;
+        let duration = started.elapsed();
+        let metrics = InferenceMetrics::default();
+        let rendered = render_cli_report(config.output_format, &report, duration, metrics, 0)?;
+        return Ok(CliReviewOutput {
+            report,
+            duration,
+            metrics,
+            executed_commands: 0,
+            rendered,
+        });
+    }
     let runtime = build_runtime(config, &repo_root)?;
-    execute_review(config, repo_root, &runtime, started)
+    execute_review(config, &trigger, &policy, &runtime, started)
 }
 
 /// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
@@ -581,6 +609,8 @@ pub fn run_review_with_clients(
 ) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
+    let trigger = build_trigger(config, repo_root)?;
+    let policy = build_policy(config);
     let reasoning = config
         .reasoning_effort
         .unwrap_or(ReasoningStrategy::Adaptive);
@@ -589,7 +619,35 @@ pub fn run_review_with_clients(
     let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning)
         .with_turn_budget(turn_budget)
         .with_analyzer_specs(analyzer_specs);
-    execute_review(config, repo_root, &runtime, started)
+    execute_review(config, &trigger, &policy, &runtime, started)
+}
+
+fn build_policy(config: &ReviewConfig) -> Policy<CodePrDomain> {
+    Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        delivery_mode: config.delivery,
+        blocking_policy: config.blocking_policy,
+        auto_merge_on_clean: config.auto_merge_on_clean,
+        max_review_rounds: config.max_review_rounds,
+        ..PrPolicyExt::default()
+    })
+}
+
+fn render_cli_report(
+    format: OutputFormat,
+    report: &ReviewRunReport<CodePrDomain>,
+    duration: Duration,
+    metrics: InferenceMetrics,
+    executed_commands: u64,
+) -> Result<String, CliError> {
+    match format {
+        OutputFormat::Markdown => Ok(render_markdown_report(
+            report,
+            duration,
+            metrics,
+            executed_commands,
+        )),
+        OutputFormat::Json => render_json_report(report, duration, metrics, executed_commands),
+    }
 }
 
 fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
@@ -613,22 +671,14 @@ fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
 
 fn execute_review(
     config: &ReviewConfig,
-    repo_root: PathBuf,
+    trigger: &PrTrigger,
+    policy: &Policy<CodePrDomain>,
     runtime: &RuntimeWiring,
     started: Instant,
 ) -> Result<CliReviewOutput, CliError> {
-    let trigger = build_trigger(config, repo_root)?;
     let engine = build_engine(config, runtime)?;
 
-    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
-        delivery_mode: config.delivery,
-        blocking_policy: config.blocking_policy,
-        auto_merge_on_clean: config.auto_merge_on_clean,
-        max_review_rounds: config.max_review_rounds,
-        ..PrPolicyExt::default()
-    });
-
-    let dispatch = engine.handle_trigger(&trigger, &policy).map_err(|err| {
+    let dispatch = engine.handle_trigger(trigger, policy).map_err(|err| {
         let metrics = runtime.llm.snapshot();
         let executed_commands = runtime.executed_commands();
         CliError::Runtime(format!(
@@ -639,7 +689,7 @@ fn execute_review(
     let report = match dispatch.reviews.into_iter().next() {
         Some(report) => report,
         None => build_handoff_report(
-            &trigger,
+            trigger,
             policy.hash(),
             dispatch.direct_outbound,
             dispatch.direct_shadowed,
@@ -649,12 +699,13 @@ fn execute_review(
     let duration = started.elapsed();
     let metrics = runtime.llm.snapshot();
     let executed_commands = runtime.executed_commands();
-    let rendered = match config.output_format {
-        OutputFormat::Markdown => {
-            render_markdown_report(&report, duration, metrics, executed_commands)
-        }
-        OutputFormat::Json => render_json_report(&report, duration, metrics, executed_commands)?,
-    };
+    let rendered = render_cli_report(
+        config.output_format,
+        &report,
+        duration,
+        metrics,
+        executed_commands,
+    )?;
 
     Ok(CliReviewOutput {
         report,
@@ -837,8 +888,10 @@ fn build_engine(
     }
 
     let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
-        .with_pack(GitPluginPack::new())?
-        .with_pack(DocsPluginPack::new())?;
+        .with_pack(GitPluginPack::new().with_config(
+            GitGatherConfig::new().with_max_flowchart_nodes(Some(MAX_FLOWCHART_NODES)),
+        ))?
+        .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
     if config.gather_packs.dep_delta {
         engine = engine.with_pack(DepDeltaPluginPack::new())?;
     }
@@ -888,6 +941,7 @@ fn build_handoff_report(
             findings: Vec::new(),
             ruled_out: Vec::new(),
             verification: VerificationStatus::NotRun,
+            failed_analyzers: Vec::new(),
         },
         brief: Some(Brief {
             blocking: false,
@@ -910,8 +964,21 @@ fn build_handoff_report(
 }
 
 fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger, CliError> {
+    let _ = git_rev_parse(&repo_root, &config.base_ref)
+        .map_err(|err| CliError::Runtime(format!("failed to resolve --base ref: {err}")))?;
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --head ref: {err}")))?;
+    if let Ok(worktree_head) = git_rev_parse(&repo_root, "HEAD")
+        && worktree_head != head_sha
+    {
+        let wt_short = worktree_head.get(..12).unwrap_or(&worktree_head);
+        let head_short = head_sha.get(..12).unwrap_or(&head_sha);
+        eprintln!(
+            "warning: working tree HEAD ({wt_short}) differs from --head '{}' ({head_short}); \
+             shell file reads inspect the checked-out working tree unless using `git show {head_short}:<path>`",
+            config.head_ref
+        );
+    }
     let pr_body = config
         .pr_body_file
         .as_deref()
@@ -1020,12 +1087,20 @@ fn resolve_turn_budget(
             TurnOverride::Disabled => None,
             TurnOverride::Value(turn) => Some(turn),
         };
-    let wrap_up_turn =
-        match parse_turn_override(config.wrap_up_turn, env_wrap_up, "TRIAGE_WRAP_UP_TURN")? {
-            TurnOverride::Unset => default_wrap_up,
-            TurnOverride::Disabled => None,
-            TurnOverride::Value(turn) => Some(turn),
-        };
+    let effective_env_wrap_up = if config.max_turns == Some(0) && config.wrap_up_turn.is_none() {
+        None
+    } else {
+        env_wrap_up
+    };
+    let wrap_up_turn = match parse_turn_override(
+        config.wrap_up_turn,
+        effective_env_wrap_up,
+        "TRIAGE_WRAP_UP_TURN",
+    )? {
+        TurnOverride::Unset => default_wrap_up,
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(turn) => Some(turn),
+    };
     if max_turns.is_none() && wrap_up_turn.is_some() {
         return Err(CliError::Config(
             "cannot set --wrap-up-turn or TRIAGE_WRAP_UP_TURN when --max-turns is unbounded (0)"
@@ -1101,24 +1176,59 @@ fn read_bounded_utf8_file_with_cap(
     })
 }
 
-fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
-    let Some(docs_dir) = dir else {
-        return Ok(Vec::new());
-    };
-    let canonical_dir = fs::canonicalize(docs_dir).map_err(|err| {
+fn read_truncated_utf8_file(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), CliError> {
+    let file = fs::File::open(path).map_err(|err| {
         CliError::Runtime(format!(
-            "failed to resolve --docs-dir '{}': {err}",
-            docs_dir.display()
+            "failed to read {label} '{}': {err}",
+            path.display()
         ))
     })?;
-    let read_dir = fs::read_dir(&canonical_dir).map_err(|err| {
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to read {label} '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(err) if truncated => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let raw = err.into_bytes();
+            String::from_utf8_lossy(raw.get(..valid_up_to).unwrap_or(&raw)).into_owned()
+        }
+        Err(err) => {
+            return Err(CliError::Runtime(format!(
+                "failed to read {label} '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    Ok((text, truncated))
+}
+
+fn collect_docs_dir_entries(
+    docs_dir: &Path,
+    canonical_dir: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
+    let read_dir = fs::read_dir(canonical_dir).map_err(|err| {
         CliError::Runtime(format!(
             "failed to read --docs-dir '{}': {err}",
             docs_dir.display()
         ))
     })?;
-
-    let mut entries = Vec::new();
+    let mut raw_entries = Vec::new();
     for entry_res in read_dir {
         let path = entry_res
             .map_err(|err| CliError::Runtime(format!("failed iterating --docs-dir: {err}")))?
@@ -1130,65 +1240,87 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
         if !is_doc_ext {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|err| {
-            CliError::Runtime(format!(
-                "failed to inspect doc file '{}': {err}",
+        let canonical_path = match fs::canonicalize(&path) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                eprintln!(
+                    "warning: skipping unreadable doc entry '{}': {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if !canonical_path.starts_with(canonical_dir) {
+            eprintln!(
+                "warning: skipping doc entry '{}' that resolves outside --docs-dir",
                 path.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CliError::Runtime(format!(
-                "rejected symlink '{}' in --docs-dir",
-                path.display()
-            )));
-        }
-        if !meta.is_file() {
+            );
             continue;
         }
-        let canonical_path = fs::canonicalize(&path).map_err(|err| {
-            CliError::Runtime(format!(
-                "failed to resolve doc file '{}': {err}",
-                path.display()
-            ))
-        })?;
-        if !canonical_path.starts_with(&canonical_dir) {
-            return Err(CliError::Runtime(format!(
-                "rejected doc file '{}' outside --docs-dir",
-                path.display()
-            )));
+        if fs::metadata(&canonical_path).is_ok_and(|meta| meta.is_file()) {
+            raw_entries.push((path, canonical_path));
         }
-        if entries.len() >= MAX_DOC_FILES {
-            return Err(CliError::Runtime(format!(
-                "--docs-dir '{}' exceeds maximum of {MAX_DOC_FILES} doc files",
-                docs_dir.display()
-            )));
-        }
-        entries.push(canonical_path);
     }
-    entries.sort();
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen_targets = BTreeSet::new();
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for (entry_path, canonical_path) in raw_entries {
+        if seen_targets.insert(canonical_path.clone()) {
+            entries.push((entry_path, canonical_path));
+        }
+    }
+    Ok(entries)
+}
+
+fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
+    let Some(docs_dir) = dir else {
+        return Ok(Vec::new());
+    };
+    let canonical_dir = fs::canonicalize(docs_dir).map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to resolve --docs-dir '{}': {err}",
+            docs_dir.display()
+        ))
+    })?;
+    let mut entries = collect_docs_dir_entries(docs_dir, &canonical_dir)?;
+
+    if entries.len() > MAX_DOC_FILES {
+        eprintln!(
+            "warning: --docs-dir '{}' contains {} doc files; loading first {MAX_DOC_FILES}",
+            docs_dir.display(),
+            entries.len()
+        );
+        entries.truncate(MAX_DOC_FILES);
+    }
 
     let mut total_bytes: usize = 0;
     let mut docs = Vec::with_capacity(entries.len());
-    for path in entries {
+    for (entry_path, canonical_path) in entries {
+        if total_bytes >= MAX_DOCS_TOTAL_BYTES {
+            eprintln!(
+                "warning: --docs-dir '{}' reached total {MAX_DOCS_TOTAL_BYTES} byte limit; skipping remaining doc files",
+                docs_dir.display()
+            );
+            break;
+        }
         let remaining = MAX_DOCS_TOTAL_BYTES.saturating_sub(total_bytes);
         let limit = MAX_DOC_FILE_BYTES.min(remaining);
-        let content = read_bounded_utf8_file_with_cap(&path, "doc file", limit).map_err(|err| {
-            if remaining < MAX_DOC_FILE_BYTES && err.to_string().contains("exceeds") {
-                CliError::Runtime(format!(
-                    "--docs-dir '{}' exceeds total {MAX_DOCS_TOTAL_BYTES} byte limit",
-                    docs_dir.display()
-                ))
-            } else {
-                err
-            }
-        })?;
+        let (content, truncated) = read_truncated_utf8_file(&canonical_path, "doc file", limit)?;
+        if truncated {
+            eprintln!(
+                "warning: truncated doc file '{}' to {} bytes",
+                entry_path.display(),
+                content.len()
+            );
+        }
         total_bytes = total_bytes.saturating_add(content.len());
-        let stem = path
+        let stem = entry_path
             .file_stem()
             .and_then(OsStr::to_str)
             .unwrap_or("doc")
             .to_owned();
-        let source = path
+        let source = entry_path
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or("doc.md")
@@ -1354,6 +1486,12 @@ fn render_markdown_report(
     {
         let _ = writeln!(out, "- Summary: {}", b.summary);
     }
+    if !report.analyze.failed_analyzers.is_empty() {
+        let _ = writeln!(out, "\n## Failed Analyzers (Partial Review)");
+        for fail in &report.analyze.failed_analyzers {
+            let _ = writeln!(out, "- {}: {}", fail.plugin_id, fail.error);
+        }
+    }
 
     append_markdown_finding_section(&mut out, findings, PrSignalKind::IntentDrift);
     append_markdown_finding_section(&mut out, findings, PrSignalKind::ProductRisk);
@@ -1424,22 +1562,8 @@ fn verification_json(status: &VerificationStatus) -> serde_json::Value {
     }
 }
 
-fn render_json_report(
-    report: &ReviewRunReport<CodePrDomain>,
-    duration: Duration,
-    metrics: InferenceMetrics,
-    executed_commands: u64,
-) -> Result<String, CliError> {
-    let brief = report.brief.as_ref();
-    let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let verification = verification_json(&report.analyze.verification);
-    let route_to_person = match brief.map(|b| &b.outcome) {
-        Some(PrOutcome::RouteToPerson { owner, reason }) => {
-            Some(json!({ "owner": owner, "reason": reason }))
-        }
-        _ => None,
-    };
-    let findings: Vec<_> = findings_slice
+fn render_json_findings(findings_slice: &[BriefFinding<CodePrDomain>]) -> Vec<serde_json::Value> {
+    findings_slice
         .iter()
         .map(|bf| {
             let (path, start_line, end_line) = bf
@@ -1462,7 +1586,25 @@ fn render_json_report(
                 "fixes": &bf.finding.ext.fixes,
             })
         })
-        .collect();
+        .collect()
+}
+
+fn render_json_report(
+    report: &ReviewRunReport<CodePrDomain>,
+    duration: Duration,
+    metrics: InferenceMetrics,
+    executed_commands: u64,
+) -> Result<String, CliError> {
+    let brief = report.brief.as_ref();
+    let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
+    let verification = verification_json(&report.analyze.verification);
+    let route_to_person = match brief.map(|b| &b.outcome) {
+        Some(PrOutcome::RouteToPerson { owner, reason }) => {
+            Some(json!({ "owner": owner, "reason": reason }))
+        }
+        _ => None,
+    };
+    let findings = render_json_findings(findings_slice);
     let per_analyzer: Vec<_> = report
         .analyze
         .per_analyzer
@@ -1495,6 +1637,17 @@ fn render_json_report(
             })
         })
         .collect();
+    let failed_analyzers: Vec<_> = report
+        .analyze
+        .failed_analyzers
+        .iter()
+        .map(|fail| {
+            json!({
+                "plugin": fail.plugin_id.as_str(),
+                "error": &fail.error,
+            })
+        })
+        .collect();
     let hit_tenths = u32::try_from(metrics.cache_hit_tenths_pct()).unwrap_or(1_000);
     let payload = json!({
         "outcome": outcome_label(brief),
@@ -1507,6 +1660,7 @@ fn render_json_report(
         "findings_by_kind": count_finding_kinds(findings_slice),
         "findings": findings,
         "per_analyzer": per_analyzer,
+        "failed_analyzers": failed_analyzers,
         "ruled_out": ruled_out,
         "actions": count_actions(report),
         "metrics": {
@@ -1596,11 +1750,25 @@ mod tests {
                 verifier_max_turns: Some(5),
             })
         );
-        // Reject --wrap-up-turn > 0 when --max-turns is unbounded (0).
+        // Reject --wrap-up-turn > 0 when --max-turns is unbounded (0) from env,
+        // but ignore inherited TRIAGE_WRAP_UP_TURN when CLI explicitly passes --max-turns 0.
         assert!(matches!(
             resolve_turn_budget(&cfg, Some("0"), None, Some("10"), None),
             Err(CliError::Config(msg)) if msg.contains("unbounded")
         ));
+        let cli_unbounded = ReviewConfig {
+            max_turns: Some(0),
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            resolve_turn_budget(&cli_unbounded, None, None, Some("45"), None),
+            Ok(TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            })
+        );
         assert!(resolve_turn_budget(&cfg, Some("abc"), None, None, None).is_err());
         assert!(resolve_turn_budget(&cfg, None, Some("abc"), None, None).is_err());
         assert!(resolve_turn_budget(&cfg, None, None, Some("abc"), None).is_err());
@@ -1742,6 +1910,7 @@ mod tests {
                 findings: Vec::new(),
                 ruled_out: Vec::new(),
                 verification: VerificationStatus::NotRun,
+                failed_analyzers: Vec::new(),
             },
             brief: Some(Brief {
                 blocking: false,
@@ -1828,9 +1997,10 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_utf8_file_and_load_docs_dir_enforce_max_doc_file_bytes()
+    fn read_bounded_utf8_file_and_load_docs_dir_handle_large_files_gracefully()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = env::temp_dir().join(format!("triage-cli-body-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         let ok_path = dir.join("ok.md");
         let big_path = dir.join("oversized.md");
@@ -1839,18 +2009,23 @@ mod tests {
 
         let ok_res = read_bounded_utf8_file(&ok_path, "--pr-body-file");
         let big_res = read_bounded_utf8_file(&big_path, "--pr-body-file");
-        let docs_res = load_docs_dir(Some(&dir));
+        let docs = load_docs_dir(Some(&dir))?;
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(ok_res?, "valid body");
         assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
-        assert!(matches!(docs_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
+        assert_eq!(docs.len(), 2);
+        let oversized = docs
+            .iter()
+            .find(|d| d.id == "oversized")
+            .ok_or("missing truncated oversized doc")?;
+        assert_eq!(oversized.content.len(), MAX_DOC_FILE_BYTES);
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn load_docs_dir_blocks_symlinks_and_enforces_file_count_and_total_byte_caps()
+    fn load_docs_dir_allows_internal_symlinks_skips_escapes_and_caps_counts_gracefully()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
 
@@ -1858,32 +2033,42 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let outside = base.join("outside.md");
         let symlink_dir = base.join("with-symlink");
+        let nested_dir = symlink_dir.join("nested");
         let count_dir = base.join("too-many-files");
         let total_dir = base.join("too-many-bytes");
-        fs::create_dir_all(&symlink_dir)?;
+        fs::create_dir_all(&nested_dir)?;
         fs::create_dir_all(&count_dir)?;
         fs::create_dir_all(&total_dir)?;
 
         fs::write(&outside, "secret outside docs_dir")?;
+        let internal_target = nested_dir.join("spec.md");
+        fs::write(&internal_target, "safe internal spec")?;
         symlink(&outside, symlink_dir.join("escape.md"))?;
-        let symlink_res = load_docs_dir(Some(&symlink_dir));
+        symlink(Path::new("nested/spec.md"), symlink_dir.join("internal.md"))?;
+        let symlink_docs = load_docs_dir(Some(&symlink_dir))?;
 
         for idx in 0..=MAX_DOC_FILES {
             fs::write(count_dir.join(format!("doc-{idx:03}.md")), "ok")?;
         }
-        let count_res = load_docs_dir(Some(&count_dir));
+        let count_docs = load_docs_dir(Some(&count_dir))?;
 
         // 5 files of 2 MiB each = 10 MiB > MAX_DOCS_TOTAL_BYTES (8 MiB).
         let chunk = vec![b'x'; MAX_DOC_FILE_BYTES];
         for idx in 0..5 {
             fs::write(total_dir.join(format!("big-{idx}.md")), &chunk)?;
         }
-        let total_res = load_docs_dir(Some(&total_dir));
+        let total_docs = load_docs_dir(Some(&total_dir))?;
         let _ = fs::remove_dir_all(&base);
 
-        assert!(matches!(symlink_res, Err(CliError::Runtime(msg)) if msg.contains("symlink")));
-        assert!(matches!(count_res, Err(CliError::Runtime(msg)) if msg.contains("maximum")));
-        assert!(matches!(total_res, Err(CliError::Runtime(msg)) if msg.contains("total")));
+        assert_eq!(symlink_docs.len(), 1);
+        assert_eq!(
+            symlink_docs.first().map(|d| d.content.as_str()),
+            Some("safe internal spec")
+        );
+        assert_eq!(count_docs.len(), MAX_DOC_FILES);
+        let loaded_total: usize = total_docs.iter().map(|d| d.content.len()).sum();
+        assert_eq!(loaded_total, MAX_DOCS_TOTAL_BYTES);
+        assert_eq!(total_docs.len(), 4);
         Ok(())
     }
 
@@ -1960,6 +2145,7 @@ mod tests {
                     kept: 4,
                     dismissed: 0,
                 },
+                failed_analyzers: Vec::new(),
             },
             brief: Some(Brief {
                 blocking: false,

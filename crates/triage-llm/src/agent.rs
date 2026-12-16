@@ -14,7 +14,7 @@ use crate::client::{
     TokenUsage, ToolCall,
 };
 use crate::error::LlmError;
-use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
+use crate::json::{is_empty_sse_stream_error, parse_shell_command_args, strip_json_code_fence};
 
 /// Tool feedback returned when the model repeats a previously executed shell command.
 pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
@@ -709,6 +709,46 @@ fn append_next_turn_nudge(
     false
 }
 
+fn resolve_shell_tool_command(call: &ToolCall) -> Result<std::borrow::Cow<'_, str>, String> {
+    if let Some(raw_args) = &call.raw_arguments {
+        parse_shell_command_args(raw_args).map(std::borrow::Cow::Owned).map_err(|detail| {
+            format!(
+                "Error: invalid shell tool arguments ({detail}); expected {{\"command\": \"...\"}}."
+            )
+        })
+    } else {
+        Ok(std::borrow::Cow::Borrowed(call.command.as_str()))
+    }
+}
+
+fn build_isolated_command(
+    config: &AgentLoopConfig,
+    command: &str,
+) -> Result<IsolatedCommand, LlmError> {
+    let mut isolated_cmd = IsolatedCommand::new(command);
+    if let Some(ms) = config.command_timeout_ms {
+        isolated_cmd = isolated_cmd.with_timeout_ms(ms);
+    }
+    if let Some(bytes) = config.max_command_output_bytes {
+        isolated_cmd = isolated_cmd.with_max_output_bytes(bytes);
+    }
+    if let Some(access) = &config.access {
+        match access.decide("shell.exec", command) {
+            AccessDecision::Allow => {}
+            AccessDecision::Deny { reason } => {
+                return Err(LlmError::SandboxViolation {
+                    path: String::new(),
+                    reason,
+                });
+            }
+            AccessDecision::Ask { reason } => {
+                return Err(LlmError::ApprovalRequired { reason });
+            }
+        }
+    }
+    Ok(isolated_cmd)
+}
+
 fn plan_turn_tool_calls(
     config: &AgentLoopConfig,
     seen_commands: &HashSet<String>,
@@ -745,7 +785,19 @@ fn plan_turn_tool_calls(
             )));
             continue;
         }
-        let normalized = call.command.trim();
+        let command_text = match resolve_shell_tool_command(call) {
+            Ok(cmd) => cmd,
+            Err(err_msg) => {
+                had_error = true;
+                all_dup = false;
+                slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                    call.id.clone(),
+                    err_msg,
+                )));
+                continue;
+            }
+        };
+        let normalized = command_text.trim();
         if !normalized.is_empty()
             && (seen_commands.contains(normalized) || planned_in_turn.contains(normalized))
         {
@@ -756,27 +808,7 @@ fn plan_turn_tool_calls(
             )));
             continue;
         }
-        let mut isolated_cmd = IsolatedCommand::new(&call.command);
-        if let Some(ms) = config.command_timeout_ms {
-            isolated_cmd = isolated_cmd.with_timeout_ms(ms);
-        }
-        if let Some(bytes) = config.max_command_output_bytes {
-            isolated_cmd = isolated_cmd.with_max_output_bytes(bytes);
-        }
-        if let Some(access) = &config.access {
-            match access.decide("shell.exec", &call.command) {
-                AccessDecision::Allow => {}
-                AccessDecision::Deny { reason } => {
-                    return Err(LlmError::SandboxViolation {
-                        path: String::new(),
-                        reason,
-                    });
-                }
-                AccessDecision::Ask { reason } => {
-                    return Err(LlmError::ApprovalRequired { reason });
-                }
-            }
-        }
+        let isolated_cmd = build_isolated_command(config, command_text.as_ref())?;
         if let Err(IsolationError::InvalidCommand(reason)) = isolated_cmd.validate() {
             had_error = true;
             all_dup = false;
@@ -793,7 +825,7 @@ fn plan_turn_tool_calls(
         }
         slots.push(PendingToolSlot::Pending {
             id: call.id.clone(),
-            command: call.command.clone(),
+            command: command_text.into_owned(),
         });
         run_calls.push(AgentToolCall {
             id: call.id.clone(),
@@ -2445,6 +2477,59 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(users_42, vec!["task", SOFT_STEER_PROMPT]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_shell_tool_arguments_return_immediate_error_for_self_correction() -> TestResult {
+        let client = MockLlmClient::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_malformed".to_owned(),
+                    name: "shell".to_owned(),
+                    command: String::new(),
+                    raw_arguments: Some("{\"wrong_key\":\"git status\"}".to_owned()),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![test_tool_call("call_fixed", "shell", "git status")],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "{\"findings\":[]}".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]);
+        let isolation = MockIsolation::new(vec![IsolatedOutput {
+            exit_code: 0,
+            stdout: "clean\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+        }]);
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        let res = run_shell_agent_loop(&client, &isolation, "SYS", "TASK", &cfg)?;
+        assert_eq!(res.turns, 3);
+        assert_eq!(res.commands.len(), 1);
+        assert_eq!(res.content, "{\"findings\":[]}");
+        let req2 = client
+            .recorded_requests()
+            .get(1)
+            .cloned()
+            .ok_or("missing turn 2 request")?;
+        let err_msg = req2
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == ChatRole::Tool && m.tool_call_id.as_deref() == Some("call_malformed")
+            })
+            .ok_or("missing tool error message")?;
+        assert!(err_msg.content.contains("invalid shell tool arguments"));
+        assert!(err_msg.content.contains("{\"command\": \"...\"}"));
         Ok(())
     }
 }
