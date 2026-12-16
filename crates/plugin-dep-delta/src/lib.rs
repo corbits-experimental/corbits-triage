@@ -27,7 +27,7 @@ pub const PLUGIN_ID: &str = "triage.dep_delta";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "native")]
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v2";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-dep-delta:gather:v3";
 #[cfg(feature = "native")]
 const MANIFEST_PATHSPECS: &[&str] = &[
     "*package.json",
@@ -38,7 +38,23 @@ const MANIFEST_PATHSPECS: &[&str] = &[
     "*Gemfile",
     "*pom.xml",
 ];
+#[cfg(feature = "native")]
+const MAX_PROBE_OUTPUT_BYTES: u64 = 4096;
+#[cfg(feature = "native")]
+const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
 const NPM_IGNORED: &str = "author description engines license main module name node npm packageManager pnpm private type types version yarn";
+const ROOT_RUNTIME_FILES: &[&str] = &[
+    ".python-version",
+    "pyproject.toml",
+    ".node-version",
+    ".nvmrc",
+    "package.json",
+    ".ruby-version",
+    "Gemfile.lock",
+    "go.mod",
+    "rust-toolchain.toml",
+    "Cargo.toml",
+];
 const TOML_IGNORED: &str = "build-backend debug description edition homepage level license license-file lto name opt-level panic path priority publish readme repository requires-python resolver rust-version strip unsafe_code version";
 const VERSION_PREFIXES: &str = "catalog: file: git+ github: link: npm: workspace:";
 
@@ -73,39 +89,79 @@ pub struct DepChange {
     pub major_bump: bool,
 }
 
+/// Pinned repository runtime or toolchain version extracted from a root manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePin {
+    pub ecosystem: String,
+    pub version: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+}
+
 /// Lean dependency-delta artifact (`triage.dep_delta/git.dep_delta`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepDeltaArtifact {
     pub changes: Vec<DepChange>,
+    #[serde(default)]
+    pub runtimes: Vec<RuntimePin>,
 }
 
 impl DepDeltaArtifact {
-    /// Renders this dependency delta as a clean markdown table.
+    /// Renders this dependency delta and runtime summary as markdown.
     #[must_use]
     pub fn render_markdown(&self) -> String {
-        if self.changes.is_empty() {
+        if self.changes.is_empty() && self.runtimes.is_empty() {
             return "No dependency changes detected.".to_owned();
         }
         format!("## Dependency Changes\n\n{}", self.render_markdown_body())
     }
 
-    fn render_markdown_body(&self) -> String {
-        let mut out = String::from(
-            "| Ecosystem | Manifest | Package | Change | Old | New | Major |\n\
-             | --- | --- | --- | --- | --- | --- | --- |",
-        );
-        for c in &self.changes {
-            let _ = write!(
-                out,
-                "\n| {} | {} | {} | {} | {} | {} | {} |",
-                sanitize_md(&c.ecosystem),
-                sanitize_md(&c.manifest_path),
-                sanitize_md(&c.name),
-                c.kind.as_str(),
-                sanitize_md(c.old_version.as_deref().unwrap_or("-")),
-                sanitize_md(c.new_version.as_deref().unwrap_or("-")),
-                if c.major_bump { "yes" } else { "no" },
+    /// Renders the markdown body without a top-level `##` heading for [`ContextSection`] embedding.
+    #[must_use]
+    pub fn render_markdown_body(&self) -> String {
+        let mut out = String::new();
+        if !self.changes.is_empty() {
+            out.push_str(
+                "| Ecosystem | Manifest | Package | Change | Old | New | Major |\n\
+                 | --- | --- | --- | --- | --- | --- | --- |",
             );
+            for c in &self.changes {
+                let _ = write!(
+                    out,
+                    "\n| {} | {} | {} | {} | {} | {} | {} |",
+                    sanitize_md(&c.ecosystem),
+                    sanitize_md(&c.manifest_path),
+                    sanitize_md(&c.name),
+                    c.kind.as_str(),
+                    sanitize_md(c.old_version.as_deref().unwrap_or("-")),
+                    sanitize_md(c.new_version.as_deref().unwrap_or("-")),
+                    if c.major_bump { "yes" } else { "no" },
+                );
+            }
+        }
+        if !self.runtimes.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("### Runtime & Toolchain Versions\n");
+            for rt in &self.runtimes {
+                let eco = sanitize_md(&rt.ecosystem);
+                let ver = sanitize_md(&rt.version);
+                let src = sanitize_md(&rt.source);
+                match rt.host_version.as_deref() {
+                    Some(host) if !host.is_empty() && host != rt.version => {
+                        let host_clean = sanitize_md(host);
+                        let _ = write!(
+                            out,
+                            "\n- {eco}: {ver} (from {src}; host sandbox has {host_clean} — do not claim APIs from {ver} are missing based on sandbox runtime errors)",
+                        );
+                    }
+                    _ => {
+                        let _ = write!(out, "\n- {eco}: {ver} (from {src})");
+                    }
+                }
+            }
         }
         out
     }
@@ -157,13 +213,26 @@ impl DepDeltaGatherer {
     ///
     /// Returns [`StageError`] if serializing [`DepDeltaArtifact`] fails.
     pub fn gather_from_diff(&self, diff: &ParsedDiff) -> Result<ArtifactBatch, StageError> {
+        self.gather_from_diff_with_runtimes(diff, Vec::new())
+    }
+
+    /// Builds the [`ArtifactBatch`] for `diff` and pre-extracted `runtimes` without subprocess I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if serializing [`DepDeltaArtifact`] fails.
+    pub fn gather_from_diff_with_runtimes(
+        &self,
+        diff: &ParsedDiff,
+        runtimes: Vec<RuntimePin>,
+    ) -> Result<ArtifactBatch, StageError> {
         let mut changes = extract_dep_deltas(diff);
         if let Some(limit) = self.max_changes {
             changes.truncate(limit);
         }
-        let artifact = DepDeltaArtifact { changes };
+        let artifact = DepDeltaArtifact { changes, runtimes };
         let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
-        if artifact.changes.is_empty() {
+        if artifact.changes.is_empty() && artifact.runtimes.is_empty() {
             builder.put(&artifact)?;
         } else {
             builder.put_with_section(
@@ -195,12 +264,23 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
             let lim = self
                 .max_changes
                 .map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
-            Some(ContentHash::from_parts(&[
+            let mut file_hashes: Vec<(&'static str, ContentHash)> = Vec::new();
+            for &filename in ROOT_RUNTIME_FILES {
+                if let Some(content) = read_root_file_bounded(&meta.review.repo_root, filename) {
+                    file_hashes.push((filename, ContentHash::from_bytes(content.as_bytes())));
+                }
+            }
+            let mut parts: Vec<&[u8]> = vec![
                 CACHE_INPUT_DOMAIN,
                 diff_base.as_bytes(),
                 head.as_bytes(),
                 lim.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice),
-            ]))
+            ];
+            for (name, hash) in &file_hashes {
+                parts.push(name.as_bytes());
+                parts.push(hash.as_str().as_bytes());
+            }
+            Some(ContentHash::from_parts(&parts))
         }
         #[cfg(not(feature = "native"))]
         {
@@ -229,7 +309,8 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
                 Err(GitError::OutputLimitExceeded { .. }) => ParsedDiff::default(),
                 Err(e) => return Err(StageError::execution("gather", e.to_string())),
             };
-            self.gather_from_diff(&parsed)
+            let runtimes = detect_repo_runtimes(&meta.review.repo_root);
+            self.gather_from_diff_with_runtimes(&parsed, runtimes)
         }
         #[cfg(not(feature = "native"))]
         {
@@ -549,4 +630,473 @@ fn parse_major(spec: &str) -> Option<u64> {
 
 fn sanitize_md(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// Deterministically extracts runtime and toolchain version pins from root manifest contents.
+#[must_use]
+pub fn extract_runtime_pins(files: &[(&str, &str)]) -> Vec<RuntimePin> {
+    let by_name: BTreeMap<&str, &str> = files.iter().copied().collect();
+    let mut pins = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &filename in ROOT_RUNTIME_FILES {
+        let Some(&content) = by_name.get(filename) else {
+            continue;
+        };
+        for (ecosystem, version) in parse_runtime_file(filename, content) {
+            if seen.insert(ecosystem.clone()) {
+                pins.push(RuntimePin {
+                    ecosystem,
+                    version,
+                    source: filename.to_owned(),
+                    host_version: None,
+                });
+            }
+        }
+    }
+    pins
+}
+
+fn parse_runtime_file(filename: &str, content: &str) -> Vec<(String, String)> {
+    match filename {
+        ".python-version" => parse_first_version_line(content)
+            .map(|v| vec![("python".to_owned(), v)])
+            .unwrap_or_default(),
+        "pyproject.toml" => parse_pyproject_python(content)
+            .map(|v| vec![("python".to_owned(), v)])
+            .unwrap_or_default(),
+        ".node-version" | ".nvmrc" => parse_first_version_line(content)
+            .map(|v| vec![("node".to_owned(), v)])
+            .unwrap_or_default(),
+        "package.json" => parse_package_json_runtimes(content),
+        ".ruby-version" => parse_first_version_line(content)
+            .map(|v| vec![("ruby".to_owned(), v)])
+            .unwrap_or_default(),
+        "Gemfile.lock" => parse_gemfile_lock_runtimes(content),
+        "go.mod" => parse_go_mod_runtime(content)
+            .map(|v| vec![("go".to_owned(), v)])
+            .unwrap_or_default(),
+        "rust-toolchain.toml" => parse_rust_toolchain_toml(content)
+            .map(|v| vec![("rust".to_owned(), v)])
+            .unwrap_or_default(),
+        "Cargo.toml" => parse_cargo_toml_runtime(content)
+            .map(|v| vec![("rust".to_owned(), v)])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_first_version_line(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let trimmed = line.split('#').next().unwrap_or(line).trim();
+        (!trimmed.is_empty() && trimmed.chars().all(|c| !c.is_control() && c != '\u{FFFD}'))
+            .then(|| trimmed.to_owned())
+    })
+}
+
+fn parse_pyproject_python(content: &str) -> Option<String> {
+    if let Ok(table) = toml::from_str::<toml::Table>(content) {
+        if let Some(v) = table
+            .get("project")
+            .and_then(|p| p.get("requires-python"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(v.to_owned());
+        }
+        for key in ["requires-python", "python_version"] {
+            if let Some(v) = table
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_owned());
+            }
+        }
+        if let Some(tools) = table.get("tool").and_then(toml::Value::as_table) {
+            for tool_val in tools.values() {
+                for key in ["requires-python", "python_version"] {
+                    if let Some(v) = tool_val
+                        .get(key)
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(v.to_owned());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    scan_toml_string_key(content, "requires-python")
+        .or_else(|| scan_toml_string_key(content, "python_version"))
+}
+
+fn parse_package_json_runtimes(content: &str) -> Vec<(String, String)> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(node) = val
+        .get("engines")
+        .and_then(|e| e.get("node"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(("node".to_owned(), node.to_owned()));
+    }
+    if let Some(pm) = val
+        .get("packageManager")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        && let Some((tool, raw_ver)) = pm.split_once('@')
+    {
+        let tool = tool.trim();
+        let ver = raw_ver.split('+').next().unwrap_or(raw_ver).trim();
+        if !tool.is_empty() && !ver.is_empty() {
+            out.push((tool.to_owned(), ver.to_owned()));
+        }
+    }
+    if let Some(bun) = val
+        .get("engines")
+        .and_then(|e| e.get("bun"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !out.iter().any(|(eco, _)| eco == "bun")
+    {
+        out.push(("bun".to_owned(), bun.to_owned()));
+    }
+    out
+}
+
+fn parse_gemfile_lock_runtimes(content: &str) -> Vec<(String, String)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Gem,
+        GemSpecs,
+        RubyVersion,
+    }
+
+    let mut section = Section::Other;
+    let mut ruby_ver: Option<String> = None;
+    let mut rails_ver: Option<String> = None;
+    let mut rspec_ver: Option<String> = None;
+    let mut rspec_core_ver: Option<String> = None;
+
+    for line in content.lines() {
+        if !line.starts_with([' ', '\t']) {
+            section = match line.trim() {
+                "GEM" => Section::Gem,
+                "RUBY VERSION" => Section::RubyVersion,
+                _ => Section::Other,
+            };
+            continue;
+        }
+        match section {
+            Section::Gem if line.trim() == "specs:" => section = Section::GemSpecs,
+            Section::GemSpecs => {
+                if let Some(rest) = line.strip_prefix("    ")
+                    && !rest.starts_with(' ')
+                    && let Some((name, after)) = rest.split_once(" (")
+                    && let Some((ver, _)) = after.split_once(')')
+                    && !ver.trim().is_empty()
+                {
+                    match name {
+                        "rails" if rails_ver.is_none() => rails_ver = Some(ver.trim().to_owned()),
+                        "rspec" if rspec_ver.is_none() => rspec_ver = Some(ver.trim().to_owned()),
+                        "rspec-core" if rspec_core_ver.is_none() => {
+                            rspec_core_ver = Some(ver.trim().to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Section::RubyVersion => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && ruby_ver.is_none() {
+                    let ver = trimmed.strip_prefix("ruby ").unwrap_or(trimmed).trim();
+                    if !ver.is_empty() {
+                        ruby_ver = Some(ver.to_owned());
+                    }
+                }
+            }
+            Section::Other | Section::Gem => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(v) = ruby_ver {
+        out.push(("ruby".to_owned(), v));
+    }
+    if let Some(v) = rails_ver {
+        out.push(("rails".to_owned(), v));
+    }
+    if let Some(v) = rspec_ver.or(rspec_core_ver) {
+        out.push(("rspec".to_owned(), v));
+    }
+    out
+}
+
+fn parse_go_mod_runtime(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let clean = line.split("//").next().unwrap_or(line).trim();
+        let mut parts = clean.split_whitespace();
+        if parts.next() == Some("go")
+            && let Some(ver) = parts.next()
+            && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return Some(ver.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_rust_toolchain_toml(content: &str) -> Option<String> {
+    if let Ok(table) = toml::from_str::<toml::Table>(content) {
+        return table
+            .get("toolchain")
+            .and_then(|t| t.get("channel"))
+            .or_else(|| table.get("channel"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    scan_toml_string_key(content, "channel")
+}
+
+fn parse_cargo_toml_runtime(content: &str) -> Option<String> {
+    let (rust_ver, edition) = if let Ok(table) = toml::from_str::<toml::Table>(content) {
+        let pkg = table.get("package");
+        let ws_pkg = table.get("workspace").and_then(|w| w.get("package"));
+        let lookup = |key: &str| -> Option<String> {
+            pkg.and_then(|p| p.get(key))
+                .and_then(toml::Value::as_str)
+                .or_else(|| {
+                    ws_pkg
+                        .and_then(|p| p.get(key))
+                        .and_then(toml::Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        (lookup("rust-version"), lookup("edition"))
+    } else {
+        (
+            scan_toml_string_key(content, "rust-version"),
+            scan_toml_string_key(content, "edition"),
+        )
+    };
+    match (rust_ver, edition) {
+        (Some(rv), Some(ed)) => Some(format!("{rv} (edition {ed})")),
+        (Some(rv), None) => Some(rv),
+        (None, Some(ed)) => Some(format!("edition {ed}")),
+        (None, None) => None,
+    }
+}
+
+fn scan_toml_string_key(content: &str, key: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+            && let Some((val, _)) = take_any_quoted(rhs.trim_start())
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(any(feature = "native", test))]
+fn parse_major_minor(spec: &str) -> Option<(u64, u64)> {
+    let clause = spec.split([',', '|']).next().unwrap_or(spec).trim();
+    if clause.is_empty() || clause.starts_with(['<', '!']) {
+        return None;
+    }
+    let stripped = clause.trim_start_matches(['^', '~', '=', '>', ' ']);
+    let stripped = strip_runtime_prefix(stripped);
+    let token = stripped.split_whitespace().next().unwrap_or(stripped);
+    let mut parts = token.split('.');
+    let major = parse_leading_u64(parts.next()?)?;
+    if let Some(minor_raw) = parts.next() {
+        let minor = parse_leading_u64(minor_raw)?;
+        return Some((major, minor));
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((major, 0));
+    }
+    None
+}
+
+#[cfg(any(feature = "native", test))]
+fn strip_runtime_prefix(s: &str) -> &str {
+    for prefix in ["python-", "ruby-", "go", "v", "V"] {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+#[cfg(any(feature = "native", test))]
+fn parse_leading_u64(s: &str) -> Option<u64> {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    s.get(..end)?.parse::<u64>().ok()
+}
+
+#[cfg(any(feature = "native", test))]
+fn extract_host_version_str(output: &str) -> Option<String> {
+    let first_line = output.lines().find(|l| !l.trim().is_empty())?;
+    for raw in first_line.split_whitespace() {
+        let token = strip_runtime_prefix(raw.trim_matches(|c: char| c == ',' || c == ';'));
+        if let Some((maj, rest)) = token.split_once('.')
+            && !maj.is_empty()
+            && maj.bytes().all(|b| b.is_ascii_digit())
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(any(feature = "native", test))]
+fn is_host_older(host_ver: &str, repo_ver: &str) -> bool {
+    matches!(
+        (parse_major_minor(host_ver), parse_major_minor(repo_ver)),
+        (Some(host), Some(repo)) if host < repo
+    )
+}
+
+#[cfg(feature = "native")]
+fn detect_repo_runtimes(repo_root: &Path) -> Vec<RuntimePin> {
+    let mut loaded: Vec<(&'static str, String)> = Vec::new();
+    for &filename in ROOT_RUNTIME_FILES {
+        if let Some(content) = read_root_file_bounded(repo_root, filename) {
+            loaded.push((filename, content));
+        }
+    }
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(name, body)| (*name, body.as_str()))
+        .collect();
+    let mut pins = extract_runtime_pins(&refs);
+    for pin in &mut pins {
+        if let Some(host_ver) = probe_host_version(&pin.ecosystem)
+            && is_host_older(&host_ver, &pin.version)
+        {
+            pin.host_version = Some(host_ver);
+        }
+    }
+    pins
+}
+
+#[cfg(feature = "native")]
+fn read_root_file_bounded(repo_root: &Path, filename: &str) -> Option<String> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    let file = File::open(repo_root.join(filename)).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_RUNTIME_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(feature = "native")]
+fn probe_host_version(ecosystem: &str) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let (bin, args): (&str, &[&str]) = match ecosystem {
+        "python" => ("python3", &["--version"]),
+        "node" => ("node", &["--version"]),
+        "bun" => ("bun", &["--version"]),
+        "ruby" => ("ruby", &["--version"]),
+        "go" => ("go", &["version"]),
+        "rust" => ("rustc", &["--version"]),
+        _ => return None,
+    };
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout
+            .take(MAX_PROBE_OUTPUT_BYTES)
+            .read_to_end(&mut stdout_buf);
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr
+            .take(MAX_PROBE_OUTPUT_BYTES)
+            .read_to_end(&mut stderr_buf);
+    }
+    let Ok(status) = child.wait() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    if !status.success() {
+        return None;
+    }
+    let stdout_str = String::from_utf8_lossy(&stdout_buf);
+    extract_host_version_str(&stdout_str).or_else(|| {
+        let stderr_str = String::from_utf8_lossy(&stderr_buf);
+        extract_host_version_str(&stderr_str)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_version_extraction_and_major_minor_comparison() {
+        assert_eq!(
+            extract_host_version_str("Python 3.9.6\n").as_deref(),
+            Some("3.9.6")
+        );
+        assert_eq!(
+            extract_host_version_str("v22.11.0\n").as_deref(),
+            Some("22.11.0")
+        );
+        assert_eq!(
+            extract_host_version_str("go version go1.23.4 darwin/arm64\n").as_deref(),
+            Some("1.23.4")
+        );
+        assert_eq!(
+            extract_host_version_str("ruby 2.6.10p210 (2022-04-12)\n").as_deref(),
+            Some("2.6.10p210")
+        );
+        assert_eq!(
+            extract_host_version_str("rustc 1.91.0 (abc 2025-10-28)\n").as_deref(),
+            Some("1.91.0")
+        );
+
+        assert!(is_host_older("3.9.6", "3.13.1"));
+        assert!(is_host_older("3.9.6", ">=3.13"));
+        assert!(!is_host_older("3.13.0", "3.13.1"));
+        assert!(!is_host_older("3.14.0", "3.13.1"));
+        assert!(!is_host_older("1.91.0", "edition 2024"));
+        assert!(!is_host_older("3.9.6", "<3.12"));
+    }
 }

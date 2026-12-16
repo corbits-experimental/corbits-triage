@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugin_dep_delta::{
-    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaPluginPack, PLUGIN_ID, extract_dep_deltas,
+    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaPluginPack, PLUGIN_ID, RuntimePin,
+    extract_dep_deltas, extract_runtime_pins,
 };
 use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
@@ -542,6 +543,12 @@ fn dep_delta_artifact_codec_round_trip() -> TestResult {
                 major_bump: false,
             },
         ],
+        runtimes: vec![RuntimePin {
+            ecosystem: "python".to_owned(),
+            version: "3.13.1".to_owned(),
+            source: ".python-version".to_owned(),
+            host_version: Some("3.9.6".to_owned()),
+        }],
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
@@ -618,4 +625,145 @@ diff --git a/package.json b/package.json
             },
         ]
     );
+}
+
+#[test]
+fn parses_root_runtime_and_toolchain_pins() {
+    let pin = |eco: &str, ver: &str, src: &str| RuntimePin {
+        ecosystem: eco.to_owned(),
+        version: ver.to_owned(),
+        source: src.to_owned(),
+        host_version: None,
+    };
+
+    // `.python-version` takes precedence over `pyproject.toml` when both exist.
+    let both_py = extract_runtime_pins(&[
+        (
+            "pyproject.toml",
+            "[project]\nrequires-python = \">=3.13\"\n",
+        ),
+        (".python-version", "\n# pinned\n3.13.1\n"),
+    ]);
+    assert_eq!(both_py, vec![pin("python", "3.13.1", ".python-version")]);
+
+    // `pyproject.toml` alone extracts `requires-python` (and falls back to `python_version`).
+    let pyproj = extract_runtime_pins(&[(
+        "pyproject.toml",
+        "[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n",
+    )]);
+    assert_eq!(pyproj, vec![pin("python", ">=3.13", "pyproject.toml")]);
+
+    // Multi-ecosystem root manifests.
+    let multi = extract_runtime_pins(&[
+        (
+            "package.json",
+            r#"{"engines":{"node":">=22.0.0"},"packageManager":"bun@1.1.38+sha256.abc"}"#,
+        ),
+        ("go.mod", "module example.com/svc\n\ngo 1.23.4 // min\n"),
+        (
+            "Cargo.toml",
+            "[workspace.package]\nrust-version = \"1.91\"\nedition = \"2024\"\n",
+        ),
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    rails (8.0.1)\n      activesupport (= 8.0.1)\n    rspec (3.13.0)\n\nRUBY VERSION\n   ruby 3.3.4p94\n",
+        ),
+    ]);
+    assert_eq!(
+        multi,
+        vec![
+            pin("node", ">=22.0.0", "package.json"),
+            pin("bun", "1.1.38", "package.json"),
+            pin("ruby", "3.3.4p94", "Gemfile.lock"),
+            pin("rails", "8.0.1", "Gemfile.lock"),
+            pin("rspec", "3.13.0", "Gemfile.lock"),
+            pin("go", "1.23.4", "go.mod"),
+            pin("rust", "1.91 (edition 2024)", "Cargo.toml"),
+        ]
+    );
+}
+
+#[test]
+fn render_markdown_body_warns_only_on_host_sandbox_mismatch() {
+    let artifact = DepDeltaArtifact {
+        changes: Vec::new(),
+        runtimes: vec![
+            RuntimePin {
+                ecosystem: "python".to_owned(),
+                version: "3.13.1".to_owned(),
+                source: ".python-version".to_owned(),
+                host_version: Some("3.9.6".to_owned()),
+            },
+            RuntimePin {
+                ecosystem: "go".to_owned(),
+                version: "1.23.4".to_owned(),
+                source: "go.mod".to_owned(),
+                host_version: Some("1.23.4".to_owned()),
+            },
+            RuntimePin {
+                ecosystem: "rust".to_owned(),
+                version: "1.91 (edition 2024)".to_owned(),
+                source: "Cargo.toml".to_owned(),
+                host_version: None,
+            },
+        ],
+    };
+
+    let body = artifact.render_markdown_body();
+    assert!(body.starts_with("### Runtime & Toolchain Versions\n"));
+    assert!(body.contains(
+        "- python: 3.13.1 (from .python-version; host sandbox has 3.9.6 — do not claim APIs from 3.13.1 are missing based on sandbox runtime errors)"
+    ));
+    assert!(body.contains("\n- go: 1.23.4 (from go.mod)"));
+    assert!(!body.contains("go: 1.23.4 (from go.mod; host sandbox"));
+    assert!(body.contains("\n- rust: 1.91 (edition 2024) (from Cargo.toml)"));
+}
+
+#[test]
+fn gather_emits_runtime_section_even_without_dependency_diff_changes() -> TestResult {
+    let tmp = TempDir::new("plugin-dep-delta-runtimes")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.13.1\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join("app.py"), "x = 2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "touch non-manifest file"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(DepDeltaPluginPack::new())?;
+    engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    engine.handle_trigger(make_trigger("run-py", repo, &base_sha, &head_sha)?, &policy)?;
+    let (artifact, sections) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("LeanOnly analyzer should have observed DepDeltaArtifact")?;
+
+    assert_eq!(artifact.changes, Vec::new());
+    assert_eq!(artifact.runtimes.len(), 1);
+    let py = artifact.runtimes.first().ok_or("missing python runtime")?;
+    assert_eq!(py.ecosystem, "python");
+    assert_eq!(py.version, "3.13.1");
+    assert_eq!(py.source, ".python-version");
+
+    assert_eq!(sections.len(), 1);
+    let sec = sections.first().ok_or("missing context section")?;
+    assert_eq!(sec.heading, "Dependency Deltas");
+    assert!(sec.body.contains("### Runtime & Toolchain Versions"));
+    assert!(sec.body.contains("- python: 3.13.1 (from .python-version"));
+    assert!(!sec.body.contains("| Ecosystem |"));
+    Ok(())
 }
