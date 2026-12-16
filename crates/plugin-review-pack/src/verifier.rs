@@ -42,10 +42,9 @@ const MAX_PEER_RULED_OUT_ENTRIES: usize = 12;
 const MAX_PEER_RULED_OUT_REASON_CHARS: usize = 320;
 
 const VERIFIER_DISMISSAL_GATES: &str = "\
-Dismiss a finding ONLY when concrete evidence proves one of these four gates:
-1. Surrounding guards, types, schemas, control flow, diff history, linked specs, or runtime output disprove the claim.
-2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible.
-3. It is speculative noise, a cosmetic nitpick, a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.
+1. Concrete evidence from surrounding guards, types, schemas, control flow, diff history, linked specs, or runtime output disproves the claim.
+2. For `defect` findings (or path-dependent claims), concrete evidence proves the code path is unreachable or the trigger is impossible.
+3. It is speculative noise, a cosmetic nitpick, a vanishingly narrow millisecond timing race between rare actions, an unavoidable cross-service transaction boundary, or defensive boilerplate (extra guards whose fix adds more complexity than real-world risk; never apply this clause to real product risks, timeout bugs, or contract bugs).
 4. It duplicates or substantially overlaps a stronger kept finding on the same root cause or overlapping lines across lenses or kinds (keep the single strongest copy with the highest severity and most precise anchor and evidence, and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
 
 const VERIFIER_KINDS_GUIDE: &str = "\
@@ -175,9 +174,9 @@ impl LlmSkepticVerifierBackend {
 
 fn build_verifier_task_instructions(with_shell: bool) -> String {
     let sources = if with_shell {
-        "the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace"
+        "the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer ruled-out notes (treat as leads to verify against code, never as proof), and the full read-only repository checkout in your workspace"
     } else {
-        "the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs"
+        "the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer ruled-out notes (treat as leads to verify against code, never as proof)"
     };
     let baseline_hint = if with_shell {
         " (or `git show <base>:<path>`)"
@@ -205,7 +204,6 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
          You are now acting as the Triage Skeptic Verifier.\n\
          Verify every candidate finding below against {sources}.\n\
          {VERIFIER_KINDS_GUIDE}\n\
-         {VERIFIER_DISMISSAL_GATES}\n\
          Apply these six verification rules:\n\
          - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
          - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
@@ -213,6 +211,8 @@ fn build_verifier_task_instructions(with_shell: bool) -> String {
          - Sibling test check (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`): before keeping any behavioral or runtime claim (whether `defect`, `product_risk`, or `intent_drift`), {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
          - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
          - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
+         Keep every evidenced finding that is not disproved by one of these four gates:\n\
+         {VERIFIER_DISMISSAL_GATES}\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
@@ -382,7 +382,10 @@ fn append_peer_ruled_out_section(
     if lines.is_empty() {
         return;
     }
-    out.push_str("\n### Peer Analyzer Disproofs (overlapping files)\n");
+    out.push_str(
+        "\n### Peer Analyzer Ruled-Out Notes (Leads to Cross-Check — Verify Directly on Disk Before Dismissing)\n\
+         Peer analyzers can be wrong; treat these notes only as leads and verify each claimed guard, condition, or behavior directly against the actual code before dismissing any candidate.\n",
+    );
     for line in lines {
         out.push_str(&line);
         out.push('\n');
@@ -811,7 +814,9 @@ mod tests {
         let mut out = String::new();
         append_peer_ruled_out_section(&mut out, &candidates, &ruled_out);
 
-        assert!(out.starts_with("\n### Peer Analyzer Disproofs (overlapping files)\n"));
+        assert!(out.starts_with(
+            "\n### Peer Analyzer Ruled-Out Notes (Leads to Cross-Check — Verify Directly on Disk Before Dismissing)\n"
+        ));
         assert!(!out.contains("src/other.rs"));
         assert!(!out.contains("unrelated file disproof"));
         assert!(!out.contains("unanchored disproof"));

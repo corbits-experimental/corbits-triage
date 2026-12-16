@@ -2100,7 +2100,9 @@ fn assert_verifier_peer_ruled_out_and_kv_parity(recorded: &[ChatRequest]) -> Tes
         .ok_or("missing verifier user prompt")?
         .content
         .as_str();
-    assert!(verifier_user.contains("### Peer Analyzer Disproofs (overlapping files)"));
+    assert!(verifier_user.contains(
+        "### Peer Analyzer Ruled-Out Notes (Leads to Cross-Check — Verify Directly on Disk Before Dismissing)"
+    ));
     assert_eq!(
         verifier_user
             .matches("Confirmed unit test covers empty input returning 443.")
