@@ -12,7 +12,7 @@ use triage_git::artifacts::{
 };
 use triage_git::diff::{ParsedDiff, parse_unified_diff};
 use triage_git::git::{
-    DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff_bounded,
+    DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff_bounded_with_context,
     git_diff_range_name_only, git_diff_summary_parsed, git_log_oneline, git_merge_base,
     git_resolve_branch_ref, git_resolve_diff_base, git_rev_list_count, git_rev_parse,
 };
@@ -26,7 +26,9 @@ use triage_proto::stages::{GatherPlugin, RunMeta};
 use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v8";
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
+const DEFAULT_DIFF_CONTEXT_LINES: u32 = 3;
 /// Default upper bound on inline-parsed unified `git diff` bytes (64 MiB) when `max_diff_bytes` is `None`.
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 64 * 1024 * 1024;
 const LINEAGE_SECTION_TITLE: &str = "Git & Stack Lineage";
@@ -35,6 +37,9 @@ const MAX_CLUSTERS: usize = 24;
 const MAX_LINEAGE_COMMITS: usize = 30;
 const MAX_STACK_FILES: usize = 40;
 const MIN_FILES_FOR_CLUSTERS: usize = 16;
+const WIDE_DIFF_CONTEXT_LINES: u32 = 10;
+const WIDE_DIFF_MAX_BYTES: usize = 128 * 1024;
+const WIDE_DIFF_MAX_FILES: usize = 60;
 
 /// Optional resource limits for [`GitContextGatherPlugin`] (`max_diff_bytes: None` defaults to
 /// [`DEFAULT_MAX_DIFF_BYTES`]; `max_flowchart_nodes: None` = unlimited).
@@ -127,7 +132,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             [self.config.max_diff_bytes, self.config.max_flowchart_nodes]
                 .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
         let mut parts: Vec<&[u8]> = vec![
-            b"plugin-git:gather:v7",
+            CACHE_INPUT_DOMAIN,
             base_sha.as_bytes(),
             diff_base.as_bytes(),
             head_sha.as_bytes(),
@@ -146,22 +151,12 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
     fn gather(&self, meta: &RunMeta<CodePrDomain>) -> Result<ArtifactBatch, StageError> {
         let r = &meta.review;
         let diff_base = git_resolve_diff_base(&r.repo_root, &r.base_ref, &r.head_ref);
-        let parsed = match git_diff_bounded(
+        let parsed = gather_parsed_diff(
             &r.repo_root,
             &diff_base,
             &r.head_ref,
             self.config.max_diff_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
-        ) {
-            Ok(raw_diff) => parse_unified_diff(&raw_diff),
-            Err(GitError::OutputLimitExceeded { .. }) => git_diff_summary_parsed(
-                &r.repo_root,
-                &diff_base,
-                &r.head_ref,
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )
-            .map_err(|err| StageError::execution("gather", err.to_string()))?,
-            Err(err) => return Err(StageError::execution("gather", err.to_string())),
-        };
+        )?;
         let changed_files = extract_changed_files(&parsed);
         let flowchart = build_mermaid_flowchart(&changed_files, self.config.max_flowchart_nodes);
         let diff_artifact = DiffArtifact {
@@ -186,6 +181,46 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             builder.put(&lineage)?;
         }
         Ok(builder.finish())
+    }
+}
+
+fn gather_parsed_diff(
+    repo_root: &Path,
+    diff_base: &str,
+    head_ref: &str,
+    max_diff_bytes: usize,
+) -> Result<ParsedDiff, StageError> {
+    let wide_cap = max_diff_bytes.min(WIDE_DIFF_MAX_BYTES);
+    match git_diff_bounded_with_context(
+        repo_root,
+        diff_base,
+        head_ref,
+        WIDE_DIFF_CONTEXT_LINES,
+        wide_cap,
+    ) {
+        Ok(raw_diff) => {
+            let parsed = parse_unified_diff(&raw_diff);
+            if parsed.files.len() <= WIDE_DIFF_MAX_FILES {
+                return Ok(parsed);
+            }
+        }
+        Err(GitError::OutputLimitExceeded { .. }) => {}
+        Err(err) => return Err(StageError::execution("gather", err.to_string())),
+    }
+
+    match git_diff_bounded_with_context(
+        repo_root,
+        diff_base,
+        head_ref,
+        DEFAULT_DIFF_CONTEXT_LINES,
+        max_diff_bytes,
+    ) {
+        Ok(raw_diff) => Ok(parse_unified_diff(&raw_diff)),
+        Err(GitError::OutputLimitExceeded { .. }) => {
+            git_diff_summary_parsed(repo_root, diff_base, head_ref, DEFAULT_MAX_OUTPUT_BYTES)
+                .map_err(|err| StageError::execution("gather", err.to_string()))
+        }
+        Err(err) => Err(StageError::execution("gather", err.to_string())),
     }
 }
 

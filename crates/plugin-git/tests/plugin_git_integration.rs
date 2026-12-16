@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +14,7 @@ use triage_git::CodePrDomain;
 use triage_git::artifacts::{
     ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact, LineageArtifact,
 };
-use triage_git::diff::FileStatus;
+use triage_git::diff::{DiffLineKind, FileStatus};
 use triage_git::domain::{LinkedDoc, PrEvent, PrReviewContext, PrTrigger};
 use triage_git::git::{git_diff_parsed, git_rev_parse};
 use triage_proto::artifact::{
@@ -912,5 +913,112 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
             .ends_with("- ... and 3 more change cluster(s)\n")
     );
 
+    Ok(())
+}
+
+#[test]
+fn small_pr_diff_includes_wide_ten_line_context() -> TestResult {
+    let tmp = TempDir::new("plugin-git-wide-context")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    let mut base_src = String::new();
+    for line in 1..=32_u32 {
+        let _ = writeln!(base_src, "let line_{line:02} = {line};");
+    }
+    fs::write(repo.join("src/guard.rs"), &base_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let head_src = base_src.replace("let line_20 = 20;", "let line_20 = 999;");
+    fs::write(repo.join("src/guard.rs"), head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "edit line 20"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (diff, _, _) = gather_snapshot_via_engine(repo, &base_sha, &head_sha)?;
+    let file = diff
+        .diff
+        .files
+        .first()
+        .ok_or("expected one diff file for src/guard.rs")?;
+    let hunk = file.hunks.first().ok_or("expected one diff hunk")?;
+    assert_eq!(hunk.new_line_range(), Some((10, 30)));
+    for ctx_line in 11..=14_u32 {
+        assert!(
+            hunk.lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Context && l.new_line == Some(ctx_line)),
+            "expected -U10 context line {ctx_line} above edit"
+        );
+    }
+    assert!(
+        hunk.lines
+            .iter()
+            .all(|l| l.new_line != Some(9) && l.new_line != Some(31))
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_wide_diff_falls_back_to_three_line_context() -> TestResult {
+    let tmp = TempDir::new("plugin-git-wide-fallback")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    let padding = "x".repeat(380);
+    let mut base_src = String::new();
+    let mut head_src = String::new();
+    for section in 0..20_u32 {
+        for offset in 1..=30_u32 {
+            let line_no = section * 30 + offset;
+            let _ = writeln!(base_src, "let line_{line_no:04} = \"{padding}\";");
+            if offset == 15 {
+                let _ = writeln!(head_src, "let line_{line_no:04} = \"changed_{padding}\";");
+            } else {
+                let _ = writeln!(head_src, "let line_{line_no:04} = \"{padding}\";");
+            }
+        }
+    }
+    fs::write(repo.join("src/big.rs"), &base_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join("src/big.rs"), &head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "20 scattered edits"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (diff, _, _) = gather_snapshot_via_engine(repo, &base_sha, &head_sha)?;
+    let file = diff
+        .diff
+        .files
+        .first()
+        .ok_or("expected one diff file for src/big.rs")?;
+    assert_eq!(file.hunks.len(), 20);
+    let first_hunk = file.hunks.first().ok_or("expected first hunk")?;
+    assert_eq!(first_hunk.new_line_range(), Some((12, 18)));
+    assert!(
+        first_hunk
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Context && l.new_line == Some(12))
+    );
+    assert!(
+        first_hunk
+            .lines
+            .iter()
+            .all(|l| l.new_line != Some(11) && l.new_line != Some(19))
+    );
     Ok(())
 }

@@ -287,7 +287,29 @@ pub fn git_diff_bounded(
     head_ref: &str,
     max_bytes: usize,
 ) -> Result<String, GitError> {
-    git_diff_bounded_paths(repo_root, base_ref, head_ref, &[], max_bytes)
+    git_diff_bounded_with_context(repo_root, base_ref, head_ref, 3, max_bytes)
+}
+
+/// Runs `git diff --unified=<context_lines> <base_ref> <head_ref> --` capped at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] on invalid refs, git command failure, limit overflow, or non-UTF-8 output.
+pub fn git_diff_bounded_with_context(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    context_lines: u32,
+    max_bytes: usize,
+) -> Result<String, GitError> {
+    git_diff_bounded_paths_with_context(
+        repo_root,
+        base_ref,
+        head_ref,
+        &[],
+        context_lines,
+        max_bytes,
+    )
 }
 
 /// Runs `git diff --unified=3 <base_ref> <head_ref> -- <pathspecs...>` capped at `max_bytes`.
@@ -302,8 +324,20 @@ pub fn git_diff_bounded_paths(
     pathspecs: &[&str],
     max_bytes: usize,
 ) -> Result<String, GitError> {
+    git_diff_bounded_paths_with_context(repo_root, base_ref, head_ref, pathspecs, 3, max_bytes)
+}
+
+fn git_diff_bounded_paths_with_context(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    pathspecs: &[&str],
+    context_lines: u32,
+    max_bytes: usize,
+) -> Result<String, GitError> {
     validate_git_ref(base_ref)?;
     validate_git_ref(head_ref)?;
+    let unified_arg = format!("--unified={context_lines}");
     let mut args = vec![
         "-c",
         "core.quotePath=false",
@@ -317,7 +351,7 @@ pub fn git_diff_bounded_paths(
         "--no-textconv",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--unified=3",
+        unified_arg.as_str(),
         base_ref,
         head_ref,
         "--",
