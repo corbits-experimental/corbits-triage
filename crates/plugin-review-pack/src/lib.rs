@@ -10,7 +10,7 @@ pub mod verifier;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
-use triage_llm::agent::AgentLoopConfig;
+use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
 use triage_llm::client::{LlmClient, ReasoningEffort};
 use triage_proto::PluginPack;
 use triage_proto::builtin::verifier::SkepticVerifierPostHook;
@@ -248,10 +248,10 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             match self.verifier_max_turns {
                 VerifierMaxTurns::Inherit => {}
                 VerifierMaxTurns::Bounded(limit) => {
-                    vcfg = vcfg.with_turn_budget(Some(limit), None, None);
+                    apply_derived_max_turns(&mut vcfg, Some(limit));
                 }
                 VerifierMaxTurns::Unlimited => {
-                    vcfg = vcfg.with_turn_budget(None, None, None);
+                    apply_derived_max_turns(&mut vcfg, None);
                 }
             }
             vcfg.reasoning_effort = effort;
@@ -277,5 +277,94 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             LlmBriefSynthesizer::new(self.client, brief_model).with_reasoning_effort(brief_effort),
         );
         Ok(())
+    }
+}
+
+/// Rescales `config` to `new_max_turns` while preserving milestones that were explicitly disabled
+/// (`None`) on a previously bounded budget.
+pub(crate) fn apply_derived_max_turns(config: &mut AgentLoopConfig, new_max_turns: Option<usize>) {
+    if config.max_turns == new_max_turns {
+        return;
+    }
+    let (prev_default_steer, prev_default_wrap) = config
+        .max_turns
+        .map_or((None, None), default_turn_milestones);
+    let steer_disabled = prev_default_steer.is_some() && config.soft_steer_turn.is_none();
+    let wrap_disabled = prev_default_wrap.is_some() && config.wrap_up_turn.is_none();
+    config.max_turns = new_max_turns;
+    if let Some(limit) = new_max_turns {
+        let (default_steer, default_wrap) = default_turn_milestones(limit);
+        config.soft_steer_turn = if steer_disabled { None } else { default_steer };
+        config.wrap_up_turn = if wrap_disabled { None } else { default_wrap };
+    } else {
+        config.soft_steer_turn = None;
+        config.wrap_up_turn = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_derived_max_turns_preserves_disabled_milestones_and_scales_enabled_ones() {
+        let mut standard = AgentLoopConfig::new("m").with_turn_budget(Some(50), None, None);
+        apply_derived_max_turns(&mut standard, Some(25));
+        assert_eq!(
+            (
+                standard.max_turns,
+                standard.soft_steer_turn,
+                standard.wrap_up_turn
+            ),
+            (Some(25), Some(12), Some(20))
+        );
+
+        let mut steer_off = AgentLoopConfig::new("m")
+            .with_turn_budget(Some(50), None, None)
+            .with_soft_steer_turn(None);
+        apply_derived_max_turns(&mut steer_off, Some(25));
+        assert_eq!(
+            (
+                steer_off.max_turns,
+                steer_off.soft_steer_turn,
+                steer_off.wrap_up_turn
+            ),
+            (Some(25), None, Some(20))
+        );
+
+        let mut both_off = AgentLoopConfig::new("m")
+            .with_turn_budget(Some(50), None, None)
+            .with_soft_steer_turn(None)
+            .with_wrap_up_turn(None);
+        apply_derived_max_turns(&mut both_off, Some(20));
+        assert_eq!(
+            (
+                both_off.max_turns,
+                both_off.soft_steer_turn,
+                both_off.wrap_up_turn
+            ),
+            (Some(20), None, None)
+        );
+
+        let mut from_default = AgentLoopConfig::new("m");
+        apply_derived_max_turns(&mut from_default, Some(25));
+        assert_eq!(
+            (
+                from_default.max_turns,
+                from_default.soft_steer_turn,
+                from_default.wrap_up_turn
+            ),
+            (Some(25), Some(12), Some(20))
+        );
+
+        apply_derived_max_turns(&mut standard, None);
+        assert_eq!(
+            (
+                standard.max_turns,
+                standard.soft_steer_turn,
+                standard.wrap_up_turn
+            ),
+            (None, None, None)
+        );
     }
 }

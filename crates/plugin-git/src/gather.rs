@@ -27,6 +27,8 @@ use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
+/// Default upper bound on captured unified `git diff` bytes (32 MiB) when `max_diff_bytes` is `None`.
+pub const DEFAULT_MAX_DIFF_BYTES: usize = 32 * 1024 * 1024;
 const LINEAGE_SECTION_TITLE: &str = "Git & Stack Lineage";
 const MAX_CLUSTER_FILES: usize = 12;
 const MAX_LINEAGE_COMMITS: usize = 30;
@@ -52,7 +54,8 @@ pub fn extract_changed_files(diff: &ParsedDiff) -> ChangedFilesArtifact {
     ChangedFilesArtifact { files }
 }
 
-/// Optional resource limits for [`GitContextGatherPlugin`] (`None` = unlimited).
+/// Optional resource limits for [`GitContextGatherPlugin`] (`max_diff_bytes: None` defaults to
+/// [`DEFAULT_MAX_DIFF_BYTES`]; `max_flowchart_nodes: None` = unlimited).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GitGatherConfig {
     pub max_diff_bytes: Option<usize>,
@@ -164,7 +167,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             &r.repo_root,
             &diff_base,
             &r.head_ref,
-            self.config.max_diff_bytes.unwrap_or(usize::MAX),
+            self.config.max_diff_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
         )
         .map_err(|err| StageError::execution("gather", err.to_string()))?;
         let parsed = parse_unified_diff(&raw_diff);

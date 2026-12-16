@@ -360,6 +360,20 @@ fn write_diff_file_header(out: &mut String, file: &DiffFile) {
     );
 }
 
+fn shell_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len().saturating_add(2));
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn format_hunk_header(hunk: &DiffHunk) -> String {
     format!(
         "@@ -{},{} +{},{} @@\n",
@@ -407,7 +421,8 @@ fn render_diff_file_capped(
     }
 
     let trailer = format!(
-        "... [truncated; inspect full file diff via git diff {base_ref}...{head_ref} -- {path}]\n"
+        "... [truncated; inspect full file diff via git diff {base_ref}...{head_ref} -- {}]\n",
+        shell_quote(path)
     );
     let content_limit = max_bytes.checked_sub(trailer.len())?;
     let cut = block
@@ -482,8 +497,10 @@ fn diff_file_tier(file: &DiffFile) -> u8 {
         s.eq_ignore_ascii_case("vendor")
             || s.eq_ignore_ascii_case("node_modules")
             || s.eq_ignore_ascii_case("generated")
+            || s.eq_ignore_ascii_case("__generated__")
             || s.eq_ignore_ascii_case("dist")
-            || s.eq_ignore_ascii_case("build")
+            || s.eq_ignore_ascii_case("target")
+            || s.eq_ignore_ascii_case(".next")
     }) || matches!(
         ext_str,
         "lock"
@@ -541,7 +558,6 @@ fn diff_file_tier(file: &DiffFile) -> u8 {
     let is_tier0_config = lower_path.starts_with(".github/workflows/")
         || lower_path.contains("/.github/workflows/")
         || ext_str == "sql"
-        || lower_name.starts_with(".dependency-cruiser.")
         || lower_name == "dockerfile"
         || lower_name.starts_with("dockerfile.")
         || lower_name.ends_with(".dockerfile");
@@ -828,7 +844,7 @@ diff --git a/src/app.rs b/src/app.rs
             added_diff_file("src/core_engine.rs".to_owned(), 1_600, &wide_line),
             added_diff_file(".github/workflows/ci.yml".to_owned(), 30, "step"),
             added_diff_file("db/migrations/001_init.sql".to_owned(), 30, "SELECT 1"),
-            added_diff_file(".dependency-cruiser.cjs".to_owned(), 20, "rule"),
+            added_diff_file("Dockerfile".to_owned(), 20, "RUN true"),
         ];
         for idx in 0..10_u32 {
             files.push(added_diff_file(
@@ -848,12 +864,12 @@ diff --git a/src/app.rs b/src/app.rs
         // Giant Tier 0 file is truncated fairly instead of evicting core siblings or being evicted by tiny docs.
         assert!(rendered.contains("### File: src/core_engine.rs (added, +1600/-0)\n"));
         assert!(rendered.contains(
-            "... [truncated; inspect full file diff via git diff origin/main...feat/big-pr -- src/core_engine.rs]\n"
+            "... [truncated; inspect full file diff via git diff origin/main...feat/big-pr -- 'src/core_engine.rs']\n"
         ));
         // Priority Tier 0 configs and all sibling modules stay inlined.
         assert!(rendered.contains("### File: .github/workflows/ci.yml"));
         assert!(rendered.contains("### File: db/migrations/001_init.sql"));
-        assert!(rendered.contains("### File: .dependency-cruiser.cjs"));
+        assert!(rendered.contains("### File: Dockerfile"));
         assert!(rendered.contains("### File: src/small_helper.rs"));
         for idx in 0..10_u32 {
             assert!(
@@ -878,12 +894,12 @@ diff --git a/src/app.rs b/src/app.rs
         };
 
         assert_eq!(tier("src/service.rs", FileStatus::Modified), 0);
+        assert_eq!(tier("build/release.ts", FileStatus::Modified), 0);
         assert_eq!(
             tier(".github/workflows/release.yml", FileStatus::Modified),
             0
         );
         assert_eq!(tier("migrations/001.sql", FileStatus::Added), 0);
-        assert_eq!(tier(".dependency-cruiser.json", FileStatus::Modified), 0);
         assert_eq!(tier("Dockerfile.prod", FileStatus::Modified), 0);
 
         assert_eq!(tier("README.md", FileStatus::Modified), 1);
@@ -900,8 +916,12 @@ diff --git a/src/app.rs b/src/app.rs
         assert_eq!(tier("package-lock.json", FileStatus::Modified), 3);
         assert_eq!(tier("bun.lock", FileStatus::Modified), 3);
         assert_eq!(tier("dist/bundle.js", FileStatus::Added), 3);
+        assert_eq!(tier("target/debug/app.rs", FileStatus::Added), 3);
+        assert_eq!(tier(".next/server/app.js", FileStatus::Added), 3);
+        assert_eq!(tier("__generated__/schema.ts", FileStatus::Added), 3);
         assert_eq!(tier("assets/logo.svg", FileStatus::Added), 3);
         assert_eq!(tier("data/export.csv", FileStatus::Added), 3);
+        assert_eq!(shell_quote("src/a b's.rs"), "'src/a b'\\''s.rs'");
     }
 
     #[test]
@@ -921,8 +941,7 @@ diff --git a/src/service.rs b/src/service.rs
 ",
         );
         let file = parsed.files.first().ok_or("missing parsed diff file")?;
-        let trailer =
-            "... [truncated; inspect full file diff via git diff main...head -- src/service.rs]\n";
+        let trailer = "... [truncated; inspect full file diff via git diff main...head -- 'src/service.rs']\n";
         let prefix_with_bare_hunk = "\
 ### File: src/service.rs (modified, +2/-2)
 @@ -1,1 +1,1 @@

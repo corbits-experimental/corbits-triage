@@ -411,7 +411,6 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     let v: Value = serde_json::from_str(rendered)?;
     for (ptr, expected) in [
         ("/outcome", "AuthorFix"),
-        ("/verification_status", "verified"),
         ("/verification/status", "verified"),
         ("/findings/0/kind", "defect"),
         ("/findings/0/rule", "triage.review.logic/test-edge-case"),
@@ -442,10 +441,6 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
         assert_eq!(v.pointer(ptr).and_then(Value::as_str), Some(expected));
     }
     assert_eq!(v.pointer("/blocking").and_then(Value::as_bool), Some(false));
-    assert!(
-        v.pointer("/verification_reason")
-            .is_some_and(Value::is_null)
-    );
     assert_eq!(
         v.pointer("/verification/kept").and_then(Value::as_u64),
         Some(1)

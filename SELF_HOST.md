@@ -82,11 +82,11 @@ Use CLI flags to control review rounds, PR context, comment delivery, and report
 
 - `--review-round <N>`: Current pull request review round (default `1`, minimum `1`).
 - `--max-review-rounds <N>`: Maximum automatic review rounds before human handoff (default `2`; pass `0` for unlimited). When `--review-round` exceeds `--max-review-rounds`, Stage 1 skips automated analysis and emits a human handoff summary.
-- `--max-turns <N>`, `--steer-turn <N>`, `--wrap-up-turn <N>`, `--verifier-max-turns <N>`: Configure the agent exploration and wrap-up turn budget (`25 / 45 / 50` default for every analyzer lens and `12 / 20 / 25` default for the skeptic verifier; pass `0` to disable a cap or milestone).
+- `--max-turns <N>`, `--steer-turn <N>`, `--wrap-up-turn <N>`, `--verifier-max-turns <N>`: Configure the agent exploration and wrap-up turn budget (`25 / 45 / 50` default for every analyzer lens and `12 / 20 / 25` default for the skeptic verifier, capped to `--max-turns` when unset; pass `0` to disable a cap or milestone; `--wrap-up-turn` requires a bounded `--max-turns`).
 - `--lenses <LIST>` and `--disable-lenses <LIST>`: Enable or skip comma-separated review lenses (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`, or full `triage.review.<lens>` IDs); overrides `TRIAGE_LENSES` and `TRIAGE_DISABLE_LENSES`.
 - `--json`: Emit a structured JSON report instead of Markdown.
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
-- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files (up to 2 MiB per file) into Stage 2.
+- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files (up to 64 files, 2 MiB per file, 8 MiB total; symlinks are rejected) into Stage 2.
 - `--pr-title <TITLE>` and `--pr-body-file <FILE>`: Pass pull request title and body text (up to 2 MiB) into Stage 2.
 
 Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
@@ -102,8 +102,8 @@ Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `
 | `TRIAGE_TIMEOUT_SECS` | None | `300` | Per-request HTTP timeout in seconds. |
 | `TRIAGE_MAX_TURNS` | None | `50` | Maximum shell tool turns per analyzer run across all lenses (`0` disables the turn cap). Overridden by `--max-turns`. |
 | `TRIAGE_STEER_TURN` | None | `25` (`max_turns / 2`) | Completed-turn milestone for the soft check-in prompt (`0` disables the check-in). Overridden by `--steer-turn`. |
-| `TRIAGE_WRAP_UP_TURN` | None | `45` (`max_turns - 5`) | Completed-turn milestone for the remaining-turns wrap-up warning (`0` disables the warning). Overridden by `--wrap-up-turn`. |
-| `TRIAGE_VERIFIER_MAX_TURNS` | None | `25` | Maximum shell tool turns for the skeptic verifier (default check-in `12`, wrap-up `20`; `0` disables the turn cap). Overridden by `--verifier-max-turns`. |
+| `TRIAGE_WRAP_UP_TURN` | None | `45` (`max_turns - 5`) | Completed-turn milestone for the remaining-turns wrap-up warning (`0` disables the warning; requires a bounded `max_turns`). Overridden by `--wrap-up-turn`. |
+| `TRIAGE_VERIFIER_MAX_TURNS` | None | `25` (capped to `max_turns`) | Maximum shell tool turns for the skeptic verifier (default check-in `12`, wrap-up `20`; `0` disables the turn cap). Overridden by `--verifier-max-turns`. |
 | `TRIAGE_REASONING_EFFORT` | None | `adaptive` | Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Overridden by `--reasoning-effort`. |
 | `TRIAGE_LENSES` | None | All 7 lenses | Comma-separated review lenses to enable (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--lenses`. |
 | `TRIAGE_DISABLE_LENSES` | None | None | Comma-separated review lenses to skip (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--disable-lenses`. |

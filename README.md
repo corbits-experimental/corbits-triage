@@ -19,7 +19,7 @@ cargo run --release -p triage-cli -- review \
   --head HEAD
 ```
 
-Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), review round caps, and test/Wasm verification commands.
+Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), lens selection (`--lenses`, `--disable-lenses`), turn budgets (`--max-turns`, `--steer-turn`, `--wrap-up-turn`, `--verifier-max-turns`), review round caps, and test/Wasm verification commands.
 
 ## Workspace
 

@@ -33,7 +33,7 @@ use triage_git::domain::{
     PrReviewContext, PrSignalKind, PrTrigger,
 };
 use triage_git::git::git_rev_parse;
-use triage_llm::agent::AgentLoopConfig;
+use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
 use triage_llm::client::{
     ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient, ReasoningEffort,
 };
@@ -57,6 +57,8 @@ const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
 const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
 const MAX_CODE_GRAPH_MATCHES_PER_FILE: usize = 2;
 const MAX_DOC_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DOC_FILES: usize = 64;
+const MAX_DOCS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Output format for the rendered CLI review report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -673,21 +675,21 @@ struct TurnBudget {
 
 impl TurnBudget {
     fn into_agent_config(self, model: String) -> AgentLoopConfig {
-        AgentLoopConfig::new(model)
-            .with_turn_budget(self.max_turns, self.soft_steer_turn, self.wrap_up_turn)
-            .with_soft_steer_turn(self.soft_steer_turn)
-            .with_wrap_up_turn(self.wrap_up_turn)
+        let mut config = AgentLoopConfig::new(model);
+        config.max_turns = self.max_turns;
+        config.soft_steer_turn = self.soft_steer_turn;
+        config.wrap_up_turn = self.wrap_up_turn;
+        config
     }
 }
 
 impl Default for TurnBudget {
     fn default() -> Self {
-        let defaults =
-            AgentLoopConfig::new("_").with_turn_budget(Some(DEFAULT_MAX_TURNS), None, None);
+        let (soft_steer_turn, wrap_up_turn) = default_turn_milestones(DEFAULT_MAX_TURNS);
         Self {
-            max_turns: defaults.max_turns,
-            soft_steer_turn: defaults.soft_steer_turn,
-            wrap_up_turn: defaults.wrap_up_turn,
+            max_turns: Some(DEFAULT_MAX_TURNS),
+            soft_steer_turn,
+            wrap_up_turn,
             verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
         }
     }
@@ -1011,25 +1013,31 @@ fn resolve_turn_budget(
         TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
-    let defaults = AgentLoopConfig::new("_").with_turn_budget(max_turns, None, None);
+    let (default_steer, default_wrap_up) = max_turns.map_or((None, None), default_turn_milestones);
     let soft_steer_turn =
         match parse_turn_override(config.steer_turn, env_steer, "TRIAGE_STEER_TURN")? {
-            TurnOverride::Unset => defaults.soft_steer_turn,
+            TurnOverride::Unset => default_steer,
             TurnOverride::Disabled => None,
             TurnOverride::Value(turn) => Some(turn),
         };
     let wrap_up_turn =
         match parse_turn_override(config.wrap_up_turn, env_wrap_up, "TRIAGE_WRAP_UP_TURN")? {
-            TurnOverride::Unset => defaults.wrap_up_turn,
+            TurnOverride::Unset => default_wrap_up,
             TurnOverride::Disabled => None,
             TurnOverride::Value(turn) => Some(turn),
         };
+    if max_turns.is_none() && wrap_up_turn.is_some() {
+        return Err(CliError::Config(
+            "cannot set --wrap-up-turn or TRIAGE_WRAP_UP_TURN when --max-turns is unbounded (0)"
+                .to_owned(),
+        ));
+    }
     let verifier_max_turns = match parse_turn_override(
         config.verifier_max_turns,
         env_verifier,
         "TRIAGE_VERIFIER_MAX_TURNS",
     )? {
-        TurnOverride::Unset => max_turns.map(|_| DEFAULT_VERIFIER_MAX_TURNS),
+        TurnOverride::Unset => max_turns.map(|limit| limit.min(DEFAULT_VERIFIER_MAX_TURNS)),
         TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
@@ -1055,13 +1063,21 @@ fn env_non_empty(key: &str) -> Option<String> {
 }
 
 fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, CliError> {
+    read_bounded_utf8_file_with_cap(path, label, MAX_DOC_FILE_BYTES)
+}
+
+fn read_bounded_utf8_file_with_cap(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<String, CliError> {
     let file = fs::File::open(path).map_err(|err| {
         CliError::Runtime(format!(
             "failed to read {label} '{}': {err}",
             path.display()
         ))
     })?;
-    let cap = u64::try_from(MAX_DOC_FILE_BYTES)
+    let cap = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut bytes = Vec::new();
@@ -1071,9 +1087,9 @@ fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, CliError> 
             path.display()
         ))
     })?;
-    if bytes.len() > MAX_DOC_FILE_BYTES {
+    if bytes.len() > max_bytes {
         return Err(CliError::Runtime(format!(
-            "{label} '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
+            "{label} '{}' exceeds {max_bytes} byte limit",
             path.display()
         )));
     }
@@ -1089,7 +1105,13 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
     let Some(docs_dir) = dir else {
         return Ok(Vec::new());
     };
-    let read_dir = fs::read_dir(docs_dir).map_err(|err| {
+    let canonical_dir = fs::canonicalize(docs_dir).map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to resolve --docs-dir '{}': {err}",
+            docs_dir.display()
+        ))
+    })?;
+    let read_dir = fs::read_dir(&canonical_dir).map_err(|err| {
         CliError::Runtime(format!(
             "failed to read --docs-dir '{}': {err}",
             docs_dir.display()
@@ -1101,19 +1123,66 @@ fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
         let path = entry_res
             .map_err(|err| CliError::Runtime(format!("failed iterating --docs-dir: {err}")))?
             .path();
-        if path.is_file()
-            && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
-            })
-        {
-            entries.push(path);
+        let is_doc_ext = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt"));
+        if !is_doc_ext {
+            continue;
         }
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed to inspect doc file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CliError::Runtime(format!(
+                "rejected symlink '{}' in --docs-dir",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let canonical_path = fs::canonicalize(&path).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed to resolve doc file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if !canonical_path.starts_with(&canonical_dir) {
+            return Err(CliError::Runtime(format!(
+                "rejected doc file '{}' outside --docs-dir",
+                path.display()
+            )));
+        }
+        if entries.len() >= MAX_DOC_FILES {
+            return Err(CliError::Runtime(format!(
+                "--docs-dir '{}' exceeds maximum of {MAX_DOC_FILES} doc files",
+                docs_dir.display()
+            )));
+        }
+        entries.push(canonical_path);
     }
     entries.sort();
 
+    let mut total_bytes: usize = 0;
     let mut docs = Vec::with_capacity(entries.len());
     for path in entries {
-        let content = read_bounded_utf8_file(&path, "doc file")?;
+        let remaining = MAX_DOCS_TOTAL_BYTES.saturating_sub(total_bytes);
+        let limit = MAX_DOC_FILE_BYTES.min(remaining);
+        let content = read_bounded_utf8_file_with_cap(&path, "doc file", limit).map_err(|err| {
+            if remaining < MAX_DOC_FILE_BYTES && err.to_string().contains("exceeds") {
+                CliError::Runtime(format!(
+                    "--docs-dir '{}' exceeds total {MAX_DOCS_TOTAL_BYTES} byte limit",
+                    docs_dir.display()
+                ))
+            } else {
+                err
+            }
+        })?;
+        total_bytes = total_bytes.saturating_add(content.len());
         let stem = path
             .file_stem()
             .and_then(OsStr::to_str)
@@ -1329,43 +1398,29 @@ fn render_markdown_report(
     out.trim_end().to_owned()
 }
 
-fn verification_json(
-    status: &VerificationStatus,
-) -> (&'static str, Option<&str>, serde_json::Value) {
+fn verification_json(status: &VerificationStatus) -> serde_json::Value {
     match status {
-        VerificationStatus::NotRun => (
-            "not_run",
-            None,
-            json!({
-                "status": "not_run",
-                "kept": null,
-                "dismissed": null,
-                "raw_count": null,
-                "reason": null,
-            }),
-        ),
-        VerificationStatus::Verified { kept, dismissed } => (
-            "verified",
-            None,
-            json!({
-                "status": "verified",
-                "kept": kept,
-                "dismissed": dismissed,
-                "raw_count": kept.saturating_add(*dismissed),
-                "reason": null,
-            }),
-        ),
-        VerificationStatus::FallbackPreservedRaw { reason, raw_count } => (
-            "fallback_preserved_raw",
-            Some(reason.as_str()),
-            json!({
-                "status": "fallback_preserved_raw",
-                "kept": null,
-                "dismissed": null,
-                "raw_count": raw_count,
-                "reason": reason,
-            }),
-        ),
+        VerificationStatus::NotRun => json!({
+            "status": "not_run",
+            "kept": null,
+            "dismissed": null,
+            "raw_count": null,
+            "reason": null,
+        }),
+        VerificationStatus::Verified { kept, dismissed } => json!({
+            "status": "verified",
+            "kept": kept,
+            "dismissed": dismissed,
+            "raw_count": kept.saturating_add(*dismissed),
+            "reason": null,
+        }),
+        VerificationStatus::FallbackPreservedRaw { reason, raw_count } => json!({
+            "status": "fallback_preserved_raw",
+            "kept": null,
+            "dismissed": null,
+            "raw_count": raw_count,
+            "reason": reason,
+        }),
     }
 }
 
@@ -1377,8 +1432,7 @@ fn render_json_report(
 ) -> Result<String, CliError> {
     let brief = report.brief.as_ref();
     let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let (verification_status, verification_reason, verification) =
-        verification_json(&report.analyze.verification);
+    let verification = verification_json(&report.analyze.verification);
     let route_to_person = match brief.map(|b| &b.outcome) {
         Some(PrOutcome::RouteToPerson { owner, reason }) => {
             Some(json!({ "owner": owner, "reason": reason }))
@@ -1445,8 +1499,6 @@ fn render_json_report(
     let payload = json!({
         "outcome": outcome_label(brief),
         "blocking": brief.is_some_and(|b| b.blocking),
-        "verification_status": verification_status,
-        "verification_reason": verification_reason,
         "verification": verification,
         "summary": brief.map_or("", |b| b.summary.as_str()),
         "route_to_person": route_to_person,
@@ -1534,6 +1586,21 @@ mod tests {
                 verifier_max_turns: Some(30),
             })
         );
+        // Small --max-turns caps unset verifier_max_turns instead of giving the verifier 25 turns.
+        assert_eq!(
+            resolve_turn_budget(&cfg, Some("5"), None, None, None),
+            Ok(TurnBudget {
+                max_turns: Some(5),
+                soft_steer_turn: None,
+                wrap_up_turn: Some(3),
+                verifier_max_turns: Some(5),
+            })
+        );
+        // Reject --wrap-up-turn > 0 when --max-turns is unbounded (0).
+        assert!(matches!(
+            resolve_turn_budget(&cfg, Some("0"), None, Some("10"), None),
+            Err(CliError::Config(msg)) if msg.contains("unbounded")
+        ));
         assert!(resolve_turn_budget(&cfg, Some("abc"), None, None, None).is_err());
         assert!(resolve_turn_budget(&cfg, None, Some("abc"), None, None).is_err());
         assert!(resolve_turn_budget(&cfg, None, None, Some("abc"), None).is_err());
@@ -1704,7 +1771,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_raw)?;
         for (ptr, expected) in [
             ("/outcome", "RouteToPerson"),
-            ("/verification_status", "not_run"),
+            ("/verification/status", "not_run"),
             ("/route_to_person/owner", "Legal & Compliance"),
             (
                 "/route_to_person/reason",
@@ -1722,7 +1789,7 @@ mod tests {
         }
         assert!(
             parsed
-                .pointer("/verification_reason")
+                .pointer("/verification/reason")
                 .is_some_and(serde_json::Value::is_null)
         );
 
@@ -1741,21 +1808,15 @@ mod tests {
         let fallback: serde_json::Value = serde_json::from_str(&fallback_json)?;
         assert_eq!(
             fallback
-                .pointer("/verification_status")
-                .and_then(serde_json::Value::as_str),
-            Some("fallback_preserved_raw")
-        );
-        assert_eq!(
-            fallback
-                .pointer("/verification_reason")
-                .and_then(serde_json::Value::as_str),
-            Some("verifier error: invalid JSON")
-        );
-        assert_eq!(
-            fallback
                 .pointer("/verification/status")
                 .and_then(serde_json::Value::as_str),
             Some("fallback_preserved_raw")
+        );
+        assert_eq!(
+            fallback
+                .pointer("/verification/reason")
+                .and_then(serde_json::Value::as_str),
+            Some("verifier error: invalid JSON")
         );
         assert_eq!(
             fallback
@@ -1784,6 +1845,45 @@ mod tests {
         assert_eq!(ok_res?, "valid body");
         assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
         assert!(matches!(docs_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_docs_dir_blocks_symlinks_and_enforces_file_count_and_total_byte_caps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let base = env::temp_dir().join(format!("triage-cli-docs-security-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside.md");
+        let symlink_dir = base.join("with-symlink");
+        let count_dir = base.join("too-many-files");
+        let total_dir = base.join("too-many-bytes");
+        fs::create_dir_all(&symlink_dir)?;
+        fs::create_dir_all(&count_dir)?;
+        fs::create_dir_all(&total_dir)?;
+
+        fs::write(&outside, "secret outside docs_dir")?;
+        symlink(&outside, symlink_dir.join("escape.md"))?;
+        let symlink_res = load_docs_dir(Some(&symlink_dir));
+
+        for idx in 0..=MAX_DOC_FILES {
+            fs::write(count_dir.join(format!("doc-{idx:03}.md")), "ok")?;
+        }
+        let count_res = load_docs_dir(Some(&count_dir));
+
+        // 5 files of 2 MiB each = 10 MiB > MAX_DOCS_TOTAL_BYTES (8 MiB).
+        let chunk = vec![b'x'; MAX_DOC_FILE_BYTES];
+        for idx in 0..5 {
+            fs::write(total_dir.join(format!("big-{idx}.md")), &chunk)?;
+        }
+        let total_res = load_docs_dir(Some(&total_dir));
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(matches!(symlink_res, Err(CliError::Runtime(msg)) if msg.contains("symlink")));
+        assert!(matches!(count_res, Err(CliError::Runtime(msg)) if msg.contains("maximum")));
+        assert!(matches!(total_res, Err(CliError::Runtime(msg)) if msg.contains("total")));
         Ok(())
     }
 
@@ -1887,7 +1987,7 @@ mod tests {
                         "Breaks web mode",
                     )?,
                 ],
-                open_questions: vec!["Confirm single-user default?".to_owned()],
+                open_questions: vec!["Confirm default mode for existing installs?".to_owned()],
                 renderable_keys: Vec::new(),
             }),
             action_gate: None,
@@ -1965,7 +2065,6 @@ mod tests {
         assert_eq!(cfg_none.max_turns, None);
         assert_eq!(cfg_none.soft_steer_turn, None);
         assert_eq!(cfg_none.wrap_up_turn, None);
-        assert_eq!(cfg_none.steer_every_turns, None);
 
         let CliCommand::Review(unbounded_steer_40) =
             parse_args(["review", "--max-turns", "0", "--steer-turn", "40"])?
@@ -1986,7 +2085,6 @@ mod tests {
         assert_eq!(cfg_40.max_turns, None);
         assert_eq!(cfg_40.soft_steer_turn, Some(40));
         assert_eq!(cfg_40.wrap_up_turn, None);
-        assert_eq!(cfg_40.steer_every_turns, None);
         Ok(())
     }
 

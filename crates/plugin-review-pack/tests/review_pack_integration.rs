@@ -161,7 +161,6 @@ fn build_pr_trigger(
 }
 
 fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
-    let mut lean_prefixes: Vec<(&str, &str)> = Vec::new();
     let mut full_prefixes: Vec<(&str, &str)> = Vec::new();
 
     for req in recorded.iter().filter(|r| r.enable_shell_tool) {
@@ -182,29 +181,16 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         } else if msg1.content.contains("Cross-File Contracts") {
             full_prefixes.push((PLUGIN_ID_CONTRACTS, msg0.content.as_str()));
         } else if msg1.content.contains("Systems & Security Audit") {
-            lean_prefixes.push((PLUGIN_ID_SECURITY, msg0.content.as_str()));
+            full_prefixes.push((PLUGIN_ID_SECURITY, msg0.content.as_str()));
         }
     }
 
     assert!(
-        lean_prefixes
+        full_prefixes
             .iter()
             .any(|(id, _)| *id == PLUGIN_ID_SECURITY)
     );
-    assert!(full_prefixes.len() >= 6);
-
-    let canonical_lean = lean_prefixes
-        .first()
-        .map(|(_, prefix)| *prefix)
-        .ok_or("missing lean prefix")?;
-    for (name, prefix) in &lean_prefixes {
-        assert_eq!(
-            prefix.as_bytes(),
-            canonical_lean.as_bytes(),
-            "lean analyzer {name} broke byte-for-byte KV-cache prefix sharing"
-        );
-        assert!(!prefix.contains("SEC-101"));
-    }
+    assert!(full_prefixes.len() >= 7);
 
     let canonical_full = full_prefixes
         .first()
@@ -215,10 +201,6 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
             prefix.as_bytes(),
             canonical_full.as_bytes(),
             "full analyzer {name} broke byte-for-byte full KV-cache prefix sharing"
-        );
-        assert!(
-            prefix.starts_with(canonical_lean),
-            "full analyzer {name} must start with lean_prefix byte-for-byte"
         );
         assert!(prefix.contains("SEC-101"));
     }
@@ -840,7 +822,8 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
         .get(1)
         .map_or("", |m| m.content.as_str());
     assert!(user_prompt.contains("### Skeptic Verifier Task"));
-    assert!(user_prompt.contains("read-only reproduction command via `shell`"));
+    assert!(user_prompt.contains("via `shell`"));
+    assert!(user_prompt.contains("/tmp"));
 
     let verifier_turn2 = recorded.get(2).ok_or("missing verifier turn 2")?;
     assert!(verifier_turn2.enable_shell_tool);
@@ -1663,6 +1646,8 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
     ]));
     let isolation = Arc::new(MockIsolation::new(Vec::new()));
 
+    let mut lean_spec = find_spec(PLUGIN_ID_SECURITY)?;
+    lean_spec.scope = triage_proto::artifact::ContextScope::LeanOnly;
     let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
         .with_pack(GitPluginPack::new())?
         .with_pack(DocsPluginPack::new())?
@@ -1672,10 +1657,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
                 Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
                 "qwen4-35b-a3b",
             )
-            .with_specs(vec![
-                find_spec(PLUGIN_ID_SECURITY)?,
-                find_spec(PLUGIN_ID_INTENT)?,
-            ])
+            .with_specs(vec![lean_spec, find_spec(PLUGIN_ID_INTENT)?])
             .without_verifier(),
         )?;
     engine.add_gather_plugin(CustomSectionsGatherer::new()?);
@@ -2106,7 +2088,7 @@ fn assert_verifier_peer_ruled_out_and_kv_parity(recorded: &[ChatRequest]) -> Tes
     assert_eq!(
         verifier_sys.as_bytes(),
         full_sys.as_bytes(),
-        "verifier messages[0] must remain byte-identical to all 6 Full lenses"
+        "verifier messages[0] must remain byte-identical to all 7 Full lenses"
     );
 
     let verifier_user = verifier_req
@@ -2175,7 +2157,7 @@ fn verifier_receives_overlapping_peer_ruled_out_and_keeps_full_kv_cache_parity()
         notes: Vec::new(),
     };
 
-    // 7 default lenses (6 Full + 1 LeanOnly security) + 1 Verifier + 1 Brief = 9 LLM calls.
+    // 7 default Full lenses + 1 Verifier + 1 Brief = 9 LLM calls.
     let verifier_json = r#"{"verdicts":[{"id":1,"decision":"keep"}]}"#;
     let client = Arc::new(MockLlmClient::new(vec![
         ok_response(encode_analyzer_response(&finding_payload)),

@@ -26,6 +26,7 @@ use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
 
 use crate::SYSTEM_BASE_PROMPT;
+use crate::response::normalize_anchor_path;
 use crate::sections::build_full_system_prompt;
 
 #[cfg(not(feature = "native"))]
@@ -37,54 +38,67 @@ pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 const MAX_PEER_RULED_OUT_ENTRIES: usize = 12;
 const MAX_PEER_RULED_OUT_REASON_CHARS: usize = 320;
 
-const VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS: &str = "\
-### Skeptic Verifier Task
-You are now acting as the Triage Skeptic Verifier.
-Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs.
-Evaluate each finding according to its `kind`:
-- `intent_drift`: verify against the pull request description, linked specs, and actual diff (does not require a runtime crash).
-- `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
-- `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
-- `defect`: verify against a reachable execution path and concrete failure mode on disk.
-Apply these six verification rules:
-- Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff; dismiss if base code already behaved identically.
-- Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation — read the full enclosing function in the diff or excerpt (especially lines immediately before the cited range) to check whether an earlier lock check, early return, or cleanup call already prevents the claimed failure.
-- Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.
-- Sibling `*.test.*` check: before keeping a behavioral `defect`, check sibling `*.test.*` files in the diff or context; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
-- Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — verify against the actual startup/auth code in the diff and excerpts whether existing installs or invariance claims are actually affected.
-- Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
-Keep every evidenced finding by default. Dismiss a finding ONLY when one of these four gates is proved:
-1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
-2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
-3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
-4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").
-Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:
-{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
-
-const VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL: &str = "\
-### Skeptic Verifier Task
-You are now acting as the Triage Skeptic Verifier.
-Verify every candidate finding below against the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace.
+const VERIFIER_KINDS_GUIDE: &str = "\
 Evaluate each finding according to its `kind`:
 - `intent_drift`: verify against the pull request description, linked specs, and actual diff or workspace files (does not require a runtime crash).
 - `product_risk`: verify against actual user-facing behavior, defaults, migrations, or boundary rules on disk (does not require a runtime crash).
 - `churn_bloat`: verify against real repository duplication, dead paths, test-only hooks, or unrequested scaffolding on disk (does not require a runtime crash).
-- `defect`: verify against a reachable execution path and concrete failure mode on disk.
-Apply these six verification rules:
-- Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff (or `git show <base>:<path>`); dismiss if base code already behaved identically.
-- Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation — read the full enclosing function in the excerpt or repo (especially lines immediately before the cited range) to check whether an earlier lock check, early return, or cleanup call already prevents the claimed failure.
-- Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.
-- Sibling `*.test.*` check: before keeping a behavioral `defect`, inspect sibling `*.test.*` files via `shell` (tests may be omitted on large diffs); dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.
-- Code-over-prose on `product_risk`/`intent_drift`: never dismiss a shared-state or auth-mode mutation solely because a README mentions the mode — trace the real startup/auth code on disk to verify whether existing installs or invariance claims are actually affected.
-- Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.
-Keep every evidenced finding by default. When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or run a concise read-only reproduction command via `shell` (`python3 -c` or the repository's native runtime such as `node -e`, `bun -e`, `pytest`, or `cargo test`) and cite the observed output.
+- `defect`: verify against a reachable execution path and concrete failure mode on disk.";
+
+const VERIFIER_DISMISSAL_GATES: &str = "\
 Dismiss a finding ONLY when one of these four gates is proved:
 1. Concrete code, runtime, diff, or linked-spec counter-evidence disproves the claim.
 2. For `defect` findings (or path-dependent claims), the code path is unreachable or the trigger is impossible under existing types, schemas, or guards.
 3. It is a purely speculative or cosmetic nitpick with zero concrete intent, product, churn, or failure impact.
-4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").
-Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:
-{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
+4. It is an exact duplicate of a stronger kept finding (keep the strongest copy and dismiss duplicates with reason \"Duplicate of #<kept-id>: <same issue>\").";
+
+const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
+
+fn build_verifier_task_instructions(with_shell: bool) -> String {
+    let sources = if with_shell {
+        "the shared diff, linked context documents, pre-loaded source excerpts, any peer analyzer disproofs, and the full read-only repository checkout in your workspace"
+    } else {
+        "the shared diff, linked context documents, pre-loaded source excerpts, and any peer analyzer disproofs"
+    };
+    let baseline_hint = if with_shell {
+        " (or `git show <base>:<path>`)"
+    } else {
+        ""
+    };
+    let test_hint = if with_shell {
+        "inspect sibling `*.test.*` files via `shell` (tests may be omitted on large diffs)"
+    } else {
+        "check sibling `*.test.*` files in the diff or context"
+    };
+    let shell_guidance = if with_shell {
+        " When a candidate depends on callers, definitions, schemas, sibling modules, or runtime behavior outside the pre-loaded excerpt, inspect workspace files or read sibling tests via `shell`, or run concise read-only reproductions (`python3 -c`, `node -e`, `bun -e`). The checkout is read-only; if running build or test tools, direct caches and output artifacts to `/tmp` (such as `CARGO_TARGET_DIR=/tmp/target`, `TMPDIR=/tmp`) rather than writing into the workspace, and cite the observed output."
+    } else {
+        ""
+    };
+    let closing = if with_shell {
+        "Batch related checks, override the analyzer JSON schema above, and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:"
+    } else {
+        "Override the analyzer JSON schema above and return strict JSON covering every candidate id exactly once:"
+    };
+
+    format!(
+        "### Skeptic Verifier Task\n\
+         You are now acting as the Triage Skeptic Verifier.\n\
+         Verify every candidate finding below against {sources}.\n\
+         {VERIFIER_KINDS_GUIDE}\n\
+         Apply these six verification rules:\n\
+         - Baseline `-` diff check: for any claimed regression (`now ignores`, `now breaks`, `changed`), check the removed `-` lines of the diff{baseline_hint}; dismiss if base code already behaved identically.\n\
+         - Full enclosing-function check: never trust a cherry-picked candidate snippet in isolation; read the full enclosing function (especially lines immediately before the cited range) to check whether an earlier guard, precondition, early return, or cleanup path already prevents the claimed failure.\n\
+         - Caller `-` diff & same-file consistency: when a finding claims a regression on a newly added file or helper, inspect the removed `-` diff lines at its callers (not just the new file). Before returning your final JSON, run a same-file consistency pass: if your reasoning disproves any candidate on a file/symbol (for example, pre-PR behavior was identical), dismiss EVERY candidate resting on that same claim.\n\
+         - Sibling `*.test.*` check: before keeping a behavioral `defect`, {test_hint}; dismiss if an explicit test asserts that exact behavior as intended unless the test itself encodes a bug.\n\
+         - Code-over-prose on `product_risk`/`intent_drift`: never dismiss an undocumented behavioral, auth, or persistent-state change solely because documentation mentions a related mode or option; verify against the actual implementation whether existing installations or stated invariants are affected.\n\
+         - Cluster consistency: when counter-evidence disproves the root claim of a duplicate cluster, dismiss EVERY copy in that cluster.\n\
+         Keep every evidenced finding by default.{shell_guidance}\n\
+         {VERIFIER_DISMISSAL_GATES}\n\
+         {closing}\n\
+         {VERIFIER_OUTPUT_SCHEMA}"
+    )
+}
 
 /// LLM-backed [`VerifierBackend`] paired with L0's [`triage_proto::builtin::verifier::SkepticVerifierPostHook`].
 #[derive(Debug, Clone)]
@@ -191,13 +205,18 @@ fn read_verifier_excerpt(
     radius: u32,
     max_file_bytes: usize,
 ) -> Result<String, String> {
+    let normalized_anchor = CodeAnchor {
+        path: normalize_anchor_path(&anchor.path).to_owned(),
+        start_line: anchor.start_line,
+        end_line: anchor.end_line,
+    };
     // Read git object at head_ref without falling back to disk so historical reviews never leak stale working-tree lines.
     if let Some(rev) = head_ref.map(str::trim).filter(|rev| !rev.is_empty()) {
-        return git_show_bounded(repo_root, rev, &anchor.path, max_file_bytes)
-            .and_then(|blob| extract_line_window(&blob, anchor, radius))
+        return git_show_bounded(repo_root, rev, &normalized_anchor.path, max_file_bytes)
+            .and_then(|blob| extract_line_window(&blob, &normalized_anchor, radius))
             .map_err(|err| err.to_string());
     }
-    read_line_window_bounded(repo_root, anchor, radius, max_file_bytes)
+    read_line_window_bounded(repo_root, &normalized_anchor, radius, max_file_bytes)
         .map_err(|err| err.to_string())
 }
 
@@ -236,17 +255,18 @@ fn truncate_peer_reason(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn normalize_peer_path(path: &str) -> &str {
-    let mut trimmed = path.trim();
-    loop {
-        if let Some(rest) = trimmed.strip_prefix("./") {
-            trimmed = rest;
-        } else if let Some(rest) = trimmed.strip_prefix('/') {
-            trimmed = rest;
+fn markdown_code_fence(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            current = current.saturating_add(1);
+            max_run = max_run.max(current);
         } else {
-            return trimmed;
+            current = 0;
         }
     }
+    "`".repeat(max_run.saturating_add(1).max(3))
 }
 
 fn append_peer_ruled_out_section(
@@ -259,7 +279,7 @@ fn append_peer_ruled_out_section(
         .filter_map(|(_, f)| {
             f.anchor
                 .as_ref()
-                .map(|a| normalize_peer_path(&a.path))
+                .map(|a| normalize_anchor_path(&a.path))
                 .filter(|path| !path.is_empty())
         })
         .collect();
@@ -272,7 +292,7 @@ fn append_peer_ruled_out_section(
         let Some(anchor) = &entry.anchor else {
             continue;
         };
-        let norm_path = normalize_peer_path(&anchor.path);
+        let norm_path = normalize_anchor_path(&anchor.path);
         if !candidate_paths.contains(norm_path) {
             continue;
         }
@@ -342,8 +362,9 @@ fn render_verifier_evidence_pack(
                 );
                 match read_verifier_excerpt(repo_root, head_ref, anchor, radius, max_file_bytes) {
                     Ok(excerpt) => {
+                        let fence = markdown_code_fence(&excerpt);
                         let nl = if excerpt.ends_with('\n') { "" } else { "\n" };
-                        let _ = write!(out, "```text\n{excerpt}{nl}```\n");
+                        let _ = write!(out, "{fence}text\n{excerpt}{nl}{fence}\n");
                     }
                     Err(err) => {
                         let _ = writeln!(out, "- excerpt_error: {err}");
@@ -384,11 +405,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
             self.excerpt_radius,
             self.max_file_bytes,
         );
-        let task_instructions = if self.isolation.is_some() {
-            VERIFIER_TASK_INSTRUCTIONS_WITH_SHELL
-        } else {
-            VERIFIER_TASK_INSTRUCTIONS_NO_TOOLS
-        };
+        let task_instructions = build_verifier_task_instructions(self.isolation.is_some());
         let user_prompt = format!("{task_instructions}\n\n{evidence_pack}");
         let (messages, raw_content) = if let Some(isolation) = &self.isolation {
             let run = run_shell_agent_loop(
@@ -631,6 +648,41 @@ mod tests {
             let without_head_ref =
                 read_verifier_excerpt(&root, None, &anchor, 5, DEFAULT_MAX_OUTPUT_BYTES)?;
             assert_eq!(without_head_ref, "1: pub fn stale_disk() {}");
+
+            // Leading whitespace and repeated `./` normalize cleanly while absolute and `..` paths fail closed.
+            let dot_slash = CodeAnchor::single_line("  ././src/tracked.rs  ", 1);
+            let tracked_excerpt = read_verifier_excerpt(
+                &root,
+                Some(&head_sha),
+                &dot_slash,
+                5,
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )?;
+            assert_eq!(tracked_excerpt, "1: pub fn tracked() {}");
+
+            for unsafe_path in ["/etc/passwd", "  /etc/passwd  ", "../escape.rs"] {
+                let bad = CodeAnchor::single_line(unsafe_path, 1);
+                assert!(
+                    read_verifier_excerpt(
+                        &root,
+                        Some(&head_sha),
+                        &bad,
+                        5,
+                        DEFAULT_MAX_OUTPUT_BYTES
+                    )
+                    .is_err(),
+                    "unsafe path '{unsafe_path}' must be rejected at head_ref"
+                );
+                assert!(
+                    read_verifier_excerpt(&root, None, &bad, 5, DEFAULT_MAX_OUTPUT_BYTES).is_err(),
+                    "unsafe path '{unsafe_path}' must be rejected on working tree"
+                );
+            }
+            assert_eq!(markdown_code_fence("plain code"), "```");
+            assert_eq!(
+                markdown_code_fence("/// ```rust\nfn x() {}\n/// ```"),
+                "````"
+            );
             Ok(())
         })();
 
@@ -746,13 +798,19 @@ mod tests {
             RuledOut {
                 rule_id: peer_rule.clone(),
                 anchor: Some(CodeAnchor::single_line("  ./foo/bar.ts  ", 10)),
-                reason: "Earlier lock check at line 10 prevents race".to_owned(),
+                reason: "Earlier guard at line 10 prevents race".to_owned(),
             },
-            // Same normalized path with leading `/` should dedup against `./foo/bar.ts`.
+            // Repeated `./` should dedup against `./foo/bar.ts`.
+            RuledOut {
+                rule_id: peer_rule.clone(),
+                anchor: Some(CodeAnchor::single_line("././foo/bar.ts", 10)),
+                reason: "Earlier guard at line 10 prevents race".to_owned(),
+            },
+            // Leading `/` must NOT be stripped so absolute paths never alias repo-relative files.
             RuledOut {
                 rule_id: peer_rule,
-                anchor: Some(CodeAnchor::single_line("/foo/bar.ts", 10)),
-                reason: "Earlier lock check at line 10 prevents race".to_owned(),
+                anchor: Some(CodeAnchor::single_line("/foo/bar.ts", 11)),
+                reason: "Absolute path must not match relative candidate".to_owned(),
             },
         ];
 
@@ -764,7 +822,7 @@ mod tests {
         assert_eq!(
             bullets.first().copied(),
             Some(
-                "- foo/bar.ts:10..=10 (triage.review.contracts/earlier-guard): Earlier lock check at line 10 prevents race"
+                "- foo/bar.ts:10..=10 (triage.review.contracts/earlier-guard): Earlier guard at line 10 prevents race"
             )
         );
         Ok(())

@@ -21,6 +21,8 @@ use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
+/// Default upper bound on captured manifest `git diff` bytes (32 MiB).
+pub const DEFAULT_MAX_DIFF_BYTES: usize = 32 * 1024 * 1024;
 pub const PLUGIN_ID: &str = "triage.dep_delta";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -220,7 +222,7 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
                 &diff_base,
                 &meta.review.head_ref,
                 MANIFEST_PATHSPECS,
-                usize::MAX,
+                DEFAULT_MAX_DIFF_BYTES,
             )
             .map_err(|e| StageError::execution("gather", e.to_string()))?;
             self.gather_from_diff(&parse_unified_diff(&raw))

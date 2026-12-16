@@ -174,7 +174,7 @@ pub fn decode_analyzer_response(raw: &str) -> Result<StructuredAnalyzerResponse,
                 reason,
             } => Ok(StructuredRuledOut {
                 rule,
-                anchor: anchor.map(convert_anchor).transpose()?,
+                anchor: anchor.as_ref().map(convert_anchor).transpose()?,
                 reason: reason.unwrap_or_default(),
             }),
         })
@@ -230,7 +230,7 @@ fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
         Some(num) => parse_confidence_bps(&num)?,
         None => DEFAULT_CONFIDENCE_BPS,
     };
-    let anchor = raw.anchor.map(convert_anchor).transpose()?;
+    let anchor = raw.anchor.as_ref().map(convert_anchor).transpose()?;
     let fixes = raw
         .fixes
         .unwrap_or_default()
@@ -259,8 +259,20 @@ fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
     })
 }
 
-fn convert_anchor(raw: RawAnchor) -> Result<CodeAnchor, LlmError> {
-    if raw.path.trim().is_empty() {
+/// Trims surrounding whitespace and repeated leading `./` prefixes while preserving leading `/`
+/// so absolute paths remain rejected by downstream relative-path validation.
+#[must_use]
+pub(crate) fn normalize_anchor_path(path: &str) -> &str {
+    let mut trimmed = path.trim();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed
+}
+
+fn convert_anchor(raw: &RawAnchor) -> Result<CodeAnchor, LlmError> {
+    let normalized = normalize_anchor_path(&raw.path);
+    if normalized.is_empty() {
         return Err(LlmError::json_parse(0, "anchor.path must not be empty"));
     }
     let start_line = raw
@@ -274,7 +286,7 @@ fn convert_anchor(raw: RawAnchor) -> Result<CodeAnchor, LlmError> {
         ));
     }
     Ok(CodeAnchor {
-        path: raw.path,
+        path: normalized.to_owned(),
         start_line,
         end_line: raw.end_line.map_or(start_line, |e| e.max(start_line)),
     })
@@ -462,6 +474,52 @@ mod tests {
                 Some(PrSignalKind::ProductRisk),
                 Some(PrSignalKind::ChurnBloat),
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn convert_anchor_normalizes_dot_slash_and_preserves_leading_slash() -> TestResult {
+        let raw = r#"{
+            "findings": [
+                {
+                    "rule": "logic/check",
+                    "title": "Dot-slash path",
+                    "summary": "Leading ./ should normalize cleanly.",
+                    "severity": "medium",
+                    "anchor": {"path": "  ././src/lib.rs  ", "start_line": 7}
+                },
+                {
+                    "rule": "security/abs",
+                    "title": "Absolute path",
+                    "summary": "Leading / must not be stripped.",
+                    "severity": "high",
+                    "anchor": {"path": "  /etc/passwd  ", "start_line": 1}
+                }
+            ]
+        }"#;
+        let decoded = decode_analyzer_response(raw)?;
+        assert_eq!(
+            decoded
+                .findings
+                .first()
+                .and_then(|f| f.anchor.as_ref())
+                .map(|a| a.path.as_str()),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            decoded
+                .findings
+                .get(1)
+                .and_then(|f| f.anchor.as_ref())
+                .map(|a| a.path.as_str()),
+            Some("/etc/passwd")
+        );
+        assert!(
+            decode_analyzer_response(
+                r#"{"findings":[{"rule":"r","title":"t","summary":"s","severity":"low","anchor":{"path":"  ./  ","start_line":1}}]}"#,
+            )
+            .is_err()
         );
         Ok(())
     }

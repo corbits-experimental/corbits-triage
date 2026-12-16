@@ -18,7 +18,7 @@ use triage_proto::stages::{Analyzer, RunMeta};
 use crate::response::{StructuredFinding, decode_analyzer_response};
 use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
-use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
+use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT, apply_derived_max_turns};
 
 const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
 const FALLBACK_RULE_NAME: &str = "finding";
@@ -49,9 +49,7 @@ impl ShellAgentAnalyzer {
         mut config: AgentLoopConfig,
     ) -> Result<Self, KeyError> {
         let effective = effective_max_turns(config.max_turns, spec.max_turns);
-        if effective != config.max_turns {
-            config = config.with_turn_budget(effective, None, None);
-        }
+        apply_derived_max_turns(&mut config, effective);
         Ok(Self {
             plugin_id: PluginId::parse(spec.plugin_id)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
