@@ -565,14 +565,17 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
                     name: "calculateTax".to_owned(),
                     kind: "function".to_owned(),
                     line: 3,
+                    signature: Some("function calculateTax(amount: number): number".to_owned()),
                 },
                 SymbolDef {
                     name: "TaxLedger".to_owned(),
                     kind: "class".to_owned(),
                     line: 8,
+                    signature: None,
                 },
             ],
             imports: vec!["./math".to_owned()],
+            siblings: vec!["checkout.ts".to_owned()],
         }],
         callers: vec![CallerEdge {
             symbol: "calculateTax".to_owned(),
@@ -593,10 +596,19 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
     let decoded: CodeGraphArtifact = serde_json::from_slice(&bytes)?;
     assert_eq!(decoded, artifact);
 
-    // Older v1 JSON payloads without `callees` still decode cleanly.
-    let legacy_json = r#"{"languages_loaded":["rust"],"files":[],"callers":[]}"#;
+    // Older v1 JSON payloads without `callees`, `siblings`, or `signature` still decode cleanly.
+    let legacy_json = r#"{"languages_loaded":["rust"],"files":[{"path":"src/lib.rs","language":"rust","definitions":[{"name":"boot","kind":"function","line":1}],"imports":[]}],"callers":[]}"#;
     let legacy: CodeGraphArtifact = serde_json::from_str(legacy_json)?;
     assert_eq!(legacy.callees, Vec::<CalleeDef>::new());
+    let legacy_file = legacy.files.first().ok_or("missing legacy file")?;
+    assert_eq!(legacy_file.siblings, Vec::<String>::new());
+    assert_eq!(
+        legacy_file
+            .definitions
+            .first()
+            .and_then(|d| d.signature.as_ref()),
+        None
+    );
     Ok(())
 }
 
@@ -726,8 +738,10 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
                 name: "verify_webhook_signature".to_owned(),
                 kind: "function".to_owned(),
                 line: 12,
+                signature: None,
             }],
             imports: vec!["crate::crypto::hmac_sha256".to_owned()],
+            siblings: Vec::new(),
         }],
         callers: (1..=25)
             .map(|idx| CallerEdge {
@@ -778,14 +792,17 @@ fn large_symbol_list_cannot_starve_one_hop_callers() {
                         name: format!("process_request_{idx:02}"),
                         kind: "function".to_owned(),
                         line: 10,
+                        signature: None,
                     },
                     SymbolDef {
                         name: format!("validate_payload_{idx:02}"),
                         kind: "function".to_owned(),
                         line: 45,
+                        signature: None,
                     },
                 ],
                 imports: vec![format!("crate::shared::config_{idx:02}")],
+                siblings: Vec::new(),
             })
             .collect(),
         callers: (1..=15)
@@ -1182,8 +1199,10 @@ fn budget_cap_preserves_callers_and_callees() {
                     name: format!("handle_request_{idx:02}"),
                     kind: "function".to_owned(),
                     line: 10,
+                    signature: None,
                 }],
                 imports: vec![format!("app.models_{idx:02}")],
+                siblings: Vec::new(),
             })
             .collect(),
         callers: (1..=20)
@@ -1214,4 +1233,217 @@ fn budget_cap_preserves_callers_and_callees() {
     assert!(bounded.contains("app/router_01.py"));
     assert!(bounded.contains("### Referenced Callee & Type Definitions"));
     assert!(bounded.contains("InvoiceRecord01"));
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn extracts_neighboring_method_signatures_in_changed_file_and_renders_them() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-signatures")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src"))?;
+    let base_src = "export class CalendarMailer {\n\
+        \x20 sendInvite(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }\n\
+        \x20 sendAddGuestsEmails(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }\n\
+        \x20 clearCache() {}\n\
+        \x20 dispatchDetailedNotification(evt: CalendarEvent, recipientEmail: string, locale: string, retryBudget: number): Promise<boolean> { return Promise.resolve(true); }\n\
+        }\n";
+    fs::write(repo.join("src/mailer.ts"), base_src)?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let head_src = base_src.replace(
+        "sendInvite(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }",
+        "sendInvite(evt: CalendarEvent, urgent = false): Promise<void> { return Promise.resolve(); }",
+    );
+    fs::write(repo.join("src/mailer.ts"), head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "update sendInvite"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-sigs", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+    let mailer = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "src/mailer.ts")
+        .ok_or("missing src/mailer.ts")?;
+
+    let neighbor = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "sendAddGuestsEmails")
+        .ok_or("missing neighboring sendAddGuestsEmails definition")?;
+    assert_eq!(
+        neighbor.signature.as_deref(),
+        Some("sendAddGuestsEmails(evt: CalendarEvent): Promise<void>")
+    );
+
+    let bare = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "clearCache")
+        .ok_or("missing clearCache definition")?;
+    assert_eq!(bare.signature, None);
+
+    let cls = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "CalendarMailer")
+        .ok_or("missing CalendarMailer class")?;
+    assert_eq!(cls.signature, None);
+
+    let long_def = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "dispatchDetailedNotification")
+        .ok_or("missing dispatchDetailedNotification definition")?;
+    let long_sig = long_def
+        .signature
+        .as_deref()
+        .ok_or("expected truncated signature for long method")?;
+    assert!(long_sig.chars().count() <= 96);
+    assert!(long_sig.ends_with("..."));
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("`sendAddGuestsEmails(evt: CalendarEvent): Promise<void>` (L3)"));
+    assert!(md.contains("`method clearCache` (L4)"));
+    Ok(())
+}
+
+#[cfg(all(feature = "lang-java", feature = "lang-ts"))]
+fn setup_siblings_fixture_repo(
+    repo: &Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src/auth/sub"))?;
+    fs::create_dir_all(repo.join("app/users/[id]"))?;
+    fs::create_dir_all(repo.join("app/users/i"))?;
+
+    for cls in [
+        "ClientPermissions",
+        "GroupPermissions",
+        "RolePermissions",
+        "UserPermissions",
+        "RealmPermissions",
+        "TokenPermissions",
+        "ZebraPermissions",
+    ] {
+        fs::write(
+            repo.join(format!("src/auth/{cls}.java")),
+            format!("public class {cls} {{}}\n"),
+        )?;
+    }
+    for (rel, body) in [
+        (
+            "src/auth/test_permissions.java",
+            "public class TestPermissions {}\n",
+        ),
+        ("src/auth/helper.ts", "export const x = 1;\n"),
+        ("src/auth/README.md", "# Auth\n"),
+        ("src/auth/sub/Nested.java", "public class Nested {}\n"),
+        (
+            "app/users/[id]/schema.ts",
+            "export interface UserParams { id: string }\n",
+        ),
+        (
+            "app/users/i/unrelated.ts",
+            "export const unrelated = true;\n",
+        ),
+    ] {
+        fs::write(repo.join(rel), body)?;
+    }
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("src/auth/ClientPermissionsV2.java"),
+        "public class ClientPermissionsV2 {\n    public boolean canManage(String clientId) { return true; }\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/auth/GroupPermissions.java"),
+        "public class GroupPermissions {\n    public boolean canView(String groupId) { return true; }\n}\n",
+    )?;
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "export function handleUser(id: string): string { return id; }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "add ClientPermissionsV2 and route"],
+    )?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(all(feature = "lang-java", feature = "lang-ts"))]
+#[test]
+fn collects_same_directory_sibling_files_including_bracketed_dirs_and_renders_them() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-siblings")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_siblings_fixture_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-siblings", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    let v2 = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "src/auth/ClientPermissionsV2.java")
+        .ok_or("missing src/auth/ClientPermissionsV2.java")?;
+    assert_eq!(
+        v2.siblings,
+        vec![
+            "ClientPermissions.java",
+            "RealmPermissions.java",
+            "RolePermissions.java",
+            "TokenPermissions.java",
+            "UserPermissions.java",
+            "ZebraPermissions.java",
+        ]
+    );
+    assert!(!v2.siblings.iter().any(|s| s == "GroupPermissions.java"));
+    assert!(!v2.siblings.iter().any(|s| s == "README.md"));
+    assert!(!v2.siblings.iter().any(|s| s == "Nested.java"));
+
+    let route = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "app/users/[id]/route.ts")
+        .ok_or("missing app/users/[id]/route.ts")?;
+    assert_eq!(route.siblings, vec!["schema.ts"]);
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("  - Siblings: ClientPermissions.java, RealmPermissions.java"));
+    assert!(md.contains("  - Siblings: schema.ts"));
+    Ok(())
 }

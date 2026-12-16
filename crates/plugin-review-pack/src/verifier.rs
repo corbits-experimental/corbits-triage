@@ -158,6 +158,7 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
          3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions (except security-critical TOCTOU races on single-use tokens, credentials, or auth state), an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
          Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
          Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
+         When a candidate makes a claim about a framework adapter, feature flag, or sibling file, read that file to verify the claim before keeping.\n\
          {shell_guidance}\
          {closing}\n\
          {VERIFIER_OUTPUT_SCHEMA}"
@@ -902,6 +903,7 @@ mod tests {
             assert!(prompt.contains("SSRF"));
             assert!(prompt.contains("Duplicate of #<kept-id>"));
             assert!(prompt.contains("distinct broken files"));
+            assert!(prompt.contains("sibling file"));
         }
         assert!(with_shell.contains("via `shell`"));
         assert!(!without_shell.contains("via `shell`"));

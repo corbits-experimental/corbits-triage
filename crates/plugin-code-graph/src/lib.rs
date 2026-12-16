@@ -12,8 +12,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
 use triage_git::git::{
-    git_diff_name_only, git_diff_numstat_churn, git_resolve_diff_base, git_rev_parse,
-    git_show_bounded,
+    git_diff_name_only, git_diff_numstat_churn, git_ls_tree_files, git_resolve_diff_base,
+    git_rev_parse, git_show_bounded,
 };
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
@@ -37,9 +37,12 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v8";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v9";
 const MAX_DIFF_NAMES_BYTES: usize = 1024 * 1024;
+const MAX_LS_TREE_BYTES: usize = 256 * 1024;
 const MAX_PARSED_SOURCE_FILES: usize = 64;
+const MAX_SIBLING_DIR_LOOKUPS: usize = 16;
+const MAX_SIBLING_FILES: usize = 6;
 pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Top-level or member symbol definition extracted via `tree-sitter`.
@@ -48,6 +51,8 @@ pub struct SymbolDef {
     pub name: String,
     pub kind: String,
     pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Extracted symbol definitions and imports for one changed source file.
@@ -57,6 +62,8 @@ pub struct FileSymbolSummary {
     pub language: String,
     pub definitions: Vec<SymbolDef>,
     pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
 }
 
 /// Cross-file 1-hop caller or importer reference to a changed symbol.
@@ -342,8 +349,10 @@ fn build_code_graph(
             language: kind.label().to_owned(),
             definitions: parsed.definitions,
             imports: parsed.imports,
+            siblings: Vec::new(),
         });
     }
+    collect_siblings(repo, &mut files, changed_paths, &churn);
     let ranked_symbols = rank_caller_symbols(&files, &churn);
     let callers = collect_callers(repo, &ranked_symbols, limits)?;
     let ranked_callees = rank_callee_symbols(&file_refs, &churn);
@@ -353,6 +362,118 @@ fn build_code_graph(
         files,
         callers,
         callees: callee_defs,
+    })
+}
+
+fn collect_siblings(
+    repo: RepoRef<'_>,
+    files: &mut [FileSymbolSummary],
+    changed_paths: &[String],
+    churn: &BTreeMap<String, u64>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let changed_set: BTreeSet<&str> = changed_paths.iter().map(String::as_str).collect();
+    let mut dir_scores: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+    for file in files.iter() {
+        let dir = parent_dir(&file.path);
+        let non_test = !is_test_path(&file.path);
+        let file_churn = churn.get(&file.path).copied().unwrap_or(0);
+        let entry = dir_scores.entry(dir.to_owned()).or_insert((false, 0));
+        if non_test && !entry.0 {
+            *entry = (true, file_churn);
+        } else if non_test == entry.0 {
+            entry.1 = entry.1.max(file_churn);
+        }
+    }
+    let mut ranked_dirs: Vec<(String, bool, u64)> = dir_scores
+        .into_iter()
+        .map(|(dir, (non_test, max_churn))| (dir, non_test, max_churn))
+        .collect();
+    ranked_dirs.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked_dirs.truncate(MAX_SIBLING_DIR_LOOKUPS);
+
+    let mut dir_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (dir, _, _) in ranked_dirs {
+        // Expected: skip sibling lookup if ls-tree fails or directory is absent at head.
+        let Ok(entries) = git_ls_tree_files(repo.root, repo.head_sha, &dir, MAX_LS_TREE_BYTES)
+        else {
+            continue;
+        };
+        let filtered: Vec<String> = entries
+            .into_iter()
+            .filter(|p| !changed_set.contains(p.as_str()) && is_sibling_source_file(p))
+            .collect();
+        dir_entries.insert(dir, filtered);
+    }
+
+    for file in files.iter_mut() {
+        let dir = parent_dir(&file.path);
+        let Some(candidates) = dir_entries.get(dir) else {
+            continue;
+        };
+        let file_ext = path_ext(&file.path);
+        let mut ranked: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        ranked.sort_by_key(|p| (is_test_path(p), path_ext(p) != file_ext, file_basename(p)));
+        ranked.truncate(MAX_SIBLING_FILES);
+        file.siblings = ranked
+            .into_iter()
+            .map(|p| file_basename(p).to_owned())
+            .collect();
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+fn path_ext(path: &str) -> Option<&str> {
+    Path::new(path).extension().and_then(|e| e.to_str())
+}
+
+fn is_sibling_source_file(path: &str) -> bool {
+    let lower_name = file_basename(path).to_ascii_lowercase();
+    if lower_name.ends_with(".min.js")
+        || lower_name.ends_with(".min.mjs")
+        || lower_name.ends_with(".min.cjs")
+    {
+        return false;
+    }
+    if LanguageKind::from_path(path).is_some() {
+        return true;
+    }
+    path_ext(path).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mts"
+                | "cts"
+                | "pyi"
+                | "rb"
+                | "kt"
+                | "kts"
+                | "scala"
+                | "cs"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "php"
+                | "swift"
+                | "sql"
+                | "proto"
+                | "graphql"
+                | "gql"
+        )
     })
 }
 

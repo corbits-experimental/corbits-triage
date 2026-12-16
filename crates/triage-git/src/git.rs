@@ -618,6 +618,52 @@ pub fn git_grep_bounded(
     )
 }
 
+/// Runs bounded `git ls-tree -z <rev> [-- <dir>/]` and returns direct blob (file) paths
+/// relative to repository root. Pass an empty `dir` to list repository root files.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `rev` or `dir` is invalid or `git ls-tree` fails.
+pub fn git_ls_tree_files(
+    repo_root: &Path,
+    rev: &str,
+    dir: &str,
+    max_bytes: usize,
+) -> Result<Vec<String>, GitError> {
+    validate_git_ref(rev)?;
+    let trimmed = dir.trim_end_matches('/');
+    let dir_arg = if trimmed.is_empty() {
+        None
+    } else {
+        validate_relative_path(trimmed)?;
+        Some(format!("{trimmed}/"))
+    };
+    let mut args = vec!["-c", "core.quotePath=false", "ls-tree", "-z", rev];
+    if let Some(path) = dir_arg.as_deref() {
+        args.extend_from_slice(&["--", path]);
+    }
+    let raw = run_git_bounded(
+        repo_root,
+        &args,
+        GitRunOptions {
+            max_bytes,
+            allow_exit_one: false,
+            truncate_on_limit: true,
+            lossy_utf8: true,
+        },
+    )?;
+    let mut files = Vec::new();
+    for record in raw.split('\0') {
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        if meta.split_whitespace().nth(1) == Some("blob") && !path.is_empty() {
+            files.push(path.to_owned());
+        }
+    }
+    Ok(files)
+}
+
 /// Runs [`git_diff`] and parses the unified diff into a [`ParsedDiff`].
 ///
 /// # Errors

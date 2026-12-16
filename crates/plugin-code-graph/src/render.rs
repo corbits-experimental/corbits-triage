@@ -239,7 +239,10 @@ fn write_file_symbol_entry(out: &mut String, file: &FileSymbolSummary) {
         let defs = file
             .definitions
             .iter()
-            .map(|d| format!("`{} {}` (L{})", d.kind, sanitize_md(&d.name), d.line))
+            .map(|d| match &d.signature {
+                Some(sig) => format!("`{}` (L{})", sanitize_md(sig), d.line),
+                None => format!("`{} {}` (L{})", d.kind, sanitize_md(&d.name), d.line),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "  - Definitions: {defs}");
@@ -252,6 +255,15 @@ fn write_file_symbol_entry(out: &mut String, file: &FileSymbolSummary) {
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "  - Imports: {imps}");
+    }
+    if !file.siblings.is_empty() {
+        let sibs = file
+            .siblings
+            .iter()
+            .map(|s| sanitize_md(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  - Siblings: {sibs}");
     }
 }
 

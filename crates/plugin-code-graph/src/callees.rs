@@ -882,8 +882,10 @@ mod tests {
                     name: "aaa_test_helper".to_owned(),
                     kind: "function".to_owned(),
                     line: 1,
+                    signature: None,
                 }],
                 imports: Vec::new(),
+                siblings: Vec::new(),
             },
             FileSymbolSummary {
                 path: "src/low_churn.rs".to_owned(),
@@ -892,8 +894,10 @@ mod tests {
                     name: "alpha_prod".to_owned(),
                     kind: "function".to_owned(),
                     line: 1,
+                    signature: None,
                 }],
                 imports: Vec::new(),
+                siblings: Vec::new(),
             },
             FileSymbolSummary {
                 path: "src/hot_path.rs".to_owned(),
@@ -902,8 +906,10 @@ mod tests {
                     name: "zeta_prod".to_owned(),
                     kind: "function".to_owned(),
                     line: 1,
+                    signature: None,
                 }],
                 imports: Vec::new(),
+                siblings: Vec::new(),
             },
         ];
         let churn = BTreeMap::from([

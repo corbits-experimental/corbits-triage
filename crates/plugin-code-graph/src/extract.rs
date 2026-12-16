@@ -12,8 +12,12 @@ use crate::callees::is_eligible_callee_symbol;
 use crate::{RepoRef, SymbolDef, gather_err};
 
 const HUNK_LINE_PADDING: u32 = 5;
+const MAX_DEF_SIGNATURE_CHARS: usize = 96;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_USE_WALK_NODES: usize = 1024;
+const SIGNATURE_KEYWORDS: &str = "abstract async const data declare def default export extern \
+    final fn func function function* get inline internal native open override private protected \
+    pub public readonly record sealed set static strictfp suspend synchronized unsafe virtual *";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LanguageKind {
@@ -196,10 +200,12 @@ pub(crate) fn analyze_file_source(
             && let Some(name_node) = node.child_by_field_name("name")
             && let Some(name) = node_text(name_node, source)
         {
+            let signature = extract_def_signature(node, name_node, sym_kind, source);
             definitions.push(SymbolDef {
                 name: name.to_owned(),
                 kind: sym_kind.to_owned(),
                 line: line_number(name_node.start_position().row),
+                signature,
             });
         }
         collect_import(kind, node, source, &mut imports);
@@ -282,6 +288,154 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
         .ok()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn extract_def_signature(
+    node: Node<'_>,
+    name_node: Node<'_>,
+    sym_kind: &str,
+    source: &str,
+) -> Option<String> {
+    if !matches!(sym_kind, "function" | "method" | "record") {
+        return None;
+    }
+    let name = node_text(name_node, source)?;
+    let (line_start, line_end) = line_bounds_for_byte(source, name_node.start_byte());
+    let start_byte = node.start_byte().max(line_start);
+    let mut end_byte = line_end;
+    if let Some(body_start) = definition_body_start(node)
+        && body_start >= name_node.end_byte()
+        && body_start < end_byte
+    {
+        end_byte = body_start;
+    }
+    let raw_before = source.get(start_byte..name_node.start_byte())?;
+    let raw_after = source.get(name_node.end_byte()..end_byte)?;
+    let before = normalize_ws(raw_before);
+    let after_norm = normalize_ws(raw_after);
+    let after = trim_signature_tail(&after_norm);
+    if !has_param_or_return_info(&before, after) {
+        return None;
+    }
+    let mut sig = String::new();
+    if !before.is_empty() {
+        sig.push_str(&before);
+        sig.push(' ');
+    }
+    sig.push_str(name);
+    if !after.is_empty() {
+        if !after.starts_with(['(', '<', '[']) {
+            sig.push(' ');
+        }
+        sig.push_str(after);
+    }
+    Some(truncate_def_signature(&sig, MAX_DEF_SIGNATURE_CHARS))
+}
+
+fn line_bounds_for_byte(source: &str, byte_offset: usize) -> (usize, usize) {
+    let start = source
+        .get(..byte_offset)
+        .and_then(|s| s.rfind('\n'))
+        .map_or(0, |idx| idx.saturating_add(1));
+    let end = source
+        .get(byte_offset..)
+        .and_then(|s| s.find('\n'))
+        .map_or(source.len(), |rel| byte_offset.saturating_add(rel));
+    (start, end)
+}
+
+fn definition_body_start(node: Node<'_>) -> Option<usize> {
+    node.child_by_field_name("body")
+        .or_else(|| {
+            node.child_by_field_name("value")
+                .and_then(|v| v.child_by_field_name("body"))
+        })
+        .map(|b| b.start_byte())
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn trim_signature_tail(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    loop {
+        let next = cur.trim_end_matches(['{', ';', ':']).trim_end();
+        let next = next.strip_suffix("=>").map_or(next, str::trim_end);
+        if next.len() == cur.len() {
+            return cur;
+        }
+        cur = next;
+    }
+}
+
+fn has_param_or_return_info(before_name: &str, after_name: &str) -> bool {
+    if let Some((_, after_open)) = after_name.split_once('(') {
+        let (inside, after_close) = split_balanced_parens(after_open);
+        if !inside.trim().is_empty() || !after_close.trim().is_empty() {
+            return true;
+        }
+    } else if let Some(rhs) = after_name.strip_prefix('=').map(str::trim)
+        && !rhs.is_empty()
+        && rhs != "async"
+    {
+        return true;
+    }
+    has_prefix_type_or_receiver(before_name)
+}
+
+fn split_balanced_parens(after_open: &str) -> (&str, &str) {
+    let mut depth = 1_usize;
+    for (idx, ch) in after_open.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let inside = after_open.get(..idx).unwrap_or("");
+                    let rest = after_open.get(idx.saturating_add(1)..).unwrap_or("");
+                    return (inside, rest);
+                }
+            }
+            _ => {}
+        }
+    }
+    (after_open, "")
+}
+
+fn has_prefix_type_or_receiver(before_name: &str) -> bool {
+    let mut rest = before_name.trim();
+    while !rest.is_empty() {
+        if let Some(after_pub) = rest.strip_prefix("pub(") {
+            let Some((_, after_close)) = after_pub.split_once(')') else {
+                return false;
+            };
+            rest = after_close.trim_start();
+            continue;
+        }
+        if let Some(after_extern) = rest.strip_prefix("extern \"") {
+            let Some((_, after_quote)) = after_extern.split_once('"') else {
+                return false;
+            };
+            rest = after_quote.trim_start();
+            continue;
+        }
+        let (tok, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if !SIGNATURE_KEYWORDS.split(' ').any(|kw| kw == tok) {
+            return true;
+        }
+        rest = tail.trim_start();
+    }
+    false
+}
+
+fn truncate_def_signature(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 fn is_pascal_case(name: &str) -> bool {
