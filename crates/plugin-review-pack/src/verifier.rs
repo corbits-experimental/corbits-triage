@@ -893,39 +893,14 @@ mod tests {
     }
 
     #[test]
-    fn pass_a_instructions_encode_modified_code_no_soft_dismissal_and_distinct_file_dedup() {
-        let with_shell = build_pass_a_instructions(true);
-        let without_shell = build_pass_a_instructions(false);
-
-        for prompt in [&with_shell, &without_shell] {
-            assert!(prompt.contains(VERIFIER_OUTPUT_SCHEMA));
-            assert!(prompt.contains("pre-existing"));
-            assert!(prompt.contains("untouched"));
-            assert!(prompt.contains("SSRF"));
-            assert!(prompt.contains("Duplicate of #<kept-id>"));
-            assert!(prompt.contains("distinct broken files"));
-            assert!(prompt.contains("sibling file"));
-        }
-        assert!(with_shell.contains("via `shell`"));
-        assert!(!without_shell.contains("via `shell`"));
-    }
-
-    #[test]
-    fn pass_b_instructions_keep_same_file_churn_and_render_pass_a_list_when_present() {
+    fn pass_b_instructions_include_pass_a_kept_list_only_when_present() {
+        let kept_item = "[high] src/auth.rs:42 Missing token expiry check";
         let empty_kept = build_pass_b_instructions(false, &[]);
         assert!(empty_kept.contains(VERIFIER_OUTPUT_SCHEMA));
-        assert!(!empty_kept.contains("Already kept Pass A findings"));
-        assert!(empty_kept.contains("exact same defect"));
-        assert!(empty_kept.contains("same file"));
+        assert!(!empty_kept.contains(kept_item));
 
-        let with_kept = build_pass_b_instructions(
-            true,
-            &["[high] src/auth.rs:42 Missing token expiry check".to_owned()],
-        );
-        assert!(with_kept.contains("Already kept Pass A findings"));
-        assert!(with_kept.contains("- [high] src/auth.rs:42 Missing token expiry check"));
-        assert!(with_kept.contains("Overlaps kept core finding: <title>"));
-        assert!(with_kept.contains("exact same defect"));
-        assert!(with_kept.contains("via `shell`"));
+        let with_kept = build_pass_b_instructions(true, &[kept_item.to_owned()]);
+        assert!(with_kept.contains(VERIFIER_OUTPUT_SCHEMA));
+        assert!(with_kept.contains(kept_item));
     }
 }

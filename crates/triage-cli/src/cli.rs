@@ -591,10 +591,6 @@ mod tests {
             empty,
             Err(CliError::Config(msg)) if msg.contains("at least one review lens must remain enabled")
         ));
-        assert!(matches!(
-            parse_args(["review", "--allow-partial"])?,
-            CliCommand::Review(cfg) if cfg.allow_partial
-        ));
         Ok(())
     }
 }

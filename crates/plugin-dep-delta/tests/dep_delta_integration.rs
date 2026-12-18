@@ -684,7 +684,7 @@ fn parses_root_runtime_and_toolchain_pins() {
 }
 
 #[test]
-fn render_markdown_body_warns_only_on_host_sandbox_mismatch() {
+fn render_markdown_body_warns_only_on_host_sandbox_mismatch() -> TestResult {
     let artifact = DepDeltaArtifact {
         changes: Vec::new(),
         runtimes: vec![
@@ -710,13 +710,26 @@ fn render_markdown_body_warns_only_on_host_sandbox_mismatch() {
     };
 
     let body = artifact.render_markdown_body();
-    assert!(body.starts_with("### Runtime & Toolchain Versions\n"));
-    assert!(body.contains(
-        "- python: 3.13.1 (from .python-version; host sandbox has 3.9.6 — do not claim APIs from 3.13.1 are missing based on sandbox runtime errors)"
-    ));
-    assert!(body.contains("\n- go: 1.23.4 (from go.mod)"));
-    assert!(!body.contains("go: 1.23.4 (from go.mod; host sandbox"));
-    assert!(body.contains("\n- rust: 1.91 (edition 2024) (from Cargo.toml)"));
+    let py_line = body
+        .lines()
+        .find(|l| l.starts_with("- python:"))
+        .ok_or("missing python line")?;
+    let go_line = body
+        .lines()
+        .find(|l| l.starts_with("- go:"))
+        .ok_or("missing go line")?;
+    let rust_line = body
+        .lines()
+        .find(|l| l.starts_with("- rust:"))
+        .ok_or("missing rust line")?;
+    assert!(
+        py_line.contains("3.13.1")
+            && py_line.contains(".python-version")
+            && py_line.contains("3.9.6")
+    );
+    assert_eq!(go_line, "- go: 1.23.4 (from go.mod)");
+    assert_eq!(rust_line, "- rust: 1.91 (edition 2024) (from Cargo.toml)");
+    Ok(())
 }
 
 #[test]

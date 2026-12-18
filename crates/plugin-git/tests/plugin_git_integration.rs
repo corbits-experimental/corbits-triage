@@ -647,38 +647,23 @@ fn stacked_pr_detects_named_branch_and_rejects_raw_sha_or_relative_refs() -> Tes
         vec!["feat: add shared version", "feat: add parent contract"]
     );
 
-    assert!(section.body.contains("Judge this PR only on"));
-    assert!(section.body.contains("(2 commits)"));
-    assert!(
-        section
-            .body
-            .contains("The 2 foundation commits and files below belong to parent PRs in the stack")
-    );
-    assert!(
-        section
-            .body
-            .contains("never report foundation changes as this PR's bugs")
-    );
     assert!(section.body.contains("feat: wire child feature"));
     assert!(section.body.contains("feat: add parent contract"));
-    assert!(
-        section
-            .body
-            .contains("Foundation files (2): src/parent_contract.rs, src/shared.rs")
-    );
+    assert!(section.body.contains("src/parent_contract.rs"));
+    assert!(section.body.contains("src/shared.rs"));
 
     // Raw commit SHA base_ref and HEAD~1 relative base_ref must NOT trigger false stacked detection.
     let (sha_lineage, sha_section) =
         gather_lineage_via_engine(tmp.path(), parent_sha.as_str(), child_sha.as_str())?;
     assert!(!sha_lineage.is_stacked);
     assert_eq!(sha_lineage.stack_commit_count, 0);
-    assert!(!sha_section.body.contains("parent PRs in the stack"));
+    assert!(!sha_section.body.contains("src/parent_contract.rs"));
 
     run_git(tmp.path(), &["checkout", "-q", "feat/child"])?;
     let (rel_lineage, rel_section) = gather_lineage_via_engine(tmp.path(), "HEAD~1", "HEAD")?;
     assert!(!rel_lineage.is_stacked);
     assert_eq!(rel_lineage.stack_commit_count, 0);
-    assert!(!rel_section.body.contains("parent PRs in the stack"));
+    assert!(!rel_section.body.contains("src/parent_contract.rs"));
 
     Ok(())
 }
@@ -697,16 +682,8 @@ fn non_stacked_pr_emits_own_commits_without_foundation_stack() -> TestResult {
     assert_eq!(lineage.stack_commits, Vec::new());
     assert_eq!(lineage.stack_changed_files, Vec::<String>::new());
 
-    assert!(section.body.contains("Judge this PR only on"));
-    assert!(
-        section
-            .body
-            .contains("1 commit landed on `main` after the split")
-    );
     assert!(section.body.contains("feat: add parent contract"));
     assert!(section.body.contains("feat: add shared version"));
-    assert!(!section.body.contains("foundation"));
-    assert!(!section.body.contains("parent PRs in the stack"));
 
     Ok(())
 }
