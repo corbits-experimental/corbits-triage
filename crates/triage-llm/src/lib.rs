@@ -9,9 +9,9 @@ pub mod shell;
 
 pub use agent::{
     AgentLoopConfig, AgentRunResult, AgentStep, AgentToolCall, AgentToolResult,
-    BUDGET_COUNTDOWN_PROMPT, DUPLICATE_COMMAND_FEEDBACK, DUPLICATE_LOOP_WRAP_UP_PROMPT,
-    ExecutedCommand, FINAL_TURN_WRAP_UP_PROMPT, STEER_WRAP_UP_PROMPT, ShellAgentSession,
-    decode_or_repair_json, run_shell_agent_loop,
+    DUPLICATE_COMMAND_FEEDBACK, DUPLICATE_LOOP_WRAP_UP_PROMPT, ExecutedCommand,
+    FINAL_TURN_WRAP_UP_PROMPT, SOFT_STEER_PROMPT, ShellAgentSession, decode_or_repair_json,
+    default_turn_milestones, run_shell_agent_loop, wrap_up_warning_prompt,
 };
 #[cfg(feature = "native")]
 pub use client::OpenAiCompatClient;
@@ -22,7 +22,7 @@ pub use client::{
 pub use error::LlmError;
 pub use json::{
     SseStreamDecoder, decode_chat_response, decode_sse_chat_response, encode_chat_request,
-    strip_json_code_fence,
+    is_empty_sse_stream_error, strip_json_code_fence,
 };
 pub use prefix::{build_shared_prefix, extend_prefix};
 pub use shell::MockIsolation;

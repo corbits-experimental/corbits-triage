@@ -17,10 +17,10 @@ use crate::keys::{
 };
 use crate::stages::{
     ActionGateOutput, ActionPlan, ActionPlanner, ActionVisibility, AnalyzeStageOutput, Analyzer,
-    Brief, BriefFinding, BriefStageInput, BriefSynthesizer, EventRouter, GatherCache,
-    GatherCallOutput, GatherPlugin, GatherStageOutput, ImproveOutput, Improver, ReadOnlyContext,
-    ReviewPlan, RouteCommand, RouteOutput, RunMeta, SuppressedAction, SuppressionReason,
-    VerificationStatus,
+    AnalyzerFailure, Brief, BriefFinding, BriefStageInput, BriefSynthesizer, EventRouter,
+    GatherCache, GatherCallOutput, GatherPlugin, GatherStageOutput, ImproveOutput, Improver,
+    ReadOnlyContext, ReviewPlan, RouteCommand, RouteOutput, RunMeta, SuppressedAction,
+    SuppressionReason, VerificationStatus,
 };
 
 #[derive(Debug)]
@@ -61,6 +61,13 @@ pub struct AnalyzeTask {
 pub struct AnalyzeTaskOutput<D: TriageDomain> {
     pub analyzer_idx: usize,
     pub output: AnalyzerOutput<D>,
+}
+
+/// Host execution outcome (success or per-analyzer error) passed to [`ReviewSession::apply_analyze_outcomes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeTaskOutcome<D: TriageDomain> {
+    pub analyzer_idx: usize,
+    pub result: Result<AnalyzerOutput<D>, StageError>,
 }
 
 /// Next host action required to advance a [`ReviewSession`].
@@ -333,6 +340,30 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
         &mut self,
         outputs: Vec<AnalyzeTaskOutput<D>>,
     ) -> Result<(), StageError> {
+        let outcomes = outputs
+            .into_iter()
+            .map(|out| AnalyzeTaskOutcome {
+                analyzer_idx: out.analyzer_idx,
+                result: Ok(out.output),
+            })
+            .collect();
+        self.apply_analyze_outcomes(outcomes)
+    }
+
+    /// Merges host-computed [`AnalyzeTaskOutcome`] results (isolating individual
+    /// [`StageError::Execution`] analyzer failures when at least one analyzer succeeds),
+    /// runs Stage 3 post-hooks, Stage 4 Brief, and Stage 5 Action Gate, and advances to
+    /// [`ReviewStep::Done`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if the session is not awaiting Analyze, any analyzer index is
+    /// missing, duplicated, or unexpected, a fatal/configuration/store/namespace error occurs,
+    /// every analyzer failed, or any post-hook or downstream stage fails.
+    pub fn apply_analyze_outcomes(
+        &mut self,
+        outcomes: Vec<AnalyzeTaskOutcome<D>>,
+    ) -> Result<(), StageError> {
         let SessionPhase::Analyzing { gather, context } = &self.phase else {
             return Err(StageError::execution(
                 "analyze",
@@ -346,8 +377,8 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
             ));
         };
         let expected: BTreeSet<usize> = tasks.iter().map(|t| t.analyzer_idx).collect();
-        let mut results: BTreeMap<usize, AnalyzerOutput<D>> = BTreeMap::new();
-        for out in outputs {
+        let mut results: BTreeMap<usize, Result<AnalyzerOutput<D>, StageError>> = BTreeMap::new();
+        for out in outcomes {
             if !expected.contains(&out.analyzer_idx) {
                 return Err(StageError::execution(
                     "analyze",
@@ -357,7 +388,7 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
                     ),
                 ));
             }
-            if results.insert(out.analyzer_idx, out.output).is_some() {
+            if results.insert(out.analyzer_idx, out.result).is_some() {
                 return Err(StageError::execution(
                     "analyze",
                     format!(
@@ -376,7 +407,7 @@ impl<D: TriageDomain> ReviewSession<'_, D> {
             }
         }
 
-        let merged = self.engine.merge_analyze_outputs(results)?;
+        let merged = self.engine.merge_analyze_outcomes(results)?;
         let analyze = self.engine.analyze_hooks.run_post(&(), merged, context)?;
         let report = self
             .engine
@@ -757,16 +788,20 @@ impl<D: TriageDomain> TriageEngine<D> {
             let plugin_id = plugin.id();
             let plugin_version = plugin.version();
             let declared = plugin.declares()?;
-            let cache_key = plugin.cache_input_hash(&meta).map(|input_hash| {
-                CacheKey::derive_gather(
-                    &meta.subject,
-                    &meta.revision,
-                    &plugin_id,
-                    &plugin_version,
-                    &meta.policy.hash,
-                    &input_hash,
-                )
-            });
+            let cache_key = if self.gather_cache.is_some() {
+                plugin.cache_input_hash(&meta).map(|input_hash| {
+                    CacheKey::derive_gather(
+                        &meta.subject,
+                        &meta.revision,
+                        &plugin_id,
+                        &plugin_version,
+                        &meta.policy.hash,
+                        &input_hash,
+                    )
+                })
+            } else {
+                None
+            };
 
             if let (Some(cache), Some(key)) = (&self.gather_cache, &cache_key)
                 && let Some(bundle) = cache.get(key)?
@@ -848,6 +883,7 @@ impl<D: TriageDomain> TriageEngine<D> {
                         findings: Vec::new(),
                         ruled_out: Vec::new(),
                         verification: VerificationStatus::NotRun,
+                        failed_analyzers: Vec::new(),
                     };
                     let analyze = self.analyze_hooks.run_post(&(), empty, &context)?;
                     let report = self.finish_review(gather, analyze, &context)?;
@@ -896,30 +932,56 @@ impl<D: TriageDomain> TriageEngine<D> {
                     let session_ref = &session;
                     let jobs = indices
                         .into_iter()
-                        .map(|idx| move || session_ref.execute_analyze_task(idx))
+                        .map(|idx| {
+                            move || {
+                                let result = session_ref
+                                    .execute_analyze_task(idx)
+                                    .map(|task_out| task_out.output);
+                                Ok(AnalyzeTaskOutcome {
+                                    analyzer_idx: idx,
+                                    result,
+                                })
+                            }
+                        })
                         .collect();
-                    let outputs = run_parallel_indexed("analyze", jobs)?;
-                    session.apply_analyze_outputs(outputs)?;
+                    let outcomes = run_parallel_indexed("analyze", jobs)?;
+                    session.apply_analyze_outcomes(outcomes)?;
                 }
                 ReviewStep::Done(_) => return session.into_report(),
             }
         }
     }
 
-    fn merge_analyze_outputs(
+    fn merge_analyze_outcomes(
         &self,
-        mut outputs: BTreeMap<usize, AnalyzerOutput<D>>,
+        mut outputs: BTreeMap<usize, Result<AnalyzerOutput<D>, StageError>>,
     ) -> Result<AnalyzeStageOutput<D>, StageError> {
         let mut per_analyzer = Vec::with_capacity(self.analyzers.len());
         let mut merged: BTreeMap<Fingerprint, Finding<D>> = BTreeMap::new();
         let mut order: Vec<Fingerprint> = Vec::new();
         let mut ruled_out = Vec::new();
+        let mut failed_analyzers = Vec::new();
+        let mut first_exec_err: Option<StageError> = None;
 
         for (idx, analyzer) in self.analyzers.iter().enumerate() {
-            let out = outputs.remove(&idx).ok_or_else(|| {
+            let expected_id = analyzer.id();
+            let outcome = outputs.remove(&idx).ok_or_else(|| {
                 StageError::execution("analyze", format!("missing analyze output for index {idx}"))
             })?;
-            let expected_id = analyzer.id();
+            let out = match outcome {
+                Ok(out) => out,
+                Err(err) if matches!(err, StageError::Execution { .. }) => {
+                    failed_analyzers.push(AnalyzerFailure {
+                        plugin_id: expected_id,
+                        error: err.to_string(),
+                    });
+                    if first_exec_err.is_none() {
+                        first_exec_err = Some(err);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if out.plugin_id != expected_id {
                 return Err(StageError::AnalyzerPluginIdMismatch {
                     expected: expected_id,
@@ -953,6 +1015,12 @@ impl<D: TriageDomain> TriageEngine<D> {
             per_analyzer.push(out);
         }
 
+        if !failed_analyzers.is_empty() && per_analyzer.iter().all(|a| a.skipped) {
+            return Err(first_exec_err.unwrap_or_else(|| {
+                StageError::execution("analyze", "all active analyzers failed")
+            }));
+        }
+
         let findings = order
             .into_iter()
             .filter_map(|fp| merged.remove(&fp))
@@ -962,6 +1030,7 @@ impl<D: TriageDomain> TriageEngine<D> {
             findings,
             ruled_out,
             verification: VerificationStatus::NotRun,
+            failed_analyzers,
         })
     }
 
@@ -976,11 +1045,15 @@ impl<D: TriageDomain> TriageEngine<D> {
                 findings: analyze.findings.clone(),
                 ruled_out: analyze.ruled_out.clone(),
                 verification: analyze.verification.clone(),
+                failed_analyzers: analyze.failed_analyzers.clone(),
             };
-            Some(
-                self.brief_hooks
-                    .run(input, ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?,
-            )
+            let mut brief = self
+                .brief_hooks
+                .run(input, ro_ctx, |bin, ctx| synth.synthesize(bin, ctx))?;
+            if brief.failed_analyzers.is_empty() && !analyze.failed_analyzers.is_empty() {
+                brief.failed_analyzers.clone_from(&analyze.failed_analyzers);
+            }
+            Some(brief)
         } else {
             None
         };
@@ -1126,6 +1199,7 @@ fn partition_brief_findings<D: TriageDomain>(
         findings: visible,
         open_questions: brief.open_questions.clone(),
         renderable_keys: brief.renderable_keys.clone(),
+        failed_analyzers: brief.failed_analyzers.clone(),
     };
     (visible_brief, shadow, disabled)
 }
@@ -1342,6 +1416,7 @@ mod tests {
                 findings: Vec::new(),
                 ruled_out: Vec::new(),
                 notes: vec![doc.payload.0],
+                skipped: false,
             })
         }
     }
@@ -1413,6 +1488,7 @@ mod tests {
                 findings: Vec::new(),
                 open_questions: Vec::new(),
                 renderable_keys: Vec::new(),
+                failed_analyzers: Vec::new(),
             })
         }
     }
@@ -1535,6 +1611,212 @@ mod tests {
             report.brief.as_ref().map(|b| b.summary.as_str()),
             Some("ok")
         );
+        Ok(())
+    }
+
+    struct CountingHashGather {
+        id: PluginId,
+        version: PluginVersion,
+        hash_calls: Arc<AtomicUsize>,
+    }
+
+    impl GatherPlugin<UnitDomain> for CountingHashGather {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+        fn declares(&self) -> Result<Vec<ArtifactDescriptor>, KeyError> {
+            Ok(vec![DocArtifact::descriptor()?])
+        }
+        fn cache_input_hash(&self, _meta: &RunMeta<UnitDomain>) -> Option<ContentHash> {
+            self.hash_calls.fetch_add(1, Ordering::SeqCst);
+            Some(ContentHash::from_bytes(b"counted"))
+        }
+        fn gather(&self, _meta: &RunMeta<UnitDomain>) -> Result<ArtifactBatch, StageError> {
+            let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
+            builder.put(&DocArtifact("ok".to_owned()))?;
+            Ok(builder.finish())
+        }
+    }
+
+    struct FailingAnalyzer {
+        id: PluginId,
+        version: PluginVersion,
+        fatal: bool,
+    }
+
+    impl Analyzer<UnitDomain> for FailingAnalyzer {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+        fn execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::Agentic
+        }
+        fn context_scope(&self) -> ContextScope {
+            ContextScope::LeanOnly
+        }
+        fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+            Ok(vec![DocArtifact::key()?])
+        }
+        fn analyze(
+            &self,
+            _meta: &RunMeta<UnitDomain>,
+            _artifacts: ArtifactReader<'_>,
+        ) -> Result<AnalyzerOutput<UnitDomain>, StageError> {
+            if self.fatal {
+                Err(StageError::fatal("analyze", "sandbox unavailable"))
+            } else {
+                Err(StageError::execution("analyze", "transient lens timeout"))
+            }
+        }
+    }
+
+    struct SkippedAnalyzer {
+        id: PluginId,
+        version: PluginVersion,
+    }
+
+    impl Analyzer<UnitDomain> for SkippedAnalyzer {
+        fn id(&self) -> PluginId {
+            self.id.clone()
+        }
+        fn version(&self) -> PluginVersion {
+            self.version.clone()
+        }
+        fn execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::Agentic
+        }
+        fn context_scope(&self) -> ContextScope {
+            ContextScope::LeanOnly
+        }
+        fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+            Ok(vec![DocArtifact::key()?])
+        }
+        fn analyze(
+            &self,
+            _meta: &RunMeta<UnitDomain>,
+            _artifacts: ArtifactReader<'_>,
+        ) -> Result<AnalyzerOutput<UnitDomain>, StageError> {
+            Ok(AnalyzerOutput {
+                plugin_id: self.id(),
+                plugin_version: self.version(),
+                execution_mode: ExecutionMode::Agentic,
+                findings: Vec::new(),
+                ruled_out: Vec::new(),
+                notes: vec!["skipped".to_owned()],
+                skipped: true,
+            })
+        }
+    }
+
+    struct SingleRunRouter;
+
+    impl EventRouter<UnitDomain> for SingleRunRouter {
+        fn route(
+            &self,
+            _trigger: &(),
+            _policy: &PolicySnapshot<UnitDomain>,
+        ) -> Result<RouteOutput<UnitDomain>, StageError> {
+            Ok(RouteOutput {
+                commands: vec![RouteCommand::RunReview(sample_plan()?)],
+            })
+        }
+    }
+
+    #[test]
+    fn engine_skips_cache_hash_without_cache_and_isolates_partial_analyzer_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hash_calls = Arc::new(AtomicUsize::new(0));
+        let policy = Policy::new(GateMode::Active);
+
+        // Partial execution failure with one surviving analyzer succeeds and records failed_analyzers.
+        let engine = TriageEngine::minimal(SingleRunRouter)
+            .with_gather_plugin(CountingHashGather {
+                id: PluginId::parse("test.gather")?,
+                version: PluginVersion::parse("1.0.0")?,
+                hash_calls: Arc::clone(&hash_calls),
+            })
+            .with_analyzer(StaticAnalyzer::new()?)
+            .with_analyzer(FailingAnalyzer {
+                id: PluginId::parse("test.failing")?,
+                version: PluginVersion::parse("1.0.0")?,
+                fatal: false,
+            });
+        let dispatch = engine.handle_trigger((), &policy)?;
+        assert_eq!(
+            hash_calls.load(Ordering::SeqCst),
+            0,
+            "cache_input_hash must not run when gather_cache is None"
+        );
+        let review = dispatch.reviews.first().ok_or("missing review")?;
+        assert_eq!(review.analyze.per_analyzer.len(), 1);
+        assert_eq!(review.analyze.failed_analyzers.len(), 1);
+        assert_eq!(
+            review
+                .analyze
+                .failed_analyzers
+                .first()
+                .map(|f| f.plugin_id.as_str()),
+            Some("test.failing")
+        );
+
+        // Fatal sandbox/config error always fails closed even when another analyzer succeeds.
+        let fatal_engine = TriageEngine::minimal(SingleRunRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_analyzer(StaticAnalyzer::new()?)
+            .with_analyzer(FailingAnalyzer {
+                id: PluginId::parse("test.fatal")?,
+                version: PluginVersion::parse("1.0.0")?,
+                fatal: true,
+            });
+        assert!(matches!(
+            fatal_engine.handle_trigger((), &policy),
+            Err(StageError::Fatal {
+                stage: "analyze",
+                ..
+            })
+        ));
+
+        // If every analyzer fails, Stage 3 fails closed.
+        let all_fail_engine = TriageEngine::minimal(SingleRunRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_analyzer(FailingAnalyzer {
+                id: PluginId::parse("test.only-failing")?,
+                version: PluginVersion::parse("1.0.0")?,
+                fatal: false,
+            });
+        assert!(matches!(
+            all_fail_engine.handle_trigger((), &policy),
+            Err(StageError::Execution {
+                stage: "analyze",
+                ..
+            })
+        ));
+
+        // Skipped analyzers must not defeat the all-active-analyzers-failed fail-closed guard.
+        let skipped_plus_fail = TriageEngine::minimal(SingleRunRouter)
+            .with_gather_plugin(StaticGather::new()?)
+            .with_analyzer(SkippedAnalyzer {
+                id: PluginId::parse("test.skipped")?,
+                version: PluginVersion::parse("1.0.0")?,
+            })
+            .with_analyzer(FailingAnalyzer {
+                id: PluginId::parse("test.active-fail")?,
+                version: PluginVersion::parse("1.0.0")?,
+                fatal: false,
+            });
+        assert!(matches!(
+            skipped_plus_fail.handle_trigger((), &policy),
+            Err(StageError::Execution {
+                stage: "analyze",
+                ..
+            })
+        ));
         Ok(())
     }
 }

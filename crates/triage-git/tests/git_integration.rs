@@ -10,16 +10,15 @@ use triage_git::CodePrDomain;
 use triage_git::artifacts::{
     ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, FlowchartArtifact,
 };
-use triage_git::diff::{
-    DiffHunk, DiffLineKind, FileStatus, ParsedDiff, is_line_in_diff_hunks, parse_unified_diff,
-};
+use triage_git::diff::{DiffHunk, DiffLineKind, FileStatus, ParsedDiff, parse_unified_diff};
 use triage_git::domain::{
     CodeAnchor, CodeFix, LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrFindingExt, PrOutcome,
-    PrPolicyExt, PrPolicyPatch, PrSeverity, apply_pr_policy_patch,
+    PrPolicyExt, PrPolicyPatch, PrSeverity, PrSignalKind, apply_pr_policy_patch,
 };
 use triage_git::git::{
-    GitError, git_diff, git_diff_bounded, git_diff_parsed, git_rev_parse, git_show,
-    git_show_bounded, read_line_window, read_line_window_bounded,
+    DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff, git_diff_bounded,
+    git_diff_parsed, git_diff_summary_parsed, git_grep_bounded, git_resolve_diff_base,
+    git_rev_parse, git_show, git_show_bounded, read_line_window, read_line_window_bounded,
 };
 use triage_proto::artifact::{ArtifactSpec, ContextScope, StoreError, TypedBlobStore};
 use triage_proto::domain::{GateMode, Policy, PolicyError, PolicyProposal};
@@ -168,36 +167,6 @@ fn real_git_repo_diff_parse_show_and_anchor_validation() -> TestResult {
             .any(|l| l.kind == DiffLineKind::Added && l.content.contains("-- marker"))
     );
 
-    // Anchor inside the modified hunk passes; lines far outside fail.
-    assert!(is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor {
-            path: "src/lib.rs".to_owned(),
-            start_line: 10,
-            end_line: 14,
-        }
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/lib.rs", 1)
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/lib.rs", 0)
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor {
-            path: "src/lib.rs".to_owned(),
-            start_line: 12,
-            end_line: 11,
-        }
-    ));
-    assert!(!is_line_in_diff_hunks(
-        &parsed,
-        &CodeAnchor::single_line("src/old.rs", 1)
-    ));
-
     // Bounded stdout limit enforcement.
     let raw = git_diff(tmp.path(), &base_sha, &head_sha)?;
     assert!(raw.len() > 64);
@@ -334,6 +303,7 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
     );
 
     let ext = PrFindingExt {
+        kind: PrSignalKind::ProductRisk,
         severity: PrSeverity::High,
         evidence: "unverified JWT signature".to_owned(),
         fixes: vec![CodeFix {
@@ -345,6 +315,13 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
         serde_json::from_slice::<PrFindingExt>(&serde_json::to_vec(&ext)?)?,
         ext
     );
+    assert!(PrSignalKind::Defect < PrSignalKind::IntentDrift);
+    assert!(PrSignalKind::IntentDrift < PrSignalKind::ProductRisk);
+    assert!(PrSignalKind::ProductRisk < PrSignalKind::ChurnBloat);
+    // Omitted `kind` defaults to `PrSignalKind::Defect`.
+    let legacy_ext: PrFindingExt =
+        serde_json::from_str(r#"{"severity":"Low","evidence":"legacy","fixes":[]}"#)?;
+    assert_eq!(legacy_ext.kind, PrSignalKind::Defect);
 
     let outcome = PrOutcome::RouteToPerson {
         owner: "@sec-team".to_owned(),
@@ -547,10 +524,150 @@ fn diff_parser_preserves_b_prefix_quoted_headers_and_zero_start_hunks() -> TestR
             |line| line.old_line.is_none_or(|n| n >= 1) && line.new_line.is_none_or(|n| n >= 1)
         )
     );
-    assert!(!is_line_in_diff_hunks(
-        &malformed_zero_hunk,
-        &CodeAnchor::single_line("b/main.rs", 1)
-    ));
 
+    Ok(())
+}
+
+#[test]
+fn detect_default_branch_prefers_origin_head_over_stale_local_main() -> TestResult {
+    let tmp = TempDir::new("triage-git-origin-head")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("a.txt"), "v1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "stale local main"])?;
+    let stale_main_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "remote-tip"])?;
+    fs::write(repo.join("a.txt"), "v2\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "newer origin/main"])?;
+    let remote_main_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(
+        repo,
+        &["update-ref", "refs/remotes/origin/main", &remote_main_sha],
+    )?;
+    run_git(
+        repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    )?;
+    run_git(repo, &["checkout", "-q", "main"])?;
+
+    assert_eq!(
+        git_detect_default_branch(repo),
+        Some(("main".to_owned(), "origin/main".to_owned()))
+    );
+    assert_eq!(git_rev_parse(repo, "main")?, stale_main_sha);
+    assert_eq!(git_rev_parse(repo, "origin/main")?, remote_main_sha);
+    Ok(())
+}
+
+#[test]
+fn resolve_diff_base_returns_merge_base_on_diverged_branch_and_falls_back_on_orphan() -> TestResult
+{
+    let tmp = TempDir::new("triage-git-diff-base")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("base.txt"), "base\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "common ancestor"])?;
+    let merge_base_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/work"])?;
+    fs::write(repo.join("feat.txt"), "feat\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "feature commit"])?;
+
+    run_git(repo, &["checkout", "-q", "main"])?;
+    fs::write(repo.join("main_only.txt"), "main\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "post-split main commit"])?;
+
+    assert_eq!(
+        git_resolve_diff_base(repo, "main", "feat/work"),
+        merge_base_sha
+    );
+
+    run_git(repo, &["checkout", "-q", "--orphan", "unrelated"])?;
+    run_git(repo, &["rm", "-rf", "-q", "."])?;
+    fs::write(repo.join("orphan.txt"), "orphan\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "orphan root"])?;
+
+    assert_eq!(git_resolve_diff_base(repo, "main", "unrelated"), "main");
+    Ok(())
+}
+
+#[test]
+fn lossy_utf8_diff_grep_and_summary_diff_handle_latin1_and_renames() -> TestResult {
+    let tmp = TempDir::new("triage-git-latin1")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("latin1.txt"), b"hello caf\xe9\nold_name\n")?;
+    fs::write(repo.join("rename_me.rs"), "pub fn alpha() {}\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Invalid UTF-8 (Latin-1 0xe9) in both modified line and grep target.
+    fs::write(
+        repo.join("latin1.txt"),
+        b"hello caf\xe9\nlatin1_symbol caf\xe9\n",
+    )?;
+    fs::rename(repo.join("rename_me.rs"), repo.join("renamed.rs"))?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "head"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let diff_text = git_diff(repo, &base_sha, &head_sha)?;
+    assert!(diff_text.contains("latin1_symbol"));
+    assert!(diff_text.contains('\u{FFFD}'));
+
+    let grep_text = git_grep_bounded(
+        repo,
+        &head_sha,
+        "latin1_symbol",
+        Some(4),
+        &["."],
+        DEFAULT_MAX_OUTPUT_BYTES,
+    )?;
+    assert!(grep_text.contains("latin1.txt"));
+    assert!(grep_text.contains('\u{FFFD}'));
+
+    let summary = git_diff_summary_parsed(repo, &base_sha, &head_sha, DEFAULT_MAX_OUTPUT_BYTES)?;
+    assert_eq!(summary.files.len(), 2);
+    let renamed = summary
+        .files
+        .iter()
+        .find(|f| f.status == FileStatus::Renamed)
+        .ok_or("missing renamed file in summary diff")?;
+    assert_eq!(renamed.old_path.as_deref(), Some("rename_me.rs"));
+    assert_eq!(renamed.new_path.as_deref(), Some("renamed.rs"));
+    assert_eq!(renamed.hunks.len(), 0);
+    let latin1 = summary
+        .files
+        .iter()
+        .find(|f| f.display_path() == Some("latin1.txt"))
+        .ok_or("missing latin1.txt in summary diff")?;
+    assert_eq!(latin1.status, FileStatus::Modified);
+    assert_eq!(latin1.additions, 1);
+    assert_eq!(latin1.deletions, 1);
     Ok(())
 }

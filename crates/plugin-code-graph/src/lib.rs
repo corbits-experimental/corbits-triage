@@ -1,14 +1,20 @@
 //! Optional native-Rust `tree-sitter` L2 Gather plugin extracting symbol
-//! definitions, imports, and 1-hop callers for pull-request reviews.
+//! definitions, imports, 1-hop callers, and 1-hop callees/referenced types
+//! for pull-request reviews.
+
+mod callees;
+mod extract;
+mod render;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Language, Node, Parser};
 use triage_git::CodePrDomain;
-use triage_git::git::{git_diff_name_only, git_grep_bounded, git_rev_parse, git_show_bounded};
+use triage_git::git::{
+    git_diff_name_only, git_diff_numstat_churn, git_ls_tree_files, git_resolve_diff_base,
+    git_rev_parse, git_show_bounded,
+};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
@@ -18,33 +24,26 @@ use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
+use crate::callees::{
+    collect_callees, collect_callers, is_test_path, rank_callee_symbols, rank_caller_symbols,
+};
+use crate::extract::{
+    LanguageKind, analyze_file_source, collect_changed_hunk_ranges, compiled_language_mask,
+    ensure_parser,
+};
+
 /// Canonical plugin identifier owning [`CodeGraphArtifact`] (`"triage.code_graph"`).
 pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v3";
-const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ apply build call \
-    check clear clone close constructor count create default delete destroy dispose empty equals \
-    error exec execute from get handle hashcode index init into is_empty isempty items length \
-    load main new open parse process read render reset run save send set setup size start stop \
-    teardown test to_string tostring update valid value valueof values write";
-const GREP_EXCLUDED_PATHSPECS: &[&str] = &[
-    ".",
-    ":(exclude)*.lock",
-    ":(exclude)*.min.css",
-    ":(exclude)*.min.js",
-    ":(exclude)*Cargo.lock",
-    ":(exclude)*package-lock.json",
-    ":(exclude)*pnpm-lock.yaml",
-    ":(exclude)*yarn.lock",
-];
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v9";
 const MAX_DIFF_NAMES_BYTES: usize = 1024 * 1024;
-const MAX_GREP_BYTES_PER_SYMBOL: usize = 256 * 1024;
-const MAX_SNIPPET_CHARS: usize = 120;
-const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-const MIN_CALLER_SYMBOL_LEN: usize = 4;
-const TRUNCATION_NOTICE: &str = "\n... (code graph truncated to budget)\n";
+const MAX_LS_TREE_BYTES: usize = 256 * 1024;
+const MAX_PARSED_SOURCE_FILES: usize = 64;
+const MAX_SIBLING_DIR_LOOKUPS: usize = 16;
+const MAX_SIBLING_FILES: usize = 6;
+pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Top-level or member symbol definition extracted via `tree-sitter`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +51,8 @@ pub struct SymbolDef {
     pub name: String,
     pub kind: String,
     pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Extracted symbol definitions and imports for one changed source file.
@@ -61,6 +62,8 @@ pub struct FileSymbolSummary {
     pub language: String,
     pub definitions: Vec<SymbolDef>,
     pub imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<String>,
 }
 
 /// Cross-file 1-hop caller or importer reference to a changed symbol.
@@ -73,109 +76,23 @@ pub struct CallerEdge {
     pub snippet: String,
 }
 
+/// 1-hop callee function/method or referenced type/class/struct definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalleeDef {
+    pub symbol: String,
+    pub path: String,
+    pub line: u32,
+    pub signature: String,
+}
+
 /// Lean code-graph artifact (`triage.code_graph/git.code_graph`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeGraphArtifact {
     pub languages_loaded: Vec<String>,
     pub files: Vec<FileSymbolSummary>,
     pub callers: Vec<CallerEdge>,
-}
-
-impl CodeGraphArtifact {
-    /// Renders this code graph as unlimited markdown.
-    #[must_use]
-    pub fn render_markdown(&self) -> String {
-        self.render_markdown_bounded(None)
-    }
-
-    /// Renders this code graph as markdown, optionally truncating to at most `max_bytes`
-    /// UTF-8 bytes at a newline boundary (`None` = unlimited).
-    #[must_use]
-    pub fn render_markdown_bounded(&self, max_bytes: Option<usize>) -> String {
-        if self.files.is_empty() && self.callers.is_empty() {
-            let msg = "No supported source files changed.".to_owned();
-            return match max_bytes {
-                Some(lim) => truncate_markdown_to_budget(msg, lim),
-                None => msg,
-            };
-        }
-        let mut out = String::from("## Code Graph\n\n");
-        self.write_markdown_body(&mut out, max_bytes);
-        match max_bytes {
-            Some(lim) => truncate_markdown_to_budget(out, lim),
-            None => out,
-        }
-    }
-
-    fn render_markdown_body(&self, max_bytes: Option<usize>) -> String {
-        let mut out = String::new();
-        self.write_markdown_body(&mut out, max_bytes);
-        match max_bytes {
-            Some(lim) => truncate_markdown_to_budget(out, lim),
-            None => out,
-        }
-    }
-
-    fn write_markdown_body(&self, out: &mut String, max_bytes: Option<usize>) {
-        let _ = writeln!(
-            out,
-            "Languages loaded: {}",
-            if self.languages_loaded.is_empty() {
-                "none".to_owned()
-            } else {
-                self.languages_loaded.join(", ")
-            }
-        );
-        if !self.files.is_empty() {
-            out.push_str("\n### Changed Symbols\n");
-            for file in &self.files {
-                if max_bytes.is_some_and(|lim| out.len() > lim) {
-                    break;
-                }
-                let _ = writeln!(
-                    out,
-                    "\n- **{}** (`{}`)",
-                    sanitize_md(&file.path),
-                    file.language
-                );
-                if !file.definitions.is_empty() {
-                    let defs = file
-                        .definitions
-                        .iter()
-                        .map(|d| format!("`{} {}` (L{})", d.kind, sanitize_md(&d.name), d.line))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(out, "  - Definitions: {defs}");
-                }
-                if !file.imports.is_empty() {
-                    let imps = file
-                        .imports
-                        .iter()
-                        .map(|i| format!("`{}`", sanitize_md(i)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(out, "  - Imports: {imps}");
-                }
-            }
-        }
-        if !self.callers.is_empty() && max_bytes.is_none_or(|lim| out.len() <= lim) {
-            out.push_str("\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |");
-            for edge in &self.callers {
-                if max_bytes.is_some_and(|lim| out.len() > lim) {
-                    break;
-                }
-                let _ = write!(
-                    out,
-                    "\n| {} | {} | {} | {} | `{}` |",
-                    sanitize_md(&edge.symbol),
-                    sanitize_md(&edge.defined_in),
-                    sanitize_md(&edge.caller_path),
-                    edge.caller_line,
-                    sanitize_md(&edge.snippet),
-                );
-            }
-        }
-    }
+    #[serde(default)]
+    pub callees: Vec<CalleeDef>,
 }
 
 impl ArtifactSpec for CodeGraphArtifact {
@@ -188,10 +105,16 @@ impl ArtifactSpec for CodeGraphArtifact {
 const _: [(); 1] = [(); CodeGraphArtifact::IS_VALID as usize];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct CallerLimits {
-    callers: Option<usize>,
-    callers_per_symbol: Option<usize>,
-    matches_per_file: Option<usize>,
+pub(crate) struct CallerLimits {
+    pub(crate) callers: Option<usize>,
+    pub(crate) callers_per_symbol: Option<usize>,
+    pub(crate) matches_per_file: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RepoRef<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) head_sha: &'a str,
 }
 
 /// Stage 2 [`GatherPlugin`] building [`CodeGraphArtifact`] with lazy `tree-sitter` grammars.
@@ -216,50 +139,6 @@ impl CodeGraphGatherer {
             max_markdown_bytes: None,
         })
     }
-
-    #[must_use]
-    pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
-        self.limits.callers = max_callers;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_callers(&self) -> Option<usize> {
-        self.limits.callers
-    }
-
-    #[must_use]
-    pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
-        self.limits.callers_per_symbol = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_callers_per_symbol(&self) -> Option<usize> {
-        self.limits.callers_per_symbol
-    }
-
-    #[must_use]
-    pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
-        self.limits.matches_per_file = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_matches_per_file(&self) -> Option<usize> {
-        self.limits.matches_per_file
-    }
-
-    #[must_use]
-    pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
-        self.max_markdown_bytes = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn max_markdown_bytes(&self) -> Option<usize> {
-        self.max_markdown_bytes
-    }
 }
 
 impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
@@ -277,9 +156,10 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
         let r = &meta.review;
         let base_sha = git_rev_parse(&r.repo_root, &r.base_ref).ok()?;
         let head_sha = git_rev_parse(&r.repo_root, &r.head_ref).ok()?;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &base_sha, &head_sha);
         let paths = resolve_changed_paths(
             &r.repo_root,
-            &base_sha,
+            &diff_base,
             &head_sha,
             r.changed_paths_override.as_deref(),
         )
@@ -293,7 +173,13 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
             self.max_markdown_bytes,
         ]
         .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
-        let mut parts: Vec<&[u8]> = vec![CACHE_INPUT_DOMAIN, &mask, head_sha.as_bytes(), &len_le];
+        let mut parts: Vec<&[u8]> = vec![
+            CACHE_INPUT_DOMAIN,
+            &mask,
+            diff_base.as_bytes(),
+            head_sha.as_bytes(),
+            &len_le,
+        ];
         parts.extend(paths.iter().map(String::as_bytes));
         for opt in &opt_bytes {
             parts.push(opt.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice));
@@ -307,15 +193,20 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
             git_rev_parse(&r.repo_root, &r.base_ref).map_err(|e| gather_err(e.to_string()))?;
         let head_sha =
             git_rev_parse(&r.repo_root, &r.head_ref).map_err(|e| gather_err(e.to_string()))?;
+        let diff_base = git_resolve_diff_base(&r.repo_root, &base_sha, &head_sha);
         let paths = resolve_changed_paths(
             &r.repo_root,
-            &base_sha,
+            &diff_base,
             &head_sha,
             r.changed_paths_override.as_deref(),
         )?;
-        let artifact = build_code_graph(&r.repo_root, &head_sha, &paths, self.limits)?;
+        let repo = RepoRef {
+            root: &r.repo_root,
+            head_sha: &head_sha,
+        };
+        let artifact = build_code_graph(repo, &diff_base, &paths, self.limits)?;
         let mut builder = ArtifactBatchBuilder::new(self.id(), self.version());
-        if artifact.files.is_empty() && artifact.callers.is_empty() {
+        if artifact.is_empty() {
             builder.put(&artifact)?;
         } else {
             builder.put_with_section(
@@ -351,423 +242,239 @@ impl CodeGraphPluginPack {
     }
 
     #[must_use]
-    pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
-        self.limits.callers = max_callers;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
-        self.limits.callers_per_symbol = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
-        self.limits.matches_per_file = limit;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
-        self.max_markdown_bytes = limit;
-        self
-    }
-
-    #[must_use]
     pub const fn max_markdown_bytes(&self) -> Option<usize> {
         self.max_markdown_bytes
     }
 }
 
+macro_rules! impl_code_graph_setters {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl $ty {
+            #[must_use]
+            pub const fn with_max_callers(mut self, max_callers: Option<usize>) -> Self {
+                self.limits.callers = max_callers;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_callers_per_symbol(mut self, limit: Option<usize>) -> Self {
+                self.limits.callers_per_symbol = limit;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_matches_per_file(mut self, limit: Option<usize>) -> Self {
+                self.limits.matches_per_file = limit;
+                self
+            }
+
+            #[must_use]
+            pub const fn with_max_markdown_bytes(mut self, limit: Option<usize>) -> Self {
+                self.max_markdown_bytes = limit;
+                self
+            }
+        })+
+    };
+}
+
+impl_code_graph_setters!(CodeGraphGatherer, CodeGraphPluginPack);
+
 impl PluginPack<CodePrDomain> for CodeGraphPluginPack {
     fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
-        engine.add_gather_plugin(
-            CodeGraphGatherer::new()?
-                .with_max_callers(self.limits.callers)
-                .with_max_callers_per_symbol(self.limits.callers_per_symbol)
-                .with_max_matches_per_file(self.limits.matches_per_file)
-                .with_max_markdown_bytes(self.max_markdown_bytes),
-        );
+        let mut gatherer = CodeGraphGatherer::new()?;
+        gatherer.limits = self.limits;
+        gatherer.max_markdown_bytes = self.max_markdown_bytes;
+        engine.add_gather_plugin(gatherer);
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LanguageKind {
-    TypeScript,
-    Tsx,
-    Python,
-    Rust,
-    Go,
-    Java,
-}
-
-impl LanguageKind {
-    fn from_path(path: &str) -> Option<Self> {
-        match Path::new(path).extension()?.to_str()? {
-            "ts" | "js" | "mjs" | "cjs" => Some(Self::TypeScript),
-            "tsx" | "jsx" => Some(Self::Tsx),
-            "py" => Some(Self::Python),
-            "rs" => Some(Self::Rust),
-            "go" => Some(Self::Go),
-            "java" => Some(Self::Java),
-            _ => None,
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::TypeScript | Self::Tsx => "typescript",
-            Self::Python => "python",
-            Self::Rust => "rust",
-            Self::Go => "go",
-            Self::Java => "java",
-        }
-    }
-}
-
-const fn compiled_language_mask() -> u8 {
-    (cfg!(feature = "lang-ts") as u8)
-        | ((cfg!(feature = "lang-py") as u8) << 1)
-        | ((cfg!(feature = "lang-rust") as u8) << 2)
-        | ((cfg!(feature = "lang-go") as u8) << 3)
-        | ((cfg!(feature = "lang-java") as u8) << 4)
-}
-
-fn ensure_parser(
-    kind: LanguageKind,
-    parsers: &mut BTreeMap<LanguageKind, Parser>,
-    loaded: &mut BTreeSet<String>,
-) -> Result<(), StageError> {
-    if parsers.contains_key(&kind) {
-        return Ok(());
-    }
-    let grammar: Option<Language> = match kind {
-        #[cfg(feature = "lang-ts")]
-        LanguageKind::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        #[cfg(feature = "lang-ts")]
-        LanguageKind::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        #[cfg(feature = "lang-py")]
-        LanguageKind::Python => Some(tree_sitter_python::LANGUAGE.into()),
-        #[cfg(feature = "lang-rust")]
-        LanguageKind::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-        #[cfg(feature = "lang-go")]
-        LanguageKind::Go => Some(tree_sitter_go::LANGUAGE.into()),
-        #[cfg(feature = "lang-java")]
-        LanguageKind::Java => Some(tree_sitter_java::LANGUAGE.into()),
-        #[cfg(not(all(
-            feature = "lang-ts",
-            feature = "lang-py",
-            feature = "lang-rust",
-            feature = "lang-go",
-            feature = "lang-java"
-        )))]
-        _ => None,
-    };
-    let Some(grammar) = grammar else {
-        return Ok(());
-    };
-    let mut parser = Parser::new();
-    parser
-        .set_language(&grammar)
-        .map_err(|e| gather_err(format!("grammar error: {e}")))?;
-    loaded.insert(kind.label().to_owned());
-    parsers.insert(kind, parser);
-    Ok(())
-}
-
 fn build_code_graph(
-    repo_root: &Path,
-    head_sha: &str,
+    repo: RepoRef<'_>,
+    diff_base: &str,
     changed_paths: &[String],
     limits: CallerLimits,
 ) -> Result<CodeGraphArtifact, StageError> {
-    let targets: Vec<(&str, LanguageKind)> = changed_paths
+    let mut targets: Vec<(&str, LanguageKind)> = changed_paths
         .iter()
         .filter_map(|p| LanguageKind::from_path(p).map(|k| (p.as_str(), k)))
         .collect();
-    let (mut parsers, mut loaded, mut files) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
+    // Expected: fall back to zero churn if numstat fails.
+    let churn = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        git_diff_numstat_churn(repo.root, diff_base, repo.head_sha, MAX_DIFF_NAMES_BYTES)
+            .unwrap_or_default()
+    };
+    if targets.len() > MAX_PARSED_SOURCE_FILES {
+        targets.sort_by(|(path_a, _), (path_b, _)| {
+            let test_a = is_test_path(path_a);
+            let test_b = is_test_path(path_b);
+            let churn_a = churn.get(*path_a).copied().unwrap_or(0);
+            let churn_b = churn.get(*path_b).copied().unwrap_or(0);
+            test_a
+                .cmp(&test_b)
+                .then_with(|| churn_b.cmp(&churn_a))
+                .then_with(|| path_a.cmp(path_b))
+        });
+        targets.truncate(MAX_PARSED_SOURCE_FILES);
+    }
+    let target_paths: Vec<&str> = targets.iter().map(|(p, _)| *p).collect();
+    let hunk_ranges_by_file = collect_changed_hunk_ranges(repo, diff_base, &target_paths);
+    let fallback_full_file = [(1_u32, u32::MAX)];
+
+    let mut parsers = BTreeMap::new();
+    let mut loaded = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut file_refs = Vec::new();
     for (path, kind) in targets {
         ensure_parser(kind, &mut parsers, &mut loaded)?;
         let Some(parser) = parsers.get_mut(&kind) else {
             continue;
         };
         // Expected: skip deleted, binary, non-UTF-8, or oversized generated files.
-        let Ok(source) = git_show_bounded(repo_root, head_sha, path, MAX_SOURCE_BYTES) else {
+        let Ok(source) = git_show_bounded(repo.root, repo.head_sha, path, MAX_SOURCE_BYTES) else {
             continue;
         };
-        let (definitions, imports) = extract_file_symbols(parser, kind, &source);
+        let hunk_ranges = match &hunk_ranges_by_file {
+            Some(map) => map.get(path).map_or(&[][..], Vec::as_slice),
+            None => &fallback_full_file[..],
+        };
+        let parsed = analyze_file_source(parser, kind, &source, hunk_ranges);
+        if !parsed.referenced_symbols.is_empty() {
+            file_refs.push((path.to_owned(), parsed.referenced_symbols));
+        }
         files.push(FileSymbolSummary {
             path: path.to_owned(),
             language: kind.label().to_owned(),
-            definitions,
-            imports,
+            definitions: parsed.definitions,
+            imports: parsed.imports,
+            siblings: Vec::new(),
         });
     }
-    let callers = collect_callers(repo_root, head_sha, &files, limits)?;
+    collect_siblings(repo, &mut files, changed_paths, &churn);
+    let ranked_symbols = rank_caller_symbols(&files, &churn);
+    let callers = collect_callers(repo, &ranked_symbols, limits)?;
+    let ranked_callees = rank_callee_symbols(&file_refs, &churn);
+    let callee_defs = collect_callees(repo, &ranked_callees, &files)?;
     Ok(CodeGraphArtifact {
         languages_loaded: loaded.into_iter().collect(),
         files,
         callers,
+        callees: callee_defs,
     })
 }
 
-fn extract_file_symbols(
-    parser: &mut Parser,
-    kind: LanguageKind,
-    source: &str,
-) -> (Vec<SymbolDef>, Vec<String>) {
-    let Some(tree) = parser.parse(source, None) else {
-        return (Vec::new(), Vec::new());
-    };
-    let (mut defs, mut imports, mut cursor) = (Vec::new(), BTreeSet::new(), tree.walk());
-    loop {
-        let node = cursor.node();
-        if let Some(sym_kind) = symbol_kind(kind, node)
-            && let Some(name_node) = node.child_by_field_name("name")
-            && let Some(name) = name_node.utf8_text(source.as_bytes()).ok().map(str::trim)
-            && !name.is_empty()
-        {
-            defs.push(SymbolDef {
-                name: name.to_owned(),
-                kind: sym_kind.to_owned(),
-                line: u32::try_from(name_node.start_position().row)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(1),
-            });
-        }
-        collect_import(kind, node, source, &mut imports);
-        let descend = match kind {
-            LanguageKind::TypeScript | LanguageKind::Tsx => node.kind() != "statement_block",
-            LanguageKind::Python => {
-                !(node.kind() == "block"
-                    && node
-                        .parent()
-                        .is_some_and(|p| p.kind() == "function_definition"))
-            }
-            LanguageKind::Rust | LanguageKind::Go | LanguageKind::Java => node.kind() != "block",
-        };
-        if descend && cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return (defs, imports.into_iter().collect());
-            }
-        }
-    }
-}
-
-fn symbol_kind(lang: LanguageKind, node: Node<'_>) -> Option<&'static str> {
-    use LanguageKind as L;
-    match (lang, node.kind()) {
-        (L::TypeScript | L::Tsx, "function_declaration" | "generator_function_declaration")
-        | (L::Go, "function_declaration") => Some("function"),
-        (L::TypeScript | L::Tsx, "variable_declarator")
-            if node
-                .child_by_field_name("value")
-                .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression")) =>
-        {
-            Some("function")
-        }
-        (L::TypeScript | L::Tsx, "class_declaration" | "abstract_class_declaration")
-        | (L::Python, "class_definition")
-        | (L::Java, "class_declaration") => Some("class"),
-        (L::TypeScript | L::Tsx, "method_definition") | (L::Go | L::Java, "method_declaration") => {
-            Some("method")
-        }
-        (L::TypeScript | L::Tsx | L::Java, "interface_declaration") => Some("interface"),
-        (L::TypeScript | L::Tsx | L::Java, "enum_declaration") | (L::Rust, "enum_item") => {
-            Some("enum")
-        }
-        (L::TypeScript | L::Tsx, "type_alias_declaration") | (L::Rust, "type_item") => Some("type"),
-        (L::Rust, "struct_item") => Some("struct"),
-        (L::Rust, "trait_item") => Some("trait"),
-        (L::Rust, "function_item") => Some(
-            if node
-                .parent()
-                .is_some_and(|p| p.kind() == "declaration_list")
-            {
-                "method"
-            } else {
-                "function"
-            },
-        ),
-        (L::Python, "function_definition") => {
-            let mut cur = node.parent();
-            while let Some(p) = cur {
-                if p.kind() == "class_definition" {
-                    return Some("method");
-                } else if p.kind() == "function_definition" {
-                    break;
-                }
-                cur = p.parent();
-            }
-            Some("function")
-        }
-        (L::Go, "type_spec") => Some(match node.child_by_field_name("type").map(|n| n.kind()) {
-            Some("struct_type") => "struct",
-            Some("interface_type") => "interface",
-            _ => "type",
-        }),
-        (L::Java, "record_declaration") => Some("record"),
-        _ => None,
-    }
-}
-
-fn collect_import(
-    lang: LanguageKind,
-    node: Node<'_>,
-    source: &str,
-    imports: &mut BTreeSet<String>,
+fn collect_siblings(
+    repo: RepoRef<'_>,
+    files: &mut [FileSymbolSummary],
+    changed_paths: &[String],
+    churn: &BTreeMap<String, u64>,
 ) {
-    use LanguageKind as L;
-    let field = |name| {
-        node.child_by_field_name(name)
-            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-    };
-    let mut push = |val: &str| {
-        if !val.is_empty() {
-            imports.insert(val.to_owned());
+    if files.is_empty() {
+        return;
+    }
+    let changed_set: BTreeSet<&str> = changed_paths.iter().map(String::as_str).collect();
+    let mut dir_scores: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+    for file in files.iter() {
+        let dir = parent_dir(&file.path);
+        let non_test = !is_test_path(&file.path);
+        let file_churn = churn.get(&file.path).copied().unwrap_or(0);
+        let entry = dir_scores.entry(dir.to_owned()).or_insert((false, 0));
+        if non_test && !entry.0 {
+            *entry = (true, file_churn);
+        } else if non_test == entry.0 {
+            entry.1 = entry.1.max(file_churn);
         }
-    };
-    match (lang, node.kind()) {
-        (L::TypeScript | L::Tsx, "import_statement" | "export_statement") => {
-            if let Some(raw) = field("source") {
-                push(raw.trim().trim_matches(['"', '\'', '`']));
-            }
-        }
-        (L::Python, "import_from_statement") => {
-            if let Some(m) = field("module_name") {
-                push(m.trim());
-            }
-        }
-        (L::Python, "import_statement") => {
-            let mut walk = node.walk();
-            for child in node.named_children(&mut walk) {
-                let target = match child.kind() {
-                    "aliased_import" => child.child_by_field_name("name"),
-                    "dotted_name" => Some(child),
-                    _ => None,
-                };
-                if let Some(name) = target.and_then(|n| n.utf8_text(source.as_bytes()).ok()) {
-                    push(name.trim());
-                }
-            }
-        }
-        (L::Rust, "use_declaration") => {
-            if let Some(arg) = field("argument") {
-                push(arg.trim());
-            }
-        }
-        (L::Go, "import_spec") => {
-            if let Some(path) = field("path") {
-                push(path.trim().trim_matches(['"', '`']));
-            }
-        }
-        (L::Java, "import_declaration") => {
-            if let Ok(raw) = node.utf8_text(source.as_bytes()) {
-                let rest = raw.trim().strip_prefix("import").unwrap_or(raw).trim();
-                push(
-                    rest.strip_prefix("static")
-                        .unwrap_or(rest)
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim(),
-                );
-            }
-        }
-        _ => {}
+    }
+    let mut ranked_dirs: Vec<(String, bool, u64)> = dir_scores
+        .into_iter()
+        .map(|(dir, (non_test, max_churn))| (dir, non_test, max_churn))
+        .collect();
+    ranked_dirs.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked_dirs.truncate(MAX_SIBLING_DIR_LOOKUPS);
+
+    let mut dir_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (dir, _, _) in ranked_dirs {
+        // Expected: skip sibling lookup if ls-tree fails or directory is absent at head.
+        let Ok(entries) = git_ls_tree_files(repo.root, repo.head_sha, &dir, MAX_LS_TREE_BYTES)
+        else {
+            continue;
+        };
+        let filtered: Vec<String> = entries
+            .into_iter()
+            .filter(|p| !changed_set.contains(p.as_str()) && is_sibling_source_file(p))
+            .collect();
+        dir_entries.insert(dir, filtered);
+    }
+
+    for file in files.iter_mut() {
+        let dir = parent_dir(&file.path);
+        let Some(candidates) = dir_entries.get(dir) else {
+            continue;
+        };
+        let file_ext = path_ext(&file.path);
+        let mut ranked: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        ranked.sort_by_key(|p| (is_test_path(p), path_ext(p) != file_ext, file_basename(p)));
+        ranked.truncate(MAX_SIBLING_FILES);
+        file.siblings = ranked
+            .into_iter()
+            .map(|p| file_basename(p).to_owned())
+            .collect();
     }
 }
 
-fn collect_callers(
-    repo_root: &Path,
-    head_sha: &str,
-    files: &[FileSymbolSummary],
-    limits: CallerLimits,
-) -> Result<Vec<CallerEdge>, StageError> {
-    if limits.callers == Some(0)
-        || limits.callers_per_symbol == Some(0)
-        || limits.matches_per_file == Some(0)
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+fn path_ext(path: &str) -> Option<&str> {
+    Path::new(path).extension().and_then(|e| e.to_str())
+}
+
+fn is_sibling_source_file(path: &str) -> bool {
+    let lower_name = file_basename(path).to_ascii_lowercase();
+    if lower_name.ends_with(".min.js")
+        || lower_name.ends_with(".min.mjs")
+        || lower_name.ends_with(".min.cjs")
     {
-        return Ok(Vec::new());
+        return false;
     }
-    let mut origins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for file in files {
-        for def in &file.definitions {
-            if def.name.chars().count() >= MIN_CALLER_SYMBOL_LEN
-                && !GENERIC_CALLER_SYMBOLS
-                    .split(' ')
-                    .any(|g| g.eq_ignore_ascii_case(&def.name))
-            {
-                origins.entry(&def.name).or_default().insert(&file.path);
-            }
-        }
+    if LanguageKind::from_path(path).is_some() {
+        return true;
     }
-    let prefix = format!("{head_sha}:");
-    let (mut callers, mut seen) = (Vec::new(), BTreeSet::new());
-    for (symbol, sym_origins) in origins {
-        if limits.callers.is_some_and(|lim| callers.len() >= lim) {
-            break;
-        }
-        let raw = git_grep_bounded(
-            repo_root,
-            head_sha,
-            symbol,
-            limits.matches_per_file,
-            GREP_EXCLUDED_PATHSPECS,
-            MAX_GREP_BYTES_PER_SYMBOL,
+    path_ext(path).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mts"
+                | "cts"
+                | "pyi"
+                | "rb"
+                | "kt"
+                | "kts"
+                | "scala"
+                | "cs"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "php"
+                | "swift"
+                | "sql"
+                | "proto"
+                | "graphql"
+                | "gql"
         )
-        .map_err(|e| gather_err(e.to_string()))?;
-        let mut sym_count = 0_usize;
-        for line in raw.lines() {
-            if limits
-                .callers_per_symbol
-                .is_some_and(|lim| sym_count >= lim)
-            {
-                break;
-            }
-            let Some((caller_path, rest)) =
-                line.strip_prefix(&prefix).and_then(|s| s.split_once(':'))
-            else {
-                continue;
-            };
-            let Some((line_str, snippet_raw)) = (!sym_origins.contains(caller_path))
-                .then(|| rest.split_once(':'))
-                .flatten()
-            else {
-                continue;
-            };
-            let Ok(caller_line) = line_str.parse::<u32>() else {
-                continue;
-            };
-            let Some(&defined_in) = sym_origins.first() else {
-                continue;
-            };
-            if !seen.insert((symbol.to_owned(), caller_path.to_owned(), caller_line)) {
-                continue;
-            }
-            let trimmed = snippet_raw.trim();
-            let mut snippet: String = trimmed.chars().take(MAX_SNIPPET_CHARS).collect();
-            if trimmed.chars().count() > MAX_SNIPPET_CHARS {
-                snippet.push_str("...");
-            }
-            callers.push(CallerEdge {
-                symbol: symbol.to_owned(),
-                defined_in: defined_in.to_owned(),
-                caller_path: caller_path.to_owned(),
-                caller_line,
-                snippet,
-            });
-            sym_count += 1;
-            if limits.callers.is_some_and(|lim| callers.len() >= lim) {
-                return Ok(callers);
-            }
-        }
-    }
-    Ok(callers)
+    })
 }
 
 fn resolve_changed_paths(
@@ -789,31 +496,6 @@ fn resolve_changed_paths(
         .map_err(|e| gather_err(e.to_string()))
 }
 
-fn gather_err(msg: impl Into<String>) -> StageError {
+pub(crate) fn gather_err(msg: impl Into<String>) -> StageError {
     StageError::execution("gather", msg)
-}
-
-fn truncate_markdown_to_budget(mut out: String, max_bytes: usize) -> String {
-    if out.len() <= max_bytes {
-        return out;
-    }
-    let Some(budget) = max_bytes.checked_sub(TRUNCATION_NOTICE.len()) else {
-        out.truncate(out.floor_char_boundary(max_bytes));
-        return out;
-    };
-    let safe_end = out.floor_char_boundary(budget);
-    let cut = if out.as_bytes().get(safe_end) == Some(&b'\n') {
-        safe_end
-    } else {
-        out.get(..safe_end)
-            .and_then(|p| p.rfind('\n'))
-            .unwrap_or(safe_end)
-    };
-    out.truncate(cut);
-    out.push_str(TRUNCATION_NOTICE);
-    out
-}
-
-fn sanitize_md(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }

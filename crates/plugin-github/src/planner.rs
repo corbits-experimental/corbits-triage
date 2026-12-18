@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::FlowchartArtifact;
-use triage_git::domain::{CiConclusion, CodeAnchor, PrDeliveryMode, PrOutboundAction, PrOutcome};
+use triage_git::domain::{
+    CiConclusion, CodeAnchor, PrDeliveryMode, PrOutboundAction, PrOutcome, PrPolicyExt,
+};
 use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
@@ -24,6 +26,12 @@ const DEFAULT_CHECK_NAME: &str = "Triage Review";
 pub struct GitHubActionPlanner {
     visibility: ActionVisibility,
     check_name: String,
+}
+
+#[derive(Clone, Copy)]
+struct PrTarget<'a> {
+    repo: &'a str,
+    pr_number: u64,
 }
 
 impl Default for GitHubActionPlanner {
@@ -132,6 +140,12 @@ fn format_summary_body(
     if !brief.summary.is_empty() {
         let _ = write!(out, "\n\n{}", brief.summary);
     }
+    if !brief.failed_analyzers.is_empty() {
+        out.push_str("\n\n### Failed Analyzers (Partial Review)");
+        for fail in &brief.failed_analyzers {
+            let _ = write!(out, "\n- `{}`: {}", fail.plugin_id, fail.error);
+        }
+    }
     if inline_count > 0 {
         let _ = write!(out, "\n\nInline comments posted: {inline_count}");
     }
@@ -171,14 +185,13 @@ fn push_candidate(
 }
 
 fn inline_action(
-    repo: &str,
-    pr_number: u64,
+    target: PrTarget<'_>,
     anchor: CodeAnchor,
     bf: &BriefFinding<CodePrDomain>,
 ) -> PrOutboundAction {
     PrOutboundAction::InlineComment {
-        repo: repo.to_owned(),
-        pr_number,
+        repo: target.repo.to_owned(),
+        pr_number: target.pr_number,
         anchor,
         rule_id: bf.finding.rule_id.clone(),
         body: format_inline_body(bf),
@@ -186,14 +199,16 @@ fn inline_action(
 }
 
 fn plan_comment_delivery(
-    repo: &str,
-    pr_number: u64,
+    target: PrTarget<'_>,
     brief: &Brief<CodePrDomain>,
-    mode: PrDeliveryMode,
-    max_inline: Option<usize>,
+    ext: &PrPolicyExt,
     flowchart: Option<&FlowchartArtifact>,
-    plan: &mut ActionPlan<CodePrDomain>,
-) {
+) -> ActionPlan<CodePrDomain> {
+    let mut plan = ActionPlan::new();
+    let mode = ext.delivery_mode;
+    let max_inline = ext
+        .max_inline_comments
+        .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
     let emits_inline = matches!(mode, PrDeliveryMode::InlineOnly | PrDeliveryMode::Both);
     let emits_summary = matches!(mode, PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both);
     let (mut inline_emitted, mut summary_items) = (0_usize, Vec::new());
@@ -204,8 +219,8 @@ fn plan_comment_delivery(
             && max_inline.is_none_or(|lim| inline_emitted < lim)
         {
             push_candidate(
-                plan,
-                inline_action(repo, pr_number, anchor.clone(), bf),
+                &mut plan,
+                inline_action(target, anchor.clone(), bf),
                 vec![bf.finding.rule_id.clone()],
             );
             inline_emitted += 1;
@@ -243,13 +258,13 @@ fn plan_comment_delivery(
             };
             let action = bf.finding.anchor.clone().map_or_else(
                 || PrOutboundAction::SummaryComment {
-                    repo: repo.to_owned(),
-                    pr_number,
+                    repo: target.repo.to_owned(),
+                    pr_number: target.pr_number,
                     outcome: brief.outcome.clone(),
                     body: format_summary_finding(bf, None),
                     include_flowchart: false,
                 },
-                |anchor| inline_action(repo, pr_number, anchor, bf),
+                |anchor| inline_action(target, anchor, bf),
             );
             plan.dropped.push(SuppressedAction {
                 action,
@@ -267,16 +282,60 @@ fn plan_comment_delivery(
             .map(|bf| bf.finding.rule_id.clone())
             .collect();
         push_candidate(
-            plan,
+            &mut plan,
             PrOutboundAction::SummaryComment {
-                repo: repo.to_owned(),
-                pr_number,
+                repo: target.repo.to_owned(),
+                pr_number: target.pr_number,
                 outcome: brief.outcome.clone(),
                 body: format_summary_body(brief, &summary_items, inline_emitted, flowchart),
                 include_flowchart: flowchart.is_some(),
             },
             rules,
         );
+    }
+    plan
+}
+
+fn count_visible_and_actionable(
+    visibility: ActionVisibility,
+    findings: &[BriefFinding<CodePrDomain>],
+) -> (usize, usize) {
+    match visibility {
+        ActionVisibility::AllFindings => {
+            let actionable = findings
+                .iter()
+                .filter(|bf| {
+                    let mode = match bf.effective_mode {
+                        RuleMode::Block => RuleMode::Block,
+                        RuleMode::Comment | RuleMode::Shadow | RuleMode::Disabled => {
+                            RuleMode::Comment
+                        }
+                    };
+                    bf.finding
+                        .ext
+                        .severity
+                        .requires_author_fix(mode, bf.finding.ext.kind)
+                })
+                .count();
+            (findings.len(), actionable)
+        }
+        ActionVisibility::VisibleOnly => {
+            let (mut visible, mut actionable) = (0_usize, 0_usize);
+            for bf in findings {
+                if matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block) {
+                    visible += 1;
+                }
+                if bf
+                    .finding
+                    .ext
+                    .severity
+                    .requires_author_fix(bf.effective_mode, bf.finding.ext.kind)
+                {
+                    actionable += 1;
+                }
+            }
+            (visible, actionable)
+        }
     }
 }
 
@@ -292,9 +351,6 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
     ) -> Result<ActionPlan<CodePrDomain>, StageError> {
         let (repo, pr_number) = parse_pr_subject(ctx.subject())?;
         let ext = &ctx.policy().policy.ext;
-        let max_inline = ext
-            .max_inline_comments
-            .map(|l| usize::try_from(l).unwrap_or(usize::MAX));
         let emits_summary = matches!(
             ext.delivery_mode,
             PrDeliveryMode::SummaryOnly | PrDeliveryMode::Both
@@ -305,35 +361,44 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             None
         };
 
-        let mut plan = ActionPlan::new();
-        plan_comment_delivery(
-            &repo,
+        let target = PrTarget {
+            repo: &repo,
             pr_number,
+        };
+        let mut plan = plan_comment_delivery(
+            target,
             brief,
-            ext.delivery_mode,
-            max_inline,
+            ext,
             flowchart_rec.as_ref().map(|r| &r.payload),
-            &mut plan,
         );
 
-        let visible_count = match self.visibility {
-            ActionVisibility::AllFindings => brief.findings.len(),
-            ActionVisibility::VisibleOnly => brief
-                .findings
-                .iter()
-                .filter(|bf| matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block))
-                .count(),
-        };
+        let (visible_count, actionable_count) =
+            count_visible_and_actionable(self.visibility, &brief.findings);
+        let has_failed_analyzers = !brief.failed_analyzers.is_empty();
 
         if ext.emit_ci_check {
             let conclusion = if brief.blocking {
                 CiConclusion::Failure
+            } else if has_failed_analyzers {
+                CiConclusion::ActionRequired
             } else {
                 match brief.outcome {
                     PrOutcome::Pass => CiConclusion::Success,
                     PrOutcome::AuthorFix => CiConclusion::Neutral,
                     PrOutcome::RouteToPerson { .. } => CiConclusion::ActionRequired,
                 }
+            };
+            let check_summary = if has_failed_analyzers {
+                format!(
+                    "{} (visible findings: {visible_count}, failed analyzers: {})",
+                    format_outcome_line(&brief.outcome, brief.blocking),
+                    brief.failed_analyzers.len()
+                )
+            } else {
+                format!(
+                    "{} (visible findings: {visible_count})",
+                    format_outcome_line(&brief.outcome, brief.blocking)
+                )
             };
             push_candidate(
                 &mut plan,
@@ -342,10 +407,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
                     head_sha: ctx.revision().clone(),
                     name: self.check_name.clone(),
                     conclusion,
-                    summary: format!(
-                        "{} (visible findings: {visible_count})",
-                        format_outcome_line(&brief.outcome, brief.blocking)
-                    ),
+                    summary: check_summary,
                 },
                 Vec::new(),
             );
@@ -354,7 +416,8 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
         if ext.auto_merge_on_clean
             && brief.outcome == PrOutcome::Pass
             && !brief.blocking
-            && visible_count == 0
+            && actionable_count == 0
+            && !has_failed_analyzers
         {
             push_candidate(
                 &mut plan,
@@ -362,7 +425,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
                     repo,
                     pr_number,
                     reason: format!(
-                        "clean review run {} passed with zero visible findings",
+                        "clean review run {} passed with zero actionable findings",
                         ctx.run_id()
                     ),
                 },

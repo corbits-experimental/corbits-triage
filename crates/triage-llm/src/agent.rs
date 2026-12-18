@@ -14,29 +14,32 @@ use crate::client::{
     TokenUsage, ToolCall,
 };
 use crate::error::LlmError;
-use crate::json::{is_empty_sse_stream_error, strip_json_code_fence};
+use crate::json::{
+    extract_json_candidates, is_empty_sse_stream_error, parse_shell_command_args,
+    strip_json_code_fence,
+};
 
-/// Trailing user budget notice appended once when two tool turns remain.
-pub const BUDGET_COUNTDOWN_PROMPT: &str = "Budget update: 2 tool turns remain. Run any final targeted check now, then prepare your final JSON response.";
 /// Tool feedback returned when the model repeats a previously executed shell command.
 pub const DUPLICATE_COMMAND_FEEDBACK: &str = "Duplicate command skipped: you already ran this exact command and saw its output earlier in this conversation. Inspect a different resource or finish and return your final answer.";
 /// Trailing user wrap-up prompt appended after consecutive all-duplicate tool turns.
 pub const DUPLICATE_LOOP_WRAP_UP_PROMPT: &str = "You repeated previously executed commands. Do not run any more shell commands. Return your final structured JSON response now.";
 /// Trailing user wrap-up prompt appended before the final allowed turn (`limit >= 2`).
 pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "You have reached the investigation turn limit. Do not request any more shell commands. Return your final structured JSON response now.";
-/// Trailing user wrap-up nudge appended when [`AgentLoopConfig::steer_every_turns`] fires.
-pub const STEER_WRAP_UP_PROMPT: &str =
-    "Wrap up your investigation and return the final structured JSON now.";
-
+/// Trailing user wrap-up prompt appended after consecutive turns with only invalid tool calls.
+pub const INVALID_TOOL_LOOP_WRAP_UP_PROMPT: &str = "You repeatedly emitted invalid tool calls and no commands executed. Do not request any more shell commands. Return your final structured JSON response now.";
 const MAX_CONSECUTIVE_DUPLICATE_TURNS: usize = 2;
+const MAX_CONSECUTIVE_INVALID_TOOL_TURNS: usize = 3;
+/// Trailing user check-in appended once at [`AgentLoopConfig::soft_steer_turn`].
+pub const SOFT_STEER_PROMPT: &str = "Check-in: verify you have covered all high-priority targets for your task instead of looping on one item. If your evidence has converged and no concrete leads remain, stop exploring and return your final structured JSON response now; otherwise keep investigating.";
 
 /// Configuration for [`run_shell_agent_loop`] and [`decode_or_repair_json`].
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
     pub model: String,
     pub max_turns: Option<usize>,
+    pub soft_steer_turn: Option<usize>,
+    pub wrap_up_turn: Option<usize>,
     pub max_tool_calls_per_turn: Option<usize>,
-    pub steer_every_turns: Option<usize>,
     pub temperature_milli: u16,
     pub max_output_tokens: Option<u32>,
     pub command_timeout_ms: Option<u64>,
@@ -53,8 +56,9 @@ impl AgentLoopConfig {
         Self {
             model: model.into(),
             max_turns: None,
+            soft_steer_turn: None,
+            wrap_up_turn: None,
             max_tool_calls_per_turn: None,
-            steer_every_turns: Some(25),
             temperature_milli: 0,
             max_output_tokens: None,
             command_timeout_ms: None,
@@ -96,6 +100,49 @@ impl AgentLoopConfig {
         self
     }
 
+    /// Overrides the completed-turn milestone where [`SOFT_STEER_PROMPT`] is appended.
+    #[must_use]
+    pub const fn with_soft_steer_turn(mut self, turn: Option<usize>) -> Self {
+        self.soft_steer_turn = turn;
+        self
+    }
+
+    /// Configures `max_turns`, `soft_steer_turn`, and `wrap_up_turn` with scaled defaults.
+    ///
+    /// When `max_turns` is `Some(limit)` and milestones are `None`, defaults come from
+    /// [`default_turn_milestones`].
+    #[must_use]
+    pub const fn with_turn_budget(
+        mut self,
+        max_turns: Option<usize>,
+        soft_steer: Option<usize>,
+        wrap_up: Option<usize>,
+    ) -> Self {
+        self.max_turns = max_turns;
+        if let Some(limit) = max_turns {
+            let (default_steer, default_wrap) = default_turn_milestones(limit);
+            self.soft_steer_turn = match soft_steer {
+                Some(turn) => Some(turn),
+                None => default_steer,
+            };
+            self.wrap_up_turn = match wrap_up {
+                Some(turn) => Some(turn),
+                None => default_wrap,
+            };
+        } else {
+            self.soft_steer_turn = soft_steer;
+            self.wrap_up_turn = wrap_up;
+        }
+        self
+    }
+
+    /// Overrides the completed-turn milestone where [`wrap_up_warning_prompt`] is appended.
+    #[must_use]
+    pub const fn with_wrap_up_turn(mut self, turn: Option<usize>) -> Self {
+        self.wrap_up_turn = turn;
+        self
+    }
+
     fn validate(&self) -> Result<(), LlmError> {
         if self.model.trim().is_empty() {
             return Err(LlmError::invalid_request(
@@ -104,11 +151,12 @@ impl AgentLoopConfig {
         }
         for (name, is_zero) in [
             ("max_turns", self.max_turns == Some(0)),
+            ("soft_steer_turn", self.soft_steer_turn == Some(0)),
+            ("wrap_up_turn", self.wrap_up_turn == Some(0)),
             (
                 "max_tool_calls_per_turn",
                 self.max_tool_calls_per_turn == Some(0),
             ),
-            ("steer_every_turns", self.steer_every_turns == Some(0)),
             ("command_timeout_ms", self.command_timeout_ms == Some(0)),
             (
                 "max_command_output_bytes",
@@ -120,6 +168,11 @@ impl AgentLoopConfig {
                     "agent config {name} must be None or >= 1"
                 )));
             }
+        }
+        if self.max_turns.is_none() && self.wrap_up_turn.is_some() {
+            return Err(LlmError::invalid_request(
+                "agent config wrap_up_turn requires a bounded max_turns limit",
+            ));
         }
         Ok(())
     }
@@ -207,11 +260,41 @@ pub struct ShellAgentSession {
     seen_commands: HashSet<String>,
     turn: usize,
     consecutive_dups: usize,
+    consecutive_invalid_tool_turns: usize,
     prev_had_error: bool,
     steered: bool,
-    countdown_sent: bool,
     pending_turn: Option<PendingToolTurn>,
     step: AgentStep,
+}
+
+/// Returns the default `(soft_steer_turn, wrap_up_turn)` milestones for a bounded `max_turns` budget.
+///
+/// - `soft_steer_turn`: `Some(max_turns / 2)` for `max_turns >= 10` (`25` on `50`, `12` on `25`).
+/// - `wrap_up_turn`: `Some(max_turns - 5)` for `max_turns >= 10` (`45` on `50`, `20` on `25`),
+///   or `Some(max_turns - 2)` for `4..=9`.
+#[must_use]
+pub const fn default_turn_milestones(max_turns: usize) -> (Option<usize>, Option<usize>) {
+    let soft_steer = if max_turns >= 10 {
+        Some(max_turns / 2)
+    } else {
+        None
+    };
+    let wrap_up = if max_turns >= 10 {
+        Some(max_turns.saturating_sub(5))
+    } else if max_turns >= 4 {
+        Some(max_turns.saturating_sub(2))
+    } else {
+        None
+    };
+    (soft_steer, wrap_up)
+}
+
+/// Formats the wrap-up warning prompt appended at [`AgentLoopConfig::wrap_up_turn`].
+#[must_use]
+pub fn wrap_up_warning_prompt(remaining_turns: usize) -> String {
+    format!(
+        "You have {remaining_turns} turn(s) left. Start wrapping up your investigation and prepare your final structured JSON response now."
+    )
 }
 
 impl ShellAgentSession {
@@ -233,9 +316,9 @@ impl ShellAgentSession {
             seen_commands: HashSet::new(),
             turn: 1,
             consecutive_dups: 0,
+            consecutive_invalid_tool_turns: 0,
             prev_had_error: false,
             steered: false,
-            countdown_sent: false,
             pending_turn: None,
             step: AgentStep::CallLlm(first_request),
         })
@@ -257,7 +340,7 @@ impl ShellAgentSession {
     ///
     /// Returns [`LlmError::InvalidRequest`] if the session is not awaiting an LLM response,
     /// [`LlmError::MaxTurnsExceeded`] if the final turn emitted tool calls,
-    /// [`LlmError::ApiError`] if the duplicate-loop wrap-up turn emitted tool calls, or
+    /// [`LlmError::ApiError`] if a duplicate-loop or invalid-tool wrap-up turn emitted tool calls, or
     /// [`LlmError::SandboxViolation`] / [`LlmError::ApprovalRequired`] if [`Access`] rejects a
     /// shell command.
     pub fn apply_llm_response(&mut self, response: ChatResponse) -> Result<(), LlmError> {
@@ -269,6 +352,8 @@ impl ShellAgentSession {
 
         let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
         let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+        let is_invalid_wrap_up =
+            self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
 
         add_usage(&mut self.total_usage, response.usage);
 
@@ -294,6 +379,13 @@ impl ShellAgentSession {
                 body:
                     "model emitted tool calls after duplicate-command loop breaker disabled tools"
                         .to_owned(),
+            });
+        }
+        if is_invalid_wrap_up {
+            return Err(LlmError::ApiError {
+                status_code: None,
+                body: "model emitted tool calls after invalid-tool loop breaker disabled tools"
+                    .to_owned(),
             });
         }
 
@@ -427,20 +519,21 @@ impl ShellAgentSession {
             self.consecutive_dups = self.consecutive_dups.saturating_add(1);
         } else if ran_new {
             self.consecutive_dups = 0;
+            self.consecutive_invalid_tool_turns = 0;
+        } else {
+            self.consecutive_invalid_tool_turns =
+                self.consecutive_invalid_tool_turns.saturating_add(1);
         }
 
         let next_turn = self.turn.checked_add(1).ok_or(LlmError::MaxTurnsExceeded {
             max_turns: usize::MAX,
         })?;
-        self.steered = if self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS {
+        let is_loop_breaker = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS
+            || self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
+        self.steered = if is_loop_breaker {
             false
         } else {
-            append_next_turn_nudge(
-                &self.config,
-                self.turn,
-                &mut self.countdown_sent,
-                &mut self.messages,
-            )
+            append_next_turn_nudge(&self.config, self.turn, &mut self.messages)
         };
         self.prev_had_error = had_error;
         self.turn = next_turn;
@@ -450,15 +543,20 @@ impl ShellAgentSession {
 
     fn prepare_next_llm_turn(&mut self) {
         let is_dup_wrap_up = self.consecutive_dups >= MAX_CONSECUTIVE_DUPLICATE_TURNS;
+        let is_invalid_wrap_up =
+            self.consecutive_invalid_tool_turns >= MAX_CONSECUTIVE_INVALID_TOOL_TURNS;
         let is_max_final = matches!(self.config.max_turns, Some(limit) if self.turn >= limit);
         if is_dup_wrap_up {
             self.messages
                 .push(ChatMessage::user(DUPLICATE_LOOP_WRAP_UP_PROMPT));
+        } else if is_invalid_wrap_up {
+            self.messages
+                .push(ChatMessage::user(INVALID_TOOL_LOOP_WRAP_UP_PROMPT));
         } else if is_max_final && self.turn > 1 {
             self.messages
                 .push(ChatMessage::user(FINAL_TURN_WRAP_UP_PROMPT));
         }
-        let is_final = is_dup_wrap_up || is_max_final;
+        let is_final = is_dup_wrap_up || is_invalid_wrap_up || is_max_final;
         let is_elevated = self.turn == 1 || self.prev_had_error || self.steered || is_final;
         let request = build_turn_request(&self.config, &self.messages, is_final, is_elevated);
         self.step = AgentStep::CallLlm(request);
@@ -525,6 +623,18 @@ pub fn run_shell_agent_loop(
     }
 }
 
+fn try_decode_json_response<T, F>(raw: &str, decode: &mut F) -> Result<T, String>
+where
+    F: FnMut(&str) -> Result<T, String>,
+{
+    for candidate in extract_json_candidates(raw) {
+        if let Ok(val) = decode(candidate) {
+            return Ok(val);
+        }
+    }
+    decode(strip_json_code_fence(raw))
+}
+
 /// Decodes `previous` JSON directly or issues one hot-cache no-tools repair turn via `client`.
 ///
 /// # Errors
@@ -542,7 +652,7 @@ pub fn decode_or_repair_json<T, F>(
 where
     F: FnMut(&str) -> Result<T, String>,
 {
-    let parse_err = match decode(strip_json_code_fence(previous)) {
+    let parse_err = match try_decode_json_response(previous, &mut decode) {
         Ok(val) => return Ok((val, None)),
         Err(err) => err,
     };
@@ -570,7 +680,7 @@ where
         enable_shell_tool: false,
         reasoning_effort: config.reasoning_effort,
     })?;
-    let val = decode(strip_json_code_fence(&repaired.content))
+    let val = try_decode_json_response(&repaired.content, &mut decode)
         .map_err(|err| LlmError::json_parse(0, err))?;
     Ok((val, Some(repaired.usage)))
 }
@@ -608,29 +718,75 @@ fn add_usage(total: &mut TokenUsage, delta: TokenUsage) {
 fn append_next_turn_nudge(
     config: &AgentLoopConfig,
     completed_turn: usize,
-    countdown_sent: &mut bool,
     messages: &mut Vec<ChatMessage>,
 ) -> bool {
     let next_turn = completed_turn.saturating_add(1);
-    if !*countdown_sent
-        && matches!(
-            config.max_turns,
-            Some(limit) if limit >= 4 && limit.saturating_sub(next_turn) == 2
-        )
-    {
-        messages.push(ChatMessage::user(BUDGET_COUNTDOWN_PROMPT));
-        *countdown_sent = true;
-        return true;
+    if let Some(limit) = config.max_turns {
+        if next_turn >= limit {
+            return false;
+        }
+        if let Some(wrap_up) = config.wrap_up_turn
+            && completed_turn == wrap_up
+        {
+            let remaining = limit.saturating_sub(completed_turn);
+            messages.push(ChatMessage::user(wrap_up_warning_prompt(remaining)));
+            return true;
+        }
+        if let Some(soft_steer) = config.soft_steer_turn
+            && completed_turn == soft_steer
+        {
+            messages.push(ChatMessage::user(SOFT_STEER_PROMPT));
+            return true;
+        }
+        return false;
     }
-    if config.max_turns != Some(next_turn)
-        && config
-            .steer_every_turns
-            .is_some_and(|every| completed_turn.is_multiple_of(every))
+    if let Some(soft_steer) = config.soft_steer_turn
+        && completed_turn == soft_steer
     {
-        messages.push(ChatMessage::user(STEER_WRAP_UP_PROMPT));
+        messages.push(ChatMessage::user(SOFT_STEER_PROMPT));
         return true;
     }
     false
+}
+
+fn resolve_shell_tool_command(call: &ToolCall) -> Result<std::borrow::Cow<'_, str>, String> {
+    if let Some(raw_args) = &call.raw_arguments {
+        parse_shell_command_args(raw_args).map(std::borrow::Cow::Owned).map_err(|detail| {
+            format!(
+                "Error: invalid shell tool arguments ({detail}); expected {{\"command\": \"...\"}}."
+            )
+        })
+    } else {
+        Ok(std::borrow::Cow::Borrowed(call.command.as_str()))
+    }
+}
+
+fn build_isolated_command(
+    config: &AgentLoopConfig,
+    command: &str,
+) -> Result<IsolatedCommand, LlmError> {
+    let mut isolated_cmd = IsolatedCommand::new(command);
+    if let Some(ms) = config.command_timeout_ms {
+        isolated_cmd = isolated_cmd.with_timeout_ms(ms);
+    }
+    if let Some(bytes) = config.max_command_output_bytes {
+        isolated_cmd = isolated_cmd.with_max_output_bytes(bytes);
+    }
+    if let Some(access) = &config.access {
+        match access.decide("shell.exec", command) {
+            AccessDecision::Allow => {}
+            AccessDecision::Deny { reason } => {
+                return Err(LlmError::SandboxViolation {
+                    path: String::new(),
+                    reason,
+                });
+            }
+            AccessDecision::Ask { reason } => {
+                return Err(LlmError::ApprovalRequired { reason });
+            }
+        }
+    }
+    Ok(isolated_cmd)
 }
 
 fn plan_turn_tool_calls(
@@ -669,7 +825,19 @@ fn plan_turn_tool_calls(
             )));
             continue;
         }
-        let normalized = call.command.trim();
+        let command_text = match resolve_shell_tool_command(call) {
+            Ok(cmd) => cmd,
+            Err(err_msg) => {
+                had_error = true;
+                all_dup = false;
+                slots.push(PendingToolSlot::Immediate(ChatMessage::tool_result(
+                    call.id.clone(),
+                    err_msg,
+                )));
+                continue;
+            }
+        };
+        let normalized = command_text.trim();
         if !normalized.is_empty()
             && (seen_commands.contains(normalized) || planned_in_turn.contains(normalized))
         {
@@ -680,27 +848,7 @@ fn plan_turn_tool_calls(
             )));
             continue;
         }
-        let mut isolated_cmd = IsolatedCommand::new(&call.command);
-        if let Some(ms) = config.command_timeout_ms {
-            isolated_cmd = isolated_cmd.with_timeout_ms(ms);
-        }
-        if let Some(bytes) = config.max_command_output_bytes {
-            isolated_cmd = isolated_cmd.with_max_output_bytes(bytes);
-        }
-        if let Some(access) = &config.access {
-            match access.decide("shell.exec", &call.command) {
-                AccessDecision::Allow => {}
-                AccessDecision::Deny { reason } => {
-                    return Err(LlmError::SandboxViolation {
-                        path: String::new(),
-                        reason,
-                    });
-                }
-                AccessDecision::Ask { reason } => {
-                    return Err(LlmError::ApprovalRequired { reason });
-                }
-            }
-        }
+        let isolated_cmd = build_isolated_command(config, command_text.as_ref())?;
         if let Err(IsolationError::InvalidCommand(reason)) = isolated_cmd.validate() {
             had_error = true;
             all_dup = false;
@@ -717,7 +865,7 @@ fn plan_turn_tool_calls(
         }
         slots.push(PendingToolSlot::Pending {
             id: call.id.clone(),
-            command: call.command.clone(),
+            command: command_text.into_owned(),
         });
         run_calls.push(AgentToolCall {
             id: call.id.clone(),
@@ -899,9 +1047,10 @@ mod tests {
 
         let config = AgentLoopConfig {
             model: "qwen2.5-coder-32b".to_owned(),
-            max_turns: Some(6),
+            max_turns: None,
+            soft_steer_turn: Some(2),
+            wrap_up_turn: None,
             max_tool_calls_per_turn: None,
-            steer_every_turns: Some(2),
             temperature_milli: 0,
             max_output_tokens: Some(1024),
             command_timeout_ms: Some(15_000),
@@ -955,18 +1104,14 @@ mod tests {
         }
 
         let req2 = recorded.get(1).ok_or("missing req 2")?;
-        assert!(
-            req2.messages
-                .iter()
-                .all(|m| m.content != STEER_WRAP_UP_PROMPT)
-        );
+        assert!(req2.messages.iter().all(|m| m.content != SOFT_STEER_PROMPT));
         let req3 = recorded.get(2).ok_or("missing req 3")?;
         let last_msg = req3
             .messages
             .last()
             .ok_or("missing last message on turn 3")?;
         assert_eq!(last_msg.role, ChatRole::User);
-        assert_eq!(last_msg.content, STEER_WRAP_UP_PROMPT);
+        assert_eq!(last_msg.content, SOFT_STEER_PROMPT);
 
         let req1 = recorded.first().ok_or("missing req 1")?;
         assert_eq!(
@@ -1021,7 +1166,6 @@ mod tests {
         }]);
         let mut config = AgentLoopConfig::new("qwen2.5-coder");
         config.max_turns = Some(2);
-        config.steer_every_turns = None;
 
         let err = run_shell_agent_loop(&client, &isolation, "sys", "user", &config);
         assert!(matches!(
@@ -1120,6 +1264,17 @@ mod tests {
             run_shell_agent_loop(&client, &isolation, "sys", "user", &bad_calls_cap),
             Err(LlmError::InvalidRequest { .. })
         ));
+
+        for bad_milestone in [
+            AgentLoopConfig::new("qwen2.5-coder").with_soft_steer_turn(Some(0)),
+            AgentLoopConfig::new("qwen2.5-coder").with_wrap_up_turn(Some(0)),
+            AgentLoopConfig::new("qwen2.5-coder").with_wrap_up_turn(Some(5)),
+        ] {
+            assert!(matches!(
+                run_shell_agent_loop(&client, &isolation, "sys", "user", &bad_milestone),
+                Err(LlmError::InvalidRequest { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1386,7 +1541,7 @@ mod tests {
         let (client, isolation) = build_multi_turn_fixtures();
         let mut config = AgentLoopConfig::new("qwen3-coder");
         config.max_turns = Some(3);
-        config.steer_every_turns = Some(2);
+        config.soft_steer_turn = Some(2);
 
         let result =
             run_shell_agent_loop(&client, &isolation, system_prompt, user_prompt, &config)?;
@@ -1426,11 +1581,7 @@ mod tests {
             .ok_or("missing final wrap-up message")?;
         assert_eq!(last_msg.role, ChatRole::User);
         assert_eq!(last_msg.content, FINAL_TURN_WRAP_UP_PROMPT);
-        assert!(
-            req3.messages
-                .iter()
-                .all(|m| m.content != STEER_WRAP_UP_PROMPT)
-        );
+        assert!(req3.messages.iter().all(|m| m.content != SOFT_STEER_PROMPT));
         Ok(())
     }
 
@@ -1572,11 +1723,11 @@ mod tests {
             out(0, false),
         ]);
 
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
             .with_reasoning_effort(Some(ReasoningEffort::Medium))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
-        config.steer_every_turns = Some(6);
-        config.max_turns = Some(9);
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(9), Some(6), None)
+            .with_wrap_up_turn(None);
 
         let result = run_shell_agent_loop(&client, &isolation, "sys", "user", &config)?;
         assert_eq!(result.turns, 9);
@@ -1681,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn countdown_notice_fires_once_at_two_tool_turns_remaining_before_final_turn() -> TestResult {
+    fn small_turn_budget_emits_wrap_up_warning_once_before_final_turn() -> TestResult {
         let shell_turn = |id: &str, cmd: &str| ChatResponse {
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -1718,11 +1869,12 @@ mod tests {
             clean_out("fn c() {}\n"),
         ]);
 
-        let mut config = AgentLoopConfig::new("qwen4-35b-a3b")
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
             .with_reasoning_effort(Some(ReasoningEffort::Medium))
-            .with_routine_reasoning_effort(Some(ReasoningEffort::Low));
-        config.max_turns = Some(5);
-        config.steer_every_turns = None;
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(5), None, None);
+        assert_eq!(config.soft_steer_turn, None);
+        assert_eq!(config.wrap_up_turn, Some(3));
 
         let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "task", &config)?;
         assert_eq!(result.turns, 5);
@@ -1735,24 +1887,18 @@ mod tests {
         let req4 = recorded.get(3).ok_or("missing req 4")?;
         let req5 = recorded.get(4).ok_or("missing req 5")?;
 
+        let expected_wrap_up = wrap_up_warning_prompt(2);
         assert!(
-            req2.messages
+            req3.messages
                 .iter()
-                .all(|m| m.content != BUDGET_COUNTDOWN_PROMPT)
+                .all(|m| m.content != expected_wrap_up && m.content != SOFT_STEER_PROMPT)
         );
+        assert_eq!(req3.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(
-            req3.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
+            req4.messages.last().map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
         );
-        assert_eq!(req3.reasoning_effort, Some(ReasoningEffort::Medium));
-        assert_eq!(
-            req4.messages
-                .iter()
-                .filter(|m| m.content == BUDGET_COUNTDOWN_PROMPT)
-                .count(),
-            1
-        );
-        assert_eq!(req4.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req4.reasoning_effort, Some(ReasoningEffort::Medium));
         assert!(!req5.enable_shell_tool);
         assert_eq!(
             req5.messages.last().map(|m| m.content.as_str()),
@@ -1969,7 +2115,6 @@ mod tests {
 
         let mut config = AgentLoopConfig::new("qwen3-coder");
         config.max_turns = Some(4);
-        config.steer_every_turns = None;
         config.command_timeout_ms = Some(10_000);
         config.max_command_output_bytes = Some(4_096);
 
@@ -2029,8 +2174,8 @@ mod tests {
             Some("call_2")
         );
         assert_eq!(
-            req2.messages.last().map(|m| m.content.as_str()),
-            Some(BUDGET_COUNTDOWN_PROMPT)
+            req2.messages.last().and_then(|m| m.tool_call_id.as_deref()),
+            Some("call_2")
         );
 
         // Duplicate command resolves internally without emitting RunTools.
@@ -2069,6 +2214,473 @@ mod tests {
             outcome.messages.first().map(|m| m.content.as_str()),
             Some("STATIC_SANS_IO_PREFIX")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn turn_budget_25_45_50_emits_only_soft_steer_wrap_up_and_final_prompts() -> TestResult {
+        let mut responses: Vec<ChatResponse> = (1..=49)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("c{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(
+            "{\"findings\":[],\"ruled_out\":[],\"notes\":[\"done\"]}",
+            Vec::new(),
+            (120, 20, 100),
+        ));
+        let outputs: Vec<IsolatedOutput> = (1..=49)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+
+        let client = MockLlmClient::new(responses);
+        let isolation = MockIsolation::new(outputs);
+        let config = AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(Some(50), None, None);
+        assert_eq!(config.soft_steer_turn, Some(25));
+        assert_eq!(config.wrap_up_turn, Some(45));
+
+        let result = run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "task", &config)?;
+        assert_eq!(result.turns, 50);
+        assert_eq!(result.commands.len(), 49);
+
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 50);
+
+        // Turn 26 (index 25, after completed_turn 25): non-pushy soft check-in.
+        let req26 = recorded.get(25).ok_or("missing turn 26")?;
+        assert!(req26.enable_shell_tool);
+        assert_eq!(req26.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req26.messages.last().map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
+        );
+
+        // Routine turn 27 stays at routine effort without extra nudges.
+        let req27 = recorded.get(26).ok_or("missing turn 27")?;
+        assert_eq!(req27.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req27.messages.last().map(|m| m.role), Some(ChatRole::Tool));
+
+        // Turn 46 (index 45, after completed_turn 45): 5-turn wrap-up warning.
+        let req46 = recorded.get(45).ok_or("missing turn 46")?;
+        let expected_wrap_up = wrap_up_warning_prompt(5);
+        assert!(req46.enable_shell_tool);
+        assert_eq!(req46.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req46.messages.last().map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
+        );
+
+        // Turn 50 (index 49): final wrap-up with shell disabled.
+        let req50 = recorded.get(49).ok_or("missing turn 50")?;
+        assert!(!req50.enable_shell_tool);
+        assert_eq!(req50.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req50.messages.last().map(|m| m.content.as_str()),
+            Some(FINAL_TURN_WRAP_UP_PROMPT)
+        );
+
+        // Exactly 4 user messages total across 50 turns: initial task + 25 + 45 + 50.
+        let user_messages: Vec<&str> = req50
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            user_messages,
+            vec![
+                "task",
+                SOFT_STEER_PROMPT,
+                expected_wrap_up.as_str(),
+                FINAL_TURN_WRAP_UP_PROMPT,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turn_budget_scales_for_large_verifier_and_small_limits() -> TestResult {
+        let large = AgentLoopConfig::new("m").with_turn_budget(Some(100), None, None);
+        assert_eq!(
+            (large.max_turns, large.soft_steer_turn, large.wrap_up_turn),
+            (Some(100), Some(50), Some(95))
+        );
+
+        let custom = AgentLoopConfig::new("m").with_turn_budget(Some(100), Some(40), Some(90));
+        assert_eq!(
+            (
+                custom.max_turns,
+                custom.soft_steer_turn,
+                custom.wrap_up_turn
+            ),
+            (Some(100), Some(40), Some(90))
+        );
+
+        let verifier = AgentLoopConfig::new("m").with_turn_budget(Some(25), None, None);
+        assert_eq!(
+            (
+                verifier.max_turns,
+                verifier.soft_steer_turn,
+                verifier.wrap_up_turn
+            ),
+            (Some(25), Some(12), Some(20))
+        );
+
+        let tiny = AgentLoopConfig::new("m").with_turn_budget(Some(3), None, None);
+        assert_eq!(
+            (tiny.max_turns, tiny.soft_steer_turn, tiny.wrap_up_turn),
+            (Some(3), None, None)
+        );
+
+        // Run a 25-turn verifier loop and verify 12 / 20 / 25 milestones fire accurately.
+        let mut responses: Vec<ChatResponse> = (1..=24)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("v{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(
+            "{\"verdicts\":[]}",
+            Vec::new(),
+            (120, 20, 100),
+        ));
+        let outputs: Vec<IsolatedOutput> = (1..=24)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+
+        let client = MockLlmClient::new(responses);
+        let isolation = MockIsolation::new(outputs);
+        let result =
+            run_shell_agent_loop(&client, &isolation, "STATIC_PREFIX", "verify", &verifier)?;
+        assert_eq!(result.turns, 25);
+
+        let recorded = client.recorded_requests();
+        assert_eq!(
+            recorded
+                .get(12)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
+        );
+        let expected_wrap_up = wrap_up_warning_prompt(5);
+        assert_eq!(
+            recorded
+                .get(20)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
+            Some(expected_wrap_up.as_str())
+        );
+        assert_eq!(
+            recorded
+                .get(24)
+                .and_then(|r| r.messages.last())
+                .map(|m| m.content.as_str()),
+            Some(FINAL_TURN_WRAP_UP_PROMPT)
+        );
+        Ok(())
+    }
+
+    fn scripted_shell_turns(
+        tool_turns: usize,
+        prefix: &str,
+        final_json: &str,
+    ) -> (MockLlmClient, MockIsolation) {
+        let mut responses: Vec<ChatResponse> = (1..=tool_turns)
+            .map(|turn| {
+                test_chat_response(
+                    "",
+                    vec![test_tool_call(
+                        &format!("{prefix}{turn}"),
+                        "shell",
+                        &format!("sed -n '{turn}p' src/lib.rs"),
+                    )],
+                    (100, 10, 80),
+                )
+            })
+            .collect();
+        responses.push(test_chat_response(final_json, Vec::new(), (120, 20, 100)));
+        let outputs: Vec<IsolatedOutput> = (1..=tool_turns)
+            .map(|turn| IsolatedOutput {
+                exit_code: 0,
+                stdout: format!("line {turn}\n"),
+                stderr: String::new(),
+                truncated: false,
+                timed_out: false,
+            })
+            .collect();
+        (MockLlmClient::new(responses), MockIsolation::new(outputs))
+    }
+
+    #[test]
+    fn unbounded_turn_budget_honors_soft_steer_without_unrequested_nudges() -> TestResult {
+        assert_eq!(default_turn_milestones(50), (Some(25), Some(45)));
+        assert_eq!(default_turn_milestones(25), (Some(12), Some(20)));
+        assert_eq!(default_turn_milestones(5), (None, Some(3)));
+        assert_eq!(default_turn_milestones(3), (None, None));
+
+        // Case 1: max_turns = None, soft_steer_turn = None -> zero nudges across 30 turns.
+        let no_steer_cfg = AgentLoopConfig::new("qwen4-35b-a3b").with_turn_budget(None, None, None);
+        assert_eq!(
+            (
+                no_steer_cfg.max_turns,
+                no_steer_cfg.soft_steer_turn,
+                no_steer_cfg.wrap_up_turn,
+            ),
+            (None, None, None)
+        );
+        let (client_30, isolation_30) = scripted_shell_turns(29, "u", "{\"findings\":[]}");
+        let result_30 = run_shell_agent_loop(
+            &client_30,
+            &isolation_30,
+            "STATIC_PREFIX",
+            "task",
+            &no_steer_cfg,
+        )?;
+        assert_eq!(result_30.turns, 30);
+        let recorded_30 = client_30.recorded_requests();
+        let last_30 = recorded_30.last().ok_or("missing turn 30")?;
+        let users_30: Vec<&str> = last_30
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users_30, vec!["task"]);
+
+        // Case 2: max_turns = None, soft_steer_turn = Some(40) -> SOFT_STEER_PROMPT once at turn 40, never at 25.
+        let steer_40_cfg = AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_turn_budget(None, Some(40), None);
+        assert_eq!(
+            (steer_40_cfg.max_turns, steer_40_cfg.soft_steer_turn),
+            (None, Some(40))
+        );
+        let (client_42, isolation_42) = scripted_shell_turns(41, "s", "{\"findings\":[]}");
+        let result_42 = run_shell_agent_loop(
+            &client_42,
+            &isolation_42,
+            "STATIC_PREFIX",
+            "task",
+            &steer_40_cfg,
+        )?;
+        assert_eq!(result_42.turns, 42);
+        let recorded_42 = client_42.recorded_requests();
+
+        let req26 = recorded_42.get(25).ok_or("missing turn 26")?;
+        assert_eq!(req26.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(req26.messages.last().map(|m| m.role), Some(ChatRole::Tool));
+
+        let req41 = recorded_42.get(40).ok_or("missing turn 41")?;
+        assert!(req41.enable_shell_tool);
+        assert_eq!(req41.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            req41.messages.last().map(|m| m.content.as_str()),
+            Some(SOFT_STEER_PROMPT)
+        );
+
+        let last_42 = recorded_42.last().ok_or("missing turn 42")?;
+        let users_42: Vec<&str> = last_42
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(users_42, vec!["task", SOFT_STEER_PROMPT]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_shell_tool_arguments_return_immediate_error_for_self_correction() -> TestResult {
+        let client = MockLlmClient::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_malformed".to_owned(),
+                    name: "shell".to_owned(),
+                    command: String::new(),
+                    raw_arguments: Some("{\"wrong_key\":\"git status\"}".to_owned()),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![test_tool_call("call_fixed", "shell", "git status")],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "{\"findings\":[]}".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]);
+        let isolation = MockIsolation::new(vec![IsolatedOutput {
+            exit_code: 0,
+            stdout: "clean\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+        }]);
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        let res = run_shell_agent_loop(&client, &isolation, "SYS", "TASK", &cfg)?;
+        assert_eq!(res.turns, 3);
+        assert_eq!(res.commands.len(), 1);
+        assert_eq!(res.content, "{\"findings\":[]}");
+        let req2 = client
+            .recorded_requests()
+            .get(1)
+            .cloned()
+            .ok_or("missing turn 2 request")?;
+        let err_msg = req2
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == ChatRole::Tool && m.tool_call_id.as_deref() == Some("call_malformed")
+            })
+            .ok_or("missing tool error message")?;
+        assert!(err_msg.content.contains("invalid shell tool arguments"));
+        assert!(err_msg.content.contains("{\"command\": \"...\"}"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_malformed_tool_calls_break_out_after_three_turns_when_unbounded() -> TestResult {
+        let invalid_turn = |id: &str| ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: "shell".to_owned(),
+                command: String::new(),
+                raw_arguments: Some("{\"cmd\":\"ls\"}".to_owned()),
+            }],
+            usage: TokenUsage::default(),
+        };
+        let client = MockLlmClient::new(vec![
+            invalid_turn("bad_1"),
+            invalid_turn("bad_2"),
+            invalid_turn("bad_3"),
+            ChatResponse {
+                content: "{\"findings\":[]}".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]);
+        let isolation = MockIsolation::new(Vec::new());
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        assert!(cfg.max_turns.is_none());
+
+        let res = run_shell_agent_loop(&client, &isolation, "SYS", "TASK", &cfg)?;
+        assert_eq!(res.turns, 4);
+        assert_eq!(res.commands.len(), 0);
+        assert_eq!(res.content, "{\"findings\":[]}");
+
+        let recorded = client.recorded_requests();
+        assert_eq!(recorded.len(), 4);
+        assert!(recorded.first().is_some_and(|r| r.enable_shell_tool));
+        assert!(recorded.get(1).is_some_and(|r| r.enable_shell_tool));
+        assert!(recorded.get(2).is_some_and(|r| r.enable_shell_tool));
+        let wrap_up_req = recorded.get(3).ok_or("missing turn 4 request")?;
+        assert!(
+            !wrap_up_req.enable_shell_tool,
+            "tools must be disabled after 3 consecutive invalid tool turns"
+        );
+        assert_eq!(
+            wrap_up_req.messages.last().map(|m| m.content.as_str()),
+            Some(INVALID_TOOL_LOOP_WRAP_UP_PROMPT)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_or_repair_json_selects_schema_matching_candidate_before_trailing_example()
+    -> TestResult {
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct TargetPayload {
+            findings: Vec<String>,
+        }
+
+        let client = MockLlmClient::new(Vec::new());
+        let cfg = AgentLoopConfig::new("qwen3-coder");
+        let with_trailing_example = "\
+Review output:
+```json
+{\"findings\":[\"real-bug\"]}
+```
+For example, a fixed config looks like:
+```json
+{\"port\":8080}
+```";
+        let (decoded, repair_usage) = decode_or_repair_json(
+            &client,
+            &[],
+            with_trailing_example,
+            &cfg,
+            "{\"findings\":[]}",
+            |raw| serde_json::from_str::<TargetPayload>(raw).map_err(|e| e.to_string()),
+        )?;
+        assert_eq!(
+            decoded,
+            TargetPayload {
+                findings: vec!["real-bug".to_owned()]
+            }
+        );
+        assert!(repair_usage.is_none());
+
+        let draft_then_revised = "\
+Initial draft:
+```json
+{\"findings\":[\"draft-bug\"]}
+```
+Final output:
+```json
+{\"findings\":[\"final-bug\"]}
+```";
+        let (revised, revised_usage) = decode_or_repair_json(
+            &client,
+            &[],
+            draft_then_revised,
+            &cfg,
+            "{\"findings\":[]}",
+            |raw| serde_json::from_str::<TargetPayload>(raw).map_err(|e| e.to_string()),
+        )?;
+        assert_eq!(
+            revised,
+            TargetPayload {
+                findings: vec!["final-bug".to_owned()]
+            }
+        );
+        assert!(revised_usage.is_none());
+        assert_eq!(client.recorded_requests().len(), 0);
         Ok(())
     }
 }

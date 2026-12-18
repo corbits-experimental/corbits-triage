@@ -1,15 +1,14 @@
 //! Data-driven Stage 3 [`Analyzer`] executing a KV-cache-preserving shell agent loop.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
-use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
+use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::{CodeAnchor, PrFindingExt};
 use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::LlmClient;
-use triage_llm::prefix::{build_shared_prefix, extend_prefix};
-use triage_proto::artifact::{ArtifactReader, Audience, ContextScope};
+use triage_llm::error::LlmError;
+use triage_proto::artifact::{ArtifactReader, ContextScope};
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, Finding, RuledOut};
 use triage_proto::hooks::StageError;
 use triage_proto::isolation::Isolation;
@@ -17,11 +16,16 @@ use triage_proto::keys::{ArtifactKey, Fingerprint, KeyError, PluginId, PluginVer
 use triage_proto::stages::{Analyzer, RunMeta};
 
 use crate::response::{StructuredFinding, decode_analyzer_response};
-use crate::sections::{render_full_sections, render_lean_sections};
-use crate::specs::{AnalyzerSpec, has_security_sensitive_paths};
+use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
+use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
-const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed defects)";
+const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "\
+Stop exploring once your evidence converges to confirm or rule out findings, and return your final JSON immediately.
+Return one valid JSON object matching this exact schema:
+{\"findings\":[{\"kind\":\"defect|intent_drift|product_risk|churn_bloat\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[],\"notes\":[]}
+Return an empty `findings` array when every checked path is sound.";
+const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
     "Inspect the pull request diff and return a structured JSON review response.";
@@ -81,33 +85,10 @@ impl ShellAgentAnalyzer {
         diff: &DiffArtifact,
         artifacts: ArtifactReader<'_>,
     ) -> Result<String, StageError> {
-        let changed_files = artifacts.get_required::<ChangedFilesArtifact>()?;
-        let extra_lean: Vec<(String, String)> = artifacts
-            .context_sections_for(Audience::Lean)
-            .into_iter()
-            .map(|s| (s.heading, s.body))
-            .collect();
-        // Pass `flowchart = None` so `LeanOnly` and `Full` analyzers share an identical
-        // byte-for-byte lean KV-cache prefix (`FlowchartArtifact` has `Audience::Renderable`).
-        let lean_sections = render_lean_sections(diff, &changed_files.payload, None, &extra_lean);
-        let lean_prefix = build_shared_prefix(&self.system_base, &lean_sections);
-        if self.spec.scope != ContextScope::Full {
-            return Ok(lean_prefix);
+        if self.spec.scope == ContextScope::Full {
+            return build_full_system_prompt(&self.system_base, diff, artifacts);
         }
-        let mut full_sections = artifacts
-            .get::<DocsBundleArtifact>()?
-            .map_or_else(Vec::new, |r| render_full_sections(&r.payload));
-        full_sections.extend(
-            artifacts
-                .context_sections_for(Audience::Full)
-                .into_iter()
-                .map(|s| (s.heading, s.body)),
-        );
-        Ok(if full_sections.is_empty() {
-            lean_prefix
-        } else {
-            extend_prefix(&lean_prefix, &full_sections)
-        })
+        build_lean_system_prompt(&self.system_base, diff, artifacts)
     }
 }
 
@@ -145,6 +126,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
                     "{}: skipped (no security-sensitive paths changed)",
                     self.spec.name
                 )],
+                skipped: true,
             });
         }
         let system_prompt = self.build_system_prompt(&diff.payload, artifacts)?;
@@ -156,11 +138,11 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         };
         let round = meta.review.review_round;
         let user_prompt = if round > 1 {
-            Cow::Owned(format!(
-                "{base_prompt}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Place speculative edge cases on newly added defensive code into ruled_out instead of findings."
-            ))
+            format!(
+                "{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Do not report speculative edge cases on newly added defensive code."
+            )
         } else {
-            Cow::Borrowed(base_prompt)
+            format!("{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}")
         };
         let agent_result = run_shell_agent_loop(
             self.client.as_ref(),
@@ -169,12 +151,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             &user_prompt,
             &self.config,
         )
-        .map_err(|err| {
-            StageError::execution(
-                "analyze",
-                format!("analyzer '{}' loop failed: {err}", self.plugin_id),
-            )
-        })?;
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "loop failed", &err))?;
 
         let (decoded, _) = decode_or_repair_json(
             self.client.as_ref(),
@@ -184,12 +161,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             ANALYZER_SCHEMA_HINT,
             |raw| decode_analyzer_response(raw).map_err(|e| e.to_string()),
         )
-        .map_err(|err| {
-            StageError::execution(
-                "analyze",
-                format!("analyzer '{}' returned invalid JSON: {err}", self.plugin_id),
-            )
-        })?;
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "returned invalid JSON", &err))?;
 
         let findings = decoded
             .findings
@@ -223,7 +195,33 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             findings,
             ruled_out,
             notes,
+            skipped: false,
         })
+    }
+}
+
+const fn is_fatal_llm_error(err: &LlmError) -> bool {
+    matches!(
+        err,
+        LlmError::InvalidEndpoint { .. }
+            | LlmError::InvalidRequest { .. }
+            | LlmError::SandboxViolation { .. }
+            | LlmError::SandboxUnavailable { .. }
+            | LlmError::ApprovalRequired { .. }
+            | LlmError::Io { .. }
+            | LlmError::ApiError {
+                status_code: Some(401 | 403),
+                ..
+            }
+    )
+}
+
+fn map_analyzer_llm_error(plugin_id: &PluginId, context: &str, err: &LlmError) -> StageError {
+    let msg = format!("analyzer '{plugin_id}' {context}: {err}");
+    if is_fatal_llm_error(err) {
+        StageError::fatal("analyze", msg)
+    } else {
+        StageError::execution("analyze", msg)
     }
 }
 
@@ -243,6 +241,9 @@ fn map_finding(
         ),
         None => ("<unanchored>", item.title.clone()),
     };
+    let kind = item
+        .kind
+        .unwrap_or_else(|| default_signal_kind_for_plugin(plugin_id.as_str()));
     Ok(Finding {
         fingerprint: Fingerprint::derive(&rule_id, scope, &location),
         rule_id,
@@ -251,6 +252,7 @@ fn map_finding(
         anchor: item.anchor,
         confidence_bps: item.confidence_bps,
         ext: PrFindingExt {
+            kind,
             severity: item.severity,
             evidence: item.evidence,
             fixes: item.fixes,

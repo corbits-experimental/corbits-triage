@@ -59,7 +59,7 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 Analyzers and the verifier inspect the repository with read-only shell commands. Every review runs those commands inside an L2 isolation plugin:
 
 - `--sandbox seatbelt` (default, `plugin-isolation-seatbelt`): Uses macOS `/usr/bin/sandbox-exec`. The profile allows read-only access to the repository, denies network egress, denies `$HOME` reads, and clears the child environment to `PATH`, `LANG`, `LC_ALL`, `HOME=/tmp`, and `TMPDIR=/tmp`.
-- `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. The microVM is removed with `container rm -f` when the review exits.
+- `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. For full shell inspection, `--container-image` must provide `git` (and optionally `rg` and `python3`); bare `debian:bookworm-slim` does not pre-install `git`. The microVM is removed with `container rm -f` when the review exits.
 
 ```sh
 cargo run --release -p triage-cli -- review \
@@ -73,7 +73,7 @@ Both isolation plugins enforce the same defaults:
 - Read-only repository access with zero writes to the workspace.
 - Zero network egress from sandboxed commands.
 - Zero host secrets or API keys exposed inside the sandbox environment.
-- Bounded per-command execution (30-second default timeout and 9,400-byte combined stdout/stderr capture limit).
+- Bounded per-command execution (30-second default timeout and 64 KiB combined stdout/stderr capture limit).
 - Fail-closed startup: unsupported operating systems or missing sandbox binaries return `IsolationError::Unavailable` instead of running commands unsandboxed.
 
 ## Review round caps, context inputs, and output formats
@@ -82,12 +82,15 @@ Use CLI flags to control review rounds, PR context, comment delivery, and report
 
 - `--review-round <N>`: Current pull request review round (default `1`, minimum `1`).
 - `--max-review-rounds <N>`: Maximum automatic review rounds before human handoff (default `2`; pass `0` for unlimited). When `--review-round` exceeds `--max-review-rounds`, Stage 1 skips automated analysis and emits a human handoff summary.
+- `--max-turns <N>`, `--steer-turn <N>`, `--wrap-up-turn <N>`, `--verifier-max-turns <N>`: Configure the agent exploration and wrap-up turn budget (`25 / 45 / 50` default for every analyzer lens and `12 / 20 / 25` default for the skeptic verifier, capped to `--max-turns` when unset; pass `0` to disable a cap or milestone; `--wrap-up-turn` requires a bounded `--max-turns`).
+- `--lenses <LIST>` and `--disable-lenses <LIST>`: Enable or skip comma-separated review lenses (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`, or full `triage.review.<lens>` IDs); overrides `TRIAGE_LENSES` and `TRIAGE_DISABLE_LENSES`.
 - `--json`: Emit a structured JSON report instead of Markdown.
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
-- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files (up to 2 MiB per file) into Stage 2.
+- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files into Stage 2 (up to 64 files, 2 MiB per file, 8 MiB total, truncated to 128 KiB per prompt document; symlinks escaping `--docs-dir` and excess files/bytes are skipped or truncated with a stderr warning).
 - `--pr-title <TITLE>` and `--pr-body-file <FILE>`: Pass pull request title and body text (up to 2 MiB) into Stage 2.
+- `--allow-partial`: Exit `0` even if one or more analyzer lenses fail during the review (by default, partial lens failures exit `1`).
 
-Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
+Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--allow-partial`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
 
 ## Supported environment variables
 
@@ -98,8 +101,13 @@ Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `
 | `TRIAGE_API_KEY` | `OPENAI_API_KEY` | None | Optional bearer token sent in the `Authorization` header. |
 | `TRIAGE_CA_CERT` | None | None | Optional PEM CA certificate file path (up to 1 MiB) for private `https://` endpoints. |
 | `TRIAGE_TIMEOUT_SECS` | None | `300` | Per-request HTTP timeout in seconds. |
-| `TRIAGE_MAX_TURNS` | None | `12` analyzers / `8` verifier | Maximum shell tool turns per analyzer and verifier run (`0` disables the turn cap). |
+| `TRIAGE_MAX_TURNS` | None | `50` | Maximum shell tool turns per analyzer run across all lenses (`0` disables the turn cap). Overridden by `--max-turns`. |
+| `TRIAGE_STEER_TURN` | None | `25` (`max_turns / 2`) | Completed-turn milestone for the soft check-in prompt (`0` disables the check-in). Overridden by `--steer-turn`. |
+| `TRIAGE_WRAP_UP_TURN` | None | `45` (`max_turns - 5`) | Completed-turn milestone for the remaining-turns wrap-up warning (`0` disables the warning; requires a bounded `max_turns`). Overridden by `--wrap-up-turn`. |
+| `TRIAGE_VERIFIER_MAX_TURNS` | None | `25` (capped to `max_turns`) | Maximum shell tool turns for the skeptic verifier (default check-in `12`, wrap-up `20`; `0` disables the turn cap). Overridden by `--verifier-max-turns`. |
 | `TRIAGE_REASONING_EFFORT` | None | `adaptive` | Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Overridden by `--reasoning-effort`. |
+| `TRIAGE_LENSES` | None | All 7 lenses | Comma-separated review lenses to enable (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--lenses`. |
+| `TRIAGE_DISABLE_LENSES` | None | None | Comma-separated review lenses to skip (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--disable-lenses`. |
 
 ## Verification
 

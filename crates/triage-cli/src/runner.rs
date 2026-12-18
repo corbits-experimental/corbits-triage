@@ -1,38 +1,29 @@
-//! CLI argument parsing, composition root, metrics accounting, and report rendering.
+//! L3 composition root, runtime wiring, inference/sandbox metrics accounting, and review execution.
 
 use std::env;
-use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use clap::builder::{BoolValueParser, PossibleValuesParser, TypedValueParser};
-use clap::error::ErrorKind;
-use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
 use plugin_code_graph::CodeGraphPluginPack;
 use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
-use plugin_git::GitPluginPack;
+use plugin_git::{GitGatherConfig, GitPluginPack};
 use plugin_github::GitHubPluginPack;
-use plugin_isolation_apple_container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
+use plugin_isolation_apple_container::AppleContainerIsolation;
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
-use plugin_review_pack::{ReasoningStrategy, ReviewPluginPack};
-use serde::Serialize;
-use serde_json::json;
+use plugin_review_pack::{AnalyzerSpec, ReasoningStrategy, ReviewPluginPack};
 use triage_git::CodePrDomain;
 use triage_git::domain::{
-    LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt,
-    PrReviewContext, PrTrigger,
+    PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt, PrReviewContext, PrTrigger,
 };
 use triage_git::git::git_rev_parse;
-use triage_llm::agent::AgentLoopConfig;
+use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
 use triage_llm::client::{
-    ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient, ReasoningEffort,
+    ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient,
 };
 use triage_llm::error::LlmError;
 use triage_proto::domain::{GateMode, Policy};
@@ -47,189 +38,24 @@ use triage_proto::stages::{
     SuppressedAction, VerificationStatus,
 };
 
-const DEFAULT_MAX_TURNS: usize = 12;
-const DEFAULT_VERIFIER_MAX_TURNS: usize = 8;
+use crate::cli::{
+    TurnOverride, parse_turn_override, resolve_analyzer_specs, resolve_reasoning_strategy,
+};
+use crate::docs::{format_local_repo_slug, load_docs_dir, read_bounded_utf8_file};
+use crate::report::{RunTelemetry, render_cli_report};
+
+pub use crate::cli::{
+    CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
+};
+
+const DEFAULT_MAX_TURNS: usize = 50;
+const DEFAULT_VERIFIER_MAX_TURNS: usize = 25;
 const MAX_CODE_GRAPH_CALLERS: usize = 60;
 const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
 const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
 const MAX_CODE_GRAPH_MATCHES_PER_FILE: usize = 2;
-const MAX_DOC_FILE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Output format for the rendered CLI review report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputFormat {
-    /// Human-readable Markdown summary report.
-    #[default]
-    Markdown,
-    /// Structured JSON summary report.
-    Json,
-}
-
-/// L2 command isolation backend for executing analyzer shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SandboxBackend {
-    /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
-    #[default]
-    Seatbelt,
-    /// Ephemeral Linux microVM managed via Apple's `container` CLI.
-    AppleContainer,
-}
-
-/// Optional Stage 2 gather-pack toggles for [`ReviewConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
-pub struct GatherPacksConfig {
-    /// Disable Stage 2 dependency manifest delta gatherer.
-    #[arg(long = "no-dep-delta", action = ArgAction::SetFalse)]
-    pub dep_delta: bool,
-    /// Disable Stage 2 tree-sitter code graph gatherer.
-    #[arg(long = "no-code-graph", action = ArgAction::SetFalse)]
-    pub code_graph: bool,
-}
-
-impl Default for GatherPacksConfig {
-    fn default() -> Self {
-        Self {
-            dep_delta: true,
-            code_graph: true,
-        }
-    }
-}
-
-/// Configuration for executing one local PR review via `triage-cli review`.
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
-pub struct ReviewConfig {
-    /// Local git repository root.
-    #[arg(long = "repo", default_value = ".")]
-    pub repo_root: PathBuf,
-    /// Base git ref or commit SHA.
-    #[arg(long = "base", default_value = "HEAD~1")]
-    pub base_ref: String,
-    /// Head git ref or commit SHA.
-    #[arg(long = "head", default_value = "HEAD")]
-    pub head_ref: String,
-    /// Optional pull request title.
-    #[arg(long, allow_hyphen_values = true)]
-    pub pr_title: Option<String>,
-    /// Optional path to a file containing the pull request body.
-    #[arg(long)]
-    pub pr_body_file: Option<PathBuf>,
-    /// Optional directory containing `.md` or `.txt` specification files.
-    #[arg(long)]
-    pub docs_dir: Option<PathBuf>,
-    /// Comment delivery mode (`both`, `inline`, `summary`, or `none`).
-    #[arg(
-        long,
-        default_value = "both",
-        value_parser = PossibleValuesParser::new(["both", "inline", "summary", "none"])
-            .try_map(|raw| parse_delivery_mode(&raw)),
-    )]
-    pub delivery: PrDeliveryMode,
-    /// Reasoning effort: `adaptive` | `low` | `medium` | `high` | `xhigh` | `default`.
-    #[arg(long, value_name = "MODE", value_parser = parse_reasoning_cli)]
-    pub reasoning_effort: Option<ReasoningStrategy>,
-    /// Use advisory-only blocking policy (never fail check runs).
-    #[arg(
-        long = "advisory-only",
-        num_args = 0,
-        default_value = "false",
-        default_missing_value = "true",
-        value_parser = bool_flag_parser(
-            PrBlockingPolicy::AdvisoryOnly,
-            PrBlockingPolicy::BlockRulesOnly,
-        ),
-    )]
-    pub blocking_policy: PrBlockingPolicy,
-    /// Request automatic merge when the review finishes clean.
-    #[arg(long)]
-    pub auto_merge_on_clean: bool,
-    /// Pass all findings (including shadow/disabled) to the action planner.
-    #[arg(
-        long = "all-findings",
-        num_args = 0,
-        default_value = "false",
-        default_missing_value = "true",
-        value_parser = bool_flag_parser(
-            ActionVisibility::AllFindings,
-            ActionVisibility::VisibleOnly,
-        ),
-    )]
-    pub visibility: ActionVisibility,
-    /// Disable Stage 3 Skeptic Verifier post-hook.
-    #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
-    pub enable_verifier: bool,
-    /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
-    #[command(flatten)]
-    pub gather_packs: GatherPacksConfig,
-    /// Command isolation backend (`seatbelt` or `apple-container`).
-    #[arg(
-        long = "sandbox",
-        default_value = "seatbelt",
-        value_parser = PossibleValuesParser::new(["seatbelt", "apple-container"])
-            .try_map(|raw| parse_sandbox_backend(&raw)),
-    )]
-    pub sandbox: SandboxBackend,
-    /// OCI container image used when `--sandbox apple-container` is selected.
-    #[arg(
-        long = "container-image",
-        value_name = "IMAGE",
-        default_value = DEFAULT_CONTAINER_IMAGE
-    )]
-    pub container_image: String,
-    /// Pull-request review round number (`>= 1`).
-    #[arg(
-        long = "review-round",
-        value_name = "N",
-        default_value_t = 1,
-        value_parser = parse_review_round,
-    )]
-    pub review_round: u32,
-    /// Maximum automatic review rounds before human handoff (`0` = unlimited).
-    #[arg(long = "max-review-rounds", value_name = "N", default_value = "2")]
-    pub max_review_rounds: Option<u32>,
-    /// Emit structured JSON report instead of Markdown.
-    #[arg(
-        long = "json",
-        num_args = 0,
-        default_value = "false",
-        default_missing_value = "true",
-        value_parser = bool_flag_parser(OutputFormat::Json, OutputFormat::Markdown),
-    )]
-    pub output_format: OutputFormat,
-}
-
-impl Default for ReviewConfig {
-    fn default() -> Self {
-        Self {
-            repo_root: PathBuf::from("."),
-            base_ref: "HEAD~1".to_owned(),
-            head_ref: "HEAD".to_owned(),
-            pr_title: None,
-            pr_body_file: None,
-            docs_dir: None,
-            delivery: PrDeliveryMode::Both,
-            reasoning_effort: None,
-            blocking_policy: PrBlockingPolicy::BlockRulesOnly,
-            auto_merge_on_clean: false,
-            visibility: ActionVisibility::VisibleOnly,
-            enable_verifier: true,
-            gather_packs: GatherPacksConfig::default(),
-            sandbox: SandboxBackend::Seatbelt,
-            container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
-            review_round: 1,
-            max_review_rounds: Some(2),
-            output_format: OutputFormat::Markdown,
-        }
-    }
-}
-
-/// Parsed top-level CLI command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliCommand {
-    /// Display usage instructions.
-    Help(String),
-    /// Execute a local pull-request review.
-    Review(ReviewConfig),
-}
+const MAX_FLOWCHART_NODES: usize = 40;
+const MAX_PROMPT_DOC_BYTES: usize = 128 * 1024;
 
 /// Aggregated LLM call and token usage counters collected across one review run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -371,129 +197,85 @@ impl Isolation for CountingIsolation {
     }
 }
 
-#[derive(Debug, Parser)]
-#[command(name = "triage-cli", about = "Run modular Triage pull-request reviews")]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<CliSubcommand>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnBudget {
+    max_turns: Option<usize>,
+    soft_steer_turn: Option<usize>,
+    wrap_up_turn: Option<usize>,
+    verifier_max_turns: Option<usize>,
 }
 
-#[derive(Debug, Subcommand)]
-enum CliSubcommand {
-    /// Execute a local pull-request review
-    Review(Box<ReviewConfig>),
+impl TurnBudget {
+    fn into_agent_config(self, model: String) -> AgentLoopConfig {
+        let mut config = AgentLoopConfig::new(model);
+        config.max_turns = self.max_turns;
+        config.soft_steer_turn = self.soft_steer_turn;
+        config.wrap_up_turn = self.wrap_up_turn;
+        config
+    }
 }
 
-fn bool_flag_parser<T: Clone + Send + Sync + 'static>(
-    when_true: T,
-    when_false: T,
-) -> impl TypedValueParser<Value = T> {
-    BoolValueParser::new().map(move |flag| {
-        if flag {
-            when_true.clone()
-        } else {
-            when_false.clone()
+impl Default for TurnBudget {
+    fn default() -> Self {
+        let (soft_steer_turn, wrap_up_turn) = default_turn_milestones(DEFAULT_MAX_TURNS);
+        Self {
+            max_turns: Some(DEFAULT_MAX_TURNS),
+            soft_steer_turn,
+            wrap_up_turn,
+            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
         }
-    })
-}
-
-fn parse_delivery_mode(raw: &str) -> Result<PrDeliveryMode, String> {
-    match raw {
-        "both" => Ok(PrDeliveryMode::Both),
-        "inline" => Ok(PrDeliveryMode::InlineOnly),
-        "summary" => Ok(PrDeliveryMode::SummaryOnly),
-        "none" => Ok(PrDeliveryMode::None),
-        other => Err(format!(
-            "invalid --delivery '{other}'; expected both, inline, summary, or none"
-        )),
     }
 }
 
-fn parse_sandbox_backend(raw: &str) -> Result<SandboxBackend, String> {
-    match raw {
-        "seatbelt" => Ok(SandboxBackend::Seatbelt),
-        "apple-container" => Ok(SandboxBackend::AppleContainer),
-        other => Err(format!(
-            "invalid --sandbox '{other}'; expected seatbelt or apple-container"
-        )),
-    }
+#[derive(Debug, Default, Clone, Copy)]
+struct TurnBudgetEnv<'a> {
+    max_turns: Option<&'a str>,
+    steer_turn: Option<&'a str>,
+    wrap_up_turn: Option<&'a str>,
+    verifier_max_turns: Option<&'a str>,
 }
 
-fn parse_review_round(raw: &str) -> Result<u32, String> {
-    let parsed = raw
-        .parse::<u32>()
-        .map_err(|_| format!("invalid --review-round '{raw}'; expected integer >= 1"))?;
-    if parsed == 0 {
-        return Err("invalid --review-round '0'; expected integer >= 1".to_owned());
-    }
-    Ok(parsed)
+struct RuntimeWiring {
+    llm: Arc<CountingLlmClient>,
+    isolation: Arc<CountingIsolation>,
+    model: String,
+    turn_budget: TurnBudget,
+    reasoning: ReasoningStrategy,
+    analyzer_specs: Option<Vec<AnalyzerSpec>>,
 }
 
-/// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
-///
-/// # Errors
-///
-/// Returns [`CliError::Args`] on unknown subcommands, unknown flags, missing flag values,
-/// or invalid `--delivery` / `--reasoning-effort` / `--sandbox` values.
-pub fn parse_args<I, S>(args: I) -> Result<CliCommand, CliError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let tokens = std::iter::once("triage-cli".to_owned())
-        .chain(args.into_iter().map(|s| s.as_ref().to_owned()));
-    match Cli::try_parse_from(tokens) {
-        Ok(Cli {
-            command: Some(CliSubcommand::Review(mut config)),
-        }) => {
-            if config.max_review_rounds == Some(0) {
-                config.max_review_rounds = None;
-            }
-            Ok(CliCommand::Review(*config))
-        }
-        Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) =>
-        {
-            Ok(CliCommand::Help(err.to_string()))
-        }
-        Err(err) => Err(CliError::Args(err.to_string().trim_end().to_owned())),
-    }
-}
-
-fn parse_reasoning_cli(raw: &str) -> Result<ReasoningStrategy, String> {
-    parse_reasoning_strategy(raw, "--reasoning-effort").map_err(|err| err.to_string())
-}
-
-fn parse_reasoning_strategy(raw: &str, source: &str) -> Result<ReasoningStrategy, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "adaptive" => Ok(ReasoningStrategy::Adaptive),
-        "default" => Ok(ReasoningStrategy::Explicit),
-        other => ReasoningEffort::parse(other)
-            .map(ReasoningStrategy::Uniform)
-            .map_err(|_| {
-                CliError::Config(format!(
-                    "invalid {source} '{raw}'; expected adaptive, low, medium, high, xhigh, or default"
-                ))
+impl RuntimeWiring {
+    fn new(
+        client: Arc<dyn LlmClient>,
+        isolation: Arc<dyn Isolation>,
+        model: String,
+        reasoning: ReasoningStrategy,
+    ) -> Self {
+        Self {
+            llm: Arc::new(CountingLlmClient::new(client)),
+            isolation: Arc::new(CountingIsolation {
+                inner: isolation,
+                executed_commands: AtomicU64::new(0),
             }),
-    }
-}
-
-fn resolve_reasoning_strategy(
-    cli_override: Option<ReasoningStrategy>,
-    env_raw: Option<&str>,
-) -> Result<ReasoningStrategy, CliError> {
-    if let Some(strategy) = cli_override {
-        return Ok(strategy);
-    }
-    match env_raw {
-        Some(raw) if !raw.trim().is_empty() => {
-            parse_reasoning_strategy(raw, "TRIAGE_REASONING_EFFORT")
+            model,
+            turn_budget: TurnBudget::default(),
+            reasoning,
+            analyzer_specs: None,
         }
-        _ => Ok(ReasoningStrategy::Adaptive),
+    }
+
+    const fn with_turn_budget(mut self, turn_budget: TurnBudget) -> Self {
+        self.turn_budget = turn_budget;
+        self
+    }
+
+    fn with_analyzer_specs(mut self, specs: Vec<AnalyzerSpec>) -> Self {
+        self.analyzer_specs = Some(specs);
+        self
+    }
+
+    fn executed_commands(&self) -> u64 {
+        self.isolation.executed_commands.load(Ordering::Relaxed)
     }
 }
 
@@ -507,7 +289,7 @@ pub fn run_from_env() -> ExitCode {
         Ok(CliCommand::Review(config)) => match run_review(&config) {
             Ok(output) => {
                 println!("{}", output.rendered);
-                ExitCode::SUCCESS
+                exit_code_for_review(&config, &output)
             }
             Err(err) => {
                 eprintln!("error: {err}");
@@ -525,6 +307,20 @@ pub fn run_from_env() -> ExitCode {
     }
 }
 
+pub(crate) fn exit_code_for_review(config: &ReviewConfig, output: &CliReviewOutput) -> ExitCode {
+    let has_failed = !output.report.analyze.failed_analyzers.is_empty()
+        || output
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| !b.failed_analyzers.is_empty());
+    if has_failed && !config.allow_partial {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// Executes a full end-to-end local PR review across all L2 plugin packs.
 ///
 /// # Errors
@@ -534,8 +330,32 @@ pub fn run_from_env() -> ExitCode {
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
+    let trigger = build_trigger(config, repo_root.clone())?;
+    let policy = build_policy(config);
+    if config
+        .max_review_rounds
+        .is_some_and(|cap| config.review_round > cap)
+    {
+        let router_only = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router());
+        let dispatch = router_only.handle_trigger(&trigger, &policy)?;
+        let report = build_handoff_report(
+            &trigger,
+            policy.hash(),
+            dispatch.direct_outbound,
+            dispatch.direct_shadowed,
+        )?;
+        return finalize_review_output(
+            config.output_format,
+            report,
+            RunTelemetry {
+                duration: started.elapsed(),
+                metrics: InferenceMetrics::default(),
+                executed_commands: 0,
+            },
+        );
+    }
     let runtime = build_runtime(config, &repo_root)?;
-    execute_review(config, repo_root, &runtime, started)
+    execute_review(config, &trigger, &policy, &runtime, started)
 }
 
 /// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
@@ -552,8 +372,27 @@ pub fn run_review_with_clients(
 ) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
-    let runtime = RuntimeWiring::new(client, isolation, model.into(), None, None);
-    execute_review(config, repo_root, &runtime, started)
+    let trigger = build_trigger(config, repo_root)?;
+    let policy = build_policy(config);
+    let reasoning = config
+        .reasoning_effort
+        .unwrap_or(ReasoningStrategy::Adaptive);
+    let turn_budget = resolve_turn_budget(config, TurnBudgetEnv::default())?;
+    let analyzer_specs = resolve_analyzer_specs(config, None, None)?;
+    let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning)
+        .with_turn_budget(turn_budget)
+        .with_analyzer_specs(analyzer_specs);
+    execute_review(config, &trigger, &policy, &runtime, started)
+}
+
+fn build_policy(config: &ReviewConfig) -> Policy<CodePrDomain> {
+    Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        delivery_mode: config.delivery,
+        blocking_policy: config.blocking_policy,
+        auto_merge_on_clean: config.auto_merge_on_clean,
+        max_review_rounds: config.max_review_rounds,
+        ..PrPolicyExt::default()
+    })
 }
 
 fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
@@ -575,24 +414,31 @@ fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
     })
 }
 
+fn finalize_review_output(
+    format: OutputFormat,
+    report: ReviewRunReport<CodePrDomain>,
+    telemetry: RunTelemetry,
+) -> Result<CliReviewOutput, CliError> {
+    let rendered = render_cli_report(format, &report, telemetry)?;
+    Ok(CliReviewOutput {
+        report,
+        duration: telemetry.duration,
+        metrics: telemetry.metrics,
+        executed_commands: telemetry.executed_commands,
+        rendered,
+    })
+}
+
 fn execute_review(
     config: &ReviewConfig,
-    repo_root: PathBuf,
+    trigger: &PrTrigger,
+    policy: &Policy<CodePrDomain>,
     runtime: &RuntimeWiring,
     started: Instant,
 ) -> Result<CliReviewOutput, CliError> {
-    let trigger = build_trigger(config, repo_root)?;
     let engine = build_engine(config, runtime)?;
 
-    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
-        delivery_mode: config.delivery,
-        blocking_policy: config.blocking_policy,
-        auto_merge_on_clean: config.auto_merge_on_clean,
-        max_review_rounds: config.max_review_rounds,
-        ..PrPolicyExt::default()
-    });
-
-    let dispatch = engine.handle_trigger(&trigger, &policy).map_err(|err| {
+    let dispatch = engine.handle_trigger(trigger, policy).map_err(|err| {
         let metrics = runtime.llm.snapshot();
         let executed_commands = runtime.executed_commands();
         CliError::Runtime(format!(
@@ -603,63 +449,22 @@ fn execute_review(
     let report = match dispatch.reviews.into_iter().next() {
         Some(report) => report,
         None => build_handoff_report(
-            &trigger,
+            trigger,
             policy.hash(),
             dispatch.direct_outbound,
             dispatch.direct_shadowed,
         )?,
     };
 
-    let duration = started.elapsed();
-    let metrics = runtime.llm.snapshot();
-    let executed_commands = runtime.executed_commands();
-    let rendered = match config.output_format {
-        OutputFormat::Markdown => {
-            render_markdown_report(&report, duration, metrics, executed_commands)
-        }
-        OutputFormat::Json => render_json_report(&report, duration, metrics, executed_commands)?,
-    };
-
-    Ok(CliReviewOutput {
+    finalize_review_output(
+        config.output_format,
         report,
-        duration,
-        metrics,
-        executed_commands,
-        rendered,
-    })
-}
-
-struct RuntimeWiring {
-    llm: Arc<CountingLlmClient>,
-    isolation: Arc<CountingIsolation>,
-    model: String,
-    max_turns: Option<usize>,
-    verifier_max_turns: Option<usize>,
-}
-
-impl RuntimeWiring {
-    fn new(
-        client: Arc<dyn LlmClient>,
-        isolation: Arc<dyn Isolation>,
-        model: String,
-        max_turns: Option<usize>,
-        verifier_max_turns: Option<usize>,
-    ) -> Self {
-        Self {
-            llm: Arc::new(CountingLlmClient::new(client)),
-            isolation: Arc::new(CountingIsolation {
-                inner: isolation,
-                executed_commands: AtomicU64::new(0),
-            }),
-            model,
-            max_turns,
-            verifier_max_turns,
-        }
-    }
-
-    fn executed_commands(&self) -> u64 {
-        self.isolation.executed_commands.load(Ordering::Relaxed)
-    }
+        RunTelemetry {
+            duration: started.elapsed(),
+            metrics: runtime.llm.snapshot(),
+            executed_commands: runtime.executed_commands(),
+        },
+    )
 }
 
 fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
@@ -675,8 +480,28 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             .map_err(|_| CliError::Config(format!("invalid TRIAGE_TIMEOUT_SECS '{raw}'")))?,
         None => DEFAULT_TIMEOUT_SECS,
     };
-    let (max_turns, verifier_max_turns) =
-        resolve_max_turns(env::var("TRIAGE_MAX_TURNS").ok().as_deref())?;
+    let env_max_turns = env::var("TRIAGE_MAX_TURNS").ok();
+    let env_steer_turn = env::var("TRIAGE_STEER_TURN").ok();
+    let env_wrap_up_turn = env::var("TRIAGE_WRAP_UP_TURN").ok();
+    let env_verifier_max_turns = env::var("TRIAGE_VERIFIER_MAX_TURNS").ok();
+    let turn_budget = resolve_turn_budget(
+        config,
+        TurnBudgetEnv {
+            max_turns: env_max_turns.as_deref(),
+            steer_turn: env_steer_turn.as_deref(),
+            wrap_up_turn: env_wrap_up_turn.as_deref(),
+            verifier_max_turns: env_verifier_max_turns.as_deref(),
+        },
+    )?;
+    let reasoning = resolve_reasoning_strategy(
+        config.reasoning_effort,
+        env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
+    )?;
+    let analyzer_specs = resolve_analyzer_specs(
+        config,
+        env::var("TRIAGE_LENSES").ok().as_deref(),
+        env::var("TRIAGE_DISABLE_LENSES").ok().as_deref(),
+    )?;
 
     let mut client = OpenAiCompatClient::new(&base_url, api_key.as_deref())
         .map_err(|err| CliError::Config(format!("invalid LLM client config: {err}")))?
@@ -706,36 +531,28 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
         ),
     };
 
-    Ok(RuntimeWiring::new(
-        Arc::new(client),
-        isolation,
-        model,
-        max_turns,
-        verifier_max_turns,
-    ))
+    Ok(
+        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
+            .with_turn_budget(turn_budget)
+            .with_analyzer_specs(analyzer_specs),
+    )
 }
 
 fn build_engine(
     config: &ReviewConfig,
     runtime: &RuntimeWiring,
 ) -> Result<TriageEngine<CodePrDomain>, CliError> {
-    let reasoning = resolve_reasoning_strategy(
-        config.reasoning_effort,
-        env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
-    )?;
+    let agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
         runtime.model.clone(),
     )
-    .with_reasoning_strategy(reasoning);
-    if let Some(limit) = runtime.max_turns {
-        let mut agent_config = AgentLoopConfig::new(runtime.model.clone());
-        agent_config.max_turns = Some(limit);
-        review_pack = review_pack.with_agent_config(agent_config);
-    }
-    if runtime.verifier_max_turns.is_some() {
-        review_pack = review_pack.with_verifier_max_turns(runtime.verifier_max_turns);
+    .with_agent_config(agent_config)
+    .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
+    .with_reasoning_strategy(runtime.reasoning);
+    if let Some(specs) = &runtime.analyzer_specs {
+        review_pack = review_pack.with_specs(specs.clone());
     }
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
@@ -747,10 +564,14 @@ fn build_engine(
     }
 
     let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
-        .with_pack(GitPluginPack::new())?
-        .with_pack(DocsPluginPack::new())?;
+        .with_pack(GitPluginPack::new().with_config(
+            GitGatherConfig::new().with_max_flowchart_nodes(Some(MAX_FLOWCHART_NODES)),
+        ))?
+        .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
     if config.gather_packs.dep_delta {
-        engine = engine.with_pack(DepDeltaPluginPack::new())?;
+        let probe_host = matches!(config.sandbox, SandboxBackend::Seatbelt);
+        engine =
+            engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }
     if config.gather_packs.code_graph {
         engine = engine.with_pack(
@@ -798,6 +619,7 @@ fn build_handoff_report(
             findings: Vec::new(),
             ruled_out: Vec::new(),
             verification: VerificationStatus::NotRun,
+            failed_analyzers: Vec::new(),
         },
         brief: Some(Brief {
             blocking: false,
@@ -806,6 +628,7 @@ fn build_handoff_report(
             findings: Vec::new(),
             open_questions: Vec::new(),
             renderable_keys: Vec::new(),
+            failed_analyzers: Vec::new(),
         }),
         action_gate: Some(ActionGateOutput {
             emitted: direct_outbound,
@@ -820,9 +643,27 @@ fn build_handoff_report(
 }
 
 fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger, CliError> {
+    let _ = git_rev_parse(&repo_root, &config.base_ref)
+        .map_err(|err| CliError::Runtime(format!("failed to resolve --base ref: {err}")))?;
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --head ref: {err}")))?;
-    let pr_body = read_optional_body(config.pr_body_file.as_deref())?;
+    if let Ok(worktree_head) = git_rev_parse(&repo_root, "HEAD")
+        && worktree_head != head_sha
+    {
+        let wt_short = worktree_head.get(..12).unwrap_or(&worktree_head);
+        let head_short = head_sha.get(..12).unwrap_or(&head_sha);
+        eprintln!(
+            "warning: working tree HEAD ({wt_short}) differs from --head '{}' ({head_short}); \
+             shell file reads inspect the checked-out working tree unless using `git show {head_short}:<path>`",
+            config.head_ref
+        );
+    }
+    let pr_body = config
+        .pr_body_file
+        .as_deref()
+        .map(|path| read_bounded_utf8_file(path, "--pr-body-file"))
+        .transpose()?
+        .unwrap_or_default();
     let linked_docs = load_docs_dir(config.docs_dir.as_deref())?;
     Ok(PrTrigger::PrOpened(Box::new(PrEvent {
         run_id: RunId::parse("local-cli-run")?,
@@ -846,17 +687,50 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
     })))
 }
 
-fn resolve_max_turns(raw: Option<&str>) -> Result<(Option<usize>, Option<usize>), CliError> {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)));
+fn resolve_turn_budget(
+    config: &ReviewConfig,
+    env: TurnBudgetEnv<'_>,
+) -> Result<TurnBudget, CliError> {
+    let max_turns = match parse_turn_override(config.max_turns, env.max_turns, "TRIAGE_MAX_TURNS")?
+    {
+        TurnOverride::Unset => Some(DEFAULT_MAX_TURNS),
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(limit) => Some(limit),
     };
-    let parsed = raw
-        .parse::<usize>()
-        .map_err(|_| CliError::Config(format!("invalid TRIAGE_MAX_TURNS '{raw}'")))?;
-    if parsed == 0 {
-        return Ok((None, None));
+    let (default_steer, default_wrap_up) = max_turns.map_or((None, None), default_turn_milestones);
+    let soft_steer_turn =
+        match parse_turn_override(config.steer_turn, env.steer_turn, "TRIAGE_STEER_TURN")? {
+            TurnOverride::Unset => default_steer,
+            TurnOverride::Disabled => None,
+            TurnOverride::Value(turn) => Some(turn),
+        };
+    let wrap_up_turn =
+        match parse_turn_override(config.wrap_up_turn, env.wrap_up_turn, "TRIAGE_WRAP_UP_TURN")? {
+            TurnOverride::Unset => default_wrap_up,
+            TurnOverride::Disabled => None,
+            TurnOverride::Value(turn) => Some(turn),
+        };
+    if max_turns.is_none() && wrap_up_turn.is_some() {
+        return Err(CliError::Config(
+            "cannot set --wrap-up-turn or TRIAGE_WRAP_UP_TURN when --max-turns is unbounded (0)"
+                .to_owned(),
+        ));
     }
-    Ok((Some(parsed), Some(parsed)))
+    let verifier_max_turns = match parse_turn_override(
+        config.verifier_max_turns,
+        env.verifier_max_turns,
+        "TRIAGE_VERIFIER_MAX_TURNS",
+    )? {
+        TurnOverride::Unset => max_turns.map(|limit| limit.min(DEFAULT_VERIFIER_MAX_TURNS)),
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(limit) => Some(limit),
+    };
+    Ok(TurnBudget {
+        max_turns,
+        soft_steer_turn,
+        wrap_up_turn,
+        verifier_max_turns,
+    })
 }
 
 fn env_first(keys: &[&str]) -> Option<String> {
@@ -872,532 +746,194 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|val| !val.is_empty())
 }
 
-fn read_optional_body(path: Option<&Path>) -> Result<String, CliError> {
-    let Some(file_path) = path else {
-        return Ok(String::new());
-    };
-    let file = fs::File::open(file_path).map_err(|err| {
-        CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
-        ))
-    })?;
-    let cap = u64::try_from(MAX_DOC_FILE_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
-        CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
-        ))
-    })?;
-    if bytes.len() > MAX_DOC_FILE_BYTES {
-        return Err(CliError::Runtime(format!(
-            "--pr-body-file '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
-            file_path.display()
-        )));
-    }
-    String::from_utf8(bytes).map_err(|err| {
-        CliError::Runtime(format!(
-            "failed to read --pr-body-file '{}': {err}",
-            file_path.display()
-        ))
-    })
-}
-
-fn load_docs_dir(dir: Option<&Path>) -> Result<Vec<LinkedDoc>, CliError> {
-    let Some(docs_dir) = dir else {
-        return Ok(Vec::new());
-    };
-    let read_dir = fs::read_dir(docs_dir).map_err(|err| {
-        CliError::Runtime(format!(
-            "failed to read --docs-dir '{}': {err}",
-            docs_dir.display()
-        ))
-    })?;
-
-    let mut entries = Vec::new();
-    for entry_res in read_dir {
-        let path = entry_res
-            .map_err(|err| CliError::Runtime(format!("failed iterating --docs-dir: {err}")))?
-            .path();
-        if path.is_file()
-            && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
-            })
-        {
-            entries.push(path);
-        }
-    }
-    entries.sort();
-
-    let mut docs = Vec::with_capacity(entries.len());
-    for path in entries {
-        let meta = fs::metadata(&path).map_err(|err| {
-            CliError::Runtime(format!("failed to stat '{}': {err}", path.display()))
-        })?;
-        if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_DOC_FILE_BYTES {
-            return Err(CliError::Runtime(format!(
-                "doc file '{}' exceeds {MAX_DOC_FILE_BYTES} byte limit",
-                path.display()
-            )));
-        }
-        let content = fs::read_to_string(&path).map_err(|err| {
-            CliError::Runtime(format!("failed to read '{}': {err}", path.display()))
-        })?;
-        let stem = path
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("doc")
-            .to_owned();
-        let source = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or("doc.md")
-            .to_owned();
-        docs.push(LinkedDoc {
-            id: stem.clone(),
-            title: stem,
-            source,
-            content,
-        });
-    }
-    Ok(docs)
-}
-
-fn format_local_repo_slug(repo_root: &Path) -> String {
-    let raw = repo_root
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("repo");
-    let mut name: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if name.is_empty() || name == "." || name == ".." {
-        "repo".clone_into(&mut name);
-    }
-    format!("local/{name}")
-}
-
-#[derive(Default, Serialize)]
-struct ActionCounts {
-    inline_comments: usize,
-    summary_comments: usize,
-    check_runs: usize,
-    auto_merge: usize,
-}
-
-fn count_actions(report: &ReviewRunReport<CodePrDomain>) -> ActionCounts {
-    let mut counts = ActionCounts::default();
-    let Some(gate) = &report.action_gate else {
-        return counts;
-    };
-    for action in &gate.emitted {
-        match action {
-            PrOutboundAction::InlineComment { .. } => counts.inline_comments += 1,
-            PrOutboundAction::SummaryComment { .. } => counts.summary_comments += 1,
-            PrOutboundAction::CheckRun { .. } => counts.check_runs += 1,
-            PrOutboundAction::AutoMerge { .. } => counts.auto_merge += 1,
-            PrOutboundAction::DirectReply { .. } => {}
-        }
-    }
-    counts
-}
-
-fn outcome_label(brief: Option<&Brief<CodePrDomain>>) -> &'static str {
-    match brief.map(|b| &b.outcome) {
-        Some(PrOutcome::Pass) => "Pass",
-        Some(PrOutcome::AuthorFix) => "AuthorFix",
-        Some(PrOutcome::RouteToPerson { .. }) => "RouteToPerson",
-        None => "NoBrief",
-    }
-}
-
-fn render_markdown_report(
-    report: &ReviewRunReport<CodePrDomain>,
-    duration: Duration,
-    metrics: InferenceMetrics,
-    executed_commands: u64,
-) -> String {
-    let brief = report.brief.as_ref();
-    let blocking = brief.is_some_and(|b| b.blocking);
-    let findings = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let actions = count_actions(report);
-    let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    let hit_tenths = metrics.cache_hit_tenths_pct();
-
-    let mut out = String::with_capacity(1024);
-    let _ = writeln!(out, "# Triage Review Report\n");
-    let _ = writeln!(
-        out,
-        "- Outcome: {} (blocking: {blocking})",
-        outcome_label(brief)
-    );
-    if let Some(PrOutcome::RouteToPerson { owner, reason }) = brief.map(|b| &b.outcome) {
-        let _ = writeln!(out, "- Route to: {owner} ({reason})");
-    }
-    let _ = writeln!(out, "- Findings: {}", findings.len());
-    if let Some(b) = brief
-        && !b.summary.is_empty()
-    {
-        let _ = writeln!(out, "- Summary: {}", b.summary);
-    }
-
-    if !findings.is_empty() {
-        let _ = writeln!(out, "\n## Findings");
-        for bf in findings {
-            let anchor = bf.finding.anchor.as_ref().map_or_else(
-                || "unanchored".to_owned(),
-                |a| format!("{}:{}-{}", a.path, a.start_line, a.end_line),
-            );
-            let _ = writeln!(
-                out,
-                "- [{}] {} ({anchor}) {}: {}",
-                bf.finding.ext.severity.as_str(),
-                bf.finding.rule_id,
-                bf.finding.title,
-                bf.finding.summary
-            );
-        }
-    }
-
-    if let Some(b) = brief
-        && !b.open_questions.is_empty()
-    {
-        let _ = writeln!(out, "\n## Open Questions");
-        for question in &b.open_questions {
-            let _ = writeln!(out, "- {question}");
-        }
-    }
-
-    let _ = writeln!(
-        out,
-        "\n## Planned Actions\n\
-         - Inline comments: {}\n\
-         - Summary comments: {}\n\
-         - Check runs: {}\n\
-         - Auto-merge: {}\n\n\
-         ## Timing & Inference Metrics\n\
-         - Wall-clock duration: {duration_ms} ms\n\
-         - LLM calls: {}\n\
-         - Executed commands: {executed_commands}\n\
-         - Prompt tokens: {}\n\
-         - Cached tokens: {} ({}.{}%)\n\
-         - Completion tokens: {}",
-        actions.inline_comments,
-        actions.summary_comments,
-        actions.check_runs,
-        actions.auto_merge,
-        metrics.calls,
-        metrics.prompt_tokens,
-        metrics.cached_tokens,
-        hit_tenths / 10,
-        hit_tenths % 10,
-        metrics.completion_tokens,
-    );
-    out.trim_end().to_owned()
-}
-
-fn render_json_report(
-    report: &ReviewRunReport<CodePrDomain>,
-    duration: Duration,
-    metrics: InferenceMetrics,
-    executed_commands: u64,
-) -> Result<String, CliError> {
-    let brief = report.brief.as_ref();
-    let findings_slice = brief.map_or(&[][..], |b| b.findings.as_slice());
-    let (verification_status, verification_reason) = match &report.analyze.verification {
-        VerificationStatus::NotRun => ("not_run", None),
-        VerificationStatus::Verified { .. } => ("verified", None),
-        VerificationStatus::FallbackPreservedRaw { reason, .. } => {
-            ("fallback_preserved_raw", Some(reason.as_str()))
-        }
-    };
-    let route_to_person = match brief.map(|b| &b.outcome) {
-        Some(PrOutcome::RouteToPerson { owner, reason }) => {
-            Some(json!({ "owner": owner, "reason": reason }))
-        }
-        _ => None,
-    };
-    let findings: Vec<_> = findings_slice
-        .iter()
-        .map(|bf| {
-            let (path, start_line, end_line) = bf
-                .finding
-                .anchor
-                .as_ref()
-                .map_or(("", 0, 0), |a| (a.path.as_str(), a.start_line, a.end_line));
-            json!({
-                "rule": bf.finding.rule_id.as_str(),
-                "plugin": bf.finding.rule_id.plugin_prefix(),
-                "severity": bf.finding.ext.severity.as_str(),
-                "title": &bf.finding.title,
-                "summary": &bf.finding.summary,
-                "path": path,
-                "start_line": start_line,
-                "end_line": end_line,
-                "evidence": &bf.finding.ext.evidence,
-            })
-        })
-        .collect();
-    let hit_tenths = u32::try_from(metrics.cache_hit_tenths_pct()).unwrap_or(1_000);
-    let payload = json!({
-        "outcome": outcome_label(brief),
-        "blocking": brief.is_some_and(|b| b.blocking),
-        "verification_status": verification_status,
-        "verification_reason": verification_reason,
-        "summary": brief.map_or("", |b| b.summary.as_str()),
-        "route_to_person": route_to_person,
-        "open_questions": brief.map_or(&[][..], |b| b.open_questions.as_slice()),
-        "findings_count": findings_slice.len(),
-        "findings": findings,
-        "actions": count_actions(report),
-        "metrics": {
-            "duration_ms": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-            "llm_calls": metrics.calls,
-            "executed_commands": executed_commands,
-            "prompt_tokens": metrics.prompt_tokens,
-            "cached_tokens": metrics.cached_tokens,
-            "cache_hit_pct": f64::from(hit_tenths) / 10.0,
-            "completion_tokens": metrics.completion_tokens,
-        },
-    });
-    Ok(serde_json::to_string_pretty(&payload)?)
-}
-
 #[cfg(test)]
 mod tests {
     use triage_llm::shell::MockIsolation;
 
     use super::*;
 
-    #[test]
-    fn resolve_max_turns_defaults_to_12_and_8_treats_zero_as_unlimited_and_rejects_garbage() {
-        assert_eq!(
-            resolve_max_turns(None),
-            Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)))
-        );
-        assert_eq!(
-            resolve_max_turns(Some("   ")),
-            Ok((Some(DEFAULT_MAX_TURNS), Some(DEFAULT_VERIFIER_MAX_TURNS)))
-        );
-        assert_eq!(resolve_max_turns(Some("0")), Ok((None, None)));
-        assert_eq!(resolve_max_turns(Some("20")), Ok((Some(20), Some(20))));
-        assert!(resolve_max_turns(Some("abc")).is_err());
-    }
-
-    #[test]
-    fn resolve_reasoning_strategy_defaults_to_adaptive_and_honors_cli_precedence() {
-        assert_eq!(
-            resolve_reasoning_strategy(None, None),
-            Ok(ReasoningStrategy::Adaptive)
-        );
-        assert_eq!(
-            resolve_reasoning_strategy(None, Some("   ")),
-            Ok(ReasoningStrategy::Adaptive)
-        );
-        assert_eq!(
-            resolve_reasoning_strategy(None, Some("high")),
-            Ok(ReasoningStrategy::Uniform(ReasoningEffort::High))
-        );
-        assert_eq!(
-            resolve_reasoning_strategy(None, Some("xhigh")),
-            Ok(ReasoningStrategy::Uniform(ReasoningEffort::XHigh))
-        );
-        assert_eq!(
-            resolve_reasoning_strategy(None, Some("default")),
-            Ok(ReasoningStrategy::Explicit)
-        );
-        assert_eq!(
-            resolve_reasoning_strategy(
-                Some(ReasoningStrategy::Uniform(ReasoningEffort::Low)),
-                Some("high")
-            ),
-            Ok(ReasoningStrategy::Uniform(ReasoningEffort::Low))
-        );
-        assert!(resolve_reasoning_strategy(None, Some("bogus")).is_err());
-    }
-
-    #[test]
-    fn parse_args_handles_help_defaults_and_invalid_inputs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            parse_args(["review"])?,
-            CliCommand::Review(ReviewConfig::default())
-        );
-        assert!(
-            matches!(parse_args(std::iter::empty::<&str>())?, CliCommand::Help(h) if h.contains("review"))
-        );
-        assert!(matches!(parse_args(["--help"])?, CliCommand::Help(h) if h.contains("review")));
-        assert!(
-            matches!(parse_args(["review", "--help"])?, CliCommand::Help(h) if h.contains("--reasoning-effort"))
-        );
-        assert!(matches!(parse_args(["unknown"]), Err(CliError::Args(_))));
-        assert!(matches!(
-            parse_args(["review", "--pr-title", "- Fix leading hyphen title"])?,
-            CliCommand::Review(cfg) if cfg.pr_title.as_deref() == Some("- Fix leading hyphen title")
-        ));
-        for (raw, expected) in [
-            ("both", PrDeliveryMode::Both),
-            ("inline", PrDeliveryMode::InlineOnly),
-            ("summary", PrDeliveryMode::SummaryOnly),
-            ("none", PrDeliveryMode::None),
-        ] {
-            assert!(matches!(
-                parse_args(["review", "--delivery", raw])?,
-                CliCommand::Review(cfg) if cfg.delivery == expected
-            ));
+    fn turn_env<'a>(
+        max_turns: Option<&'a str>,
+        steer_turn: Option<&'a str>,
+        wrap_up_turn: Option<&'a str>,
+        verifier_max_turns: Option<&'a str>,
+    ) -> TurnBudgetEnv<'a> {
+        TurnBudgetEnv {
+            max_turns,
+            steer_turn,
+            wrap_up_turn,
+            verifier_max_turns,
         }
-        assert!(matches!(
-            parse_args(["review", "--delivery", "invalid"]),
-            Err(CliError::Args(_))
-        ));
-        assert!(matches!(
-            parse_args([
-                "review",
-                "--sandbox",
-                "apple-container",
-                "--container-image",
-                "rust:slim"
-            ])?,
-            CliCommand::Review(cfg)
-                if cfg.sandbox == SandboxBackend::AppleContainer
-                    && cfg.container_image == "rust:slim"
-        ));
-        assert!(matches!(
-            parse_args(["review", "--sandbox", "seatbelt"])?,
-            CliCommand::Review(cfg)
-                if cfg.sandbox == SandboxBackend::Seatbelt
-                    && cfg.container_image == DEFAULT_CONTAINER_IMAGE
-        ));
-        assert!(matches!(
-            parse_args(["review", "--sandbox", "docker"]),
-            Err(CliError::Args(_))
-        ));
-        assert!(matches!(
-            parse_args(["review", "--review-round", "2", "--max-review-rounds", "0"])?,
-            CliCommand::Review(cfg) if cfg.review_round == 2 && cfg.max_review_rounds.is_none()
-        ));
-        assert!(matches!(
-            parse_args(["review", "--review-round", "0"]),
-            Err(CliError::Args(_))
-        ));
-        Ok(())
     }
 
     #[test]
-    fn render_reports_include_route_to_person_and_open_questions()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let policy_hash = Policy::<CodePrDomain>::new(GateMode::Active)
-            .snapshot()
-            .hash;
-        let report = ReviewRunReport {
-            run_id: RunId::parse("run-route-render")?,
-            subject: triage_proto::keys::SubjectKey::parse("github:acme/repo#1")?,
-            revision: RevisionKey::parse("deadbeef")?,
-            policy_hash,
-            gather: GatherStageOutput { calls: Vec::new() },
-            analyze: AnalyzeStageOutput {
-                per_analyzer: Vec::new(),
-                findings: Vec::new(),
-                ruled_out: Vec::new(),
-                verification: VerificationStatus::NotRun,
-            },
-            brief: Some(Brief {
-                blocking: false,
-                outcome: PrOutcome::RouteToPerson {
-                    owner: "Legal & Compliance".to_owned(),
-                    reason: "Shortens audit retention without approval.".to_owned(),
-                },
-                summary: "Needs legal sign-off.".to_owned(),
-                findings: Vec::new(),
-                open_questions: vec!["Did Legal approve the new 7-day retention?".to_owned()],
-                renderable_keys: Vec::new(),
-            }),
-            action_gate: None,
-            artifacts: Vec::new(),
+    fn resolve_turn_budget_defaults_to_25_45_50_and_25_honors_cli_env_zero_and_rejects_garbage() {
+        assert_eq!(DEFAULT_MAX_TURNS, 50);
+        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 25);
+        let cfg = ReviewConfig::default();
+        assert_eq!(
+            resolve_turn_budget(&cfg, TurnBudgetEnv::default()),
+            Ok(TurnBudget {
+                max_turns: Some(50),
+                soft_steer_turn: Some(25),
+                wrap_up_turn: Some(45),
+                verifier_max_turns: Some(25),
+            })
+        );
+        assert_eq!(
+            resolve_turn_budget(&cfg, turn_env(Some("   "), None, None, None)),
+            Ok(TurnBudget::default())
+        );
+        assert_eq!(
+            resolve_turn_budget(&cfg, turn_env(Some("0"), None, None, None)),
+            Ok(TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            })
+        );
+        assert_eq!(
+            resolve_turn_budget(&cfg, turn_env(Some("100"), None, None, Some("40"))),
+            Ok(TurnBudget {
+                max_turns: Some(100),
+                soft_steer_turn: Some(50),
+                wrap_up_turn: Some(95),
+                verifier_max_turns: Some(40),
+            })
+        );
+        let cli_override = ReviewConfig {
+            max_turns: Some(80),
+            steer_turn: Some(0),
+            wrap_up_turn: Some(72),
+            verifier_max_turns: Some(30),
+            ..ReviewConfig::default()
         };
-
-        let metrics = InferenceMetrics::default();
-        let md = render_markdown_report(&report, Duration::from_millis(50), metrics, 0);
-        assert!(md.contains("- Outcome: RouteToPerson (blocking: false)"));
-        assert!(md.contains(
-            "- Route to: Legal & Compliance (Shortens audit retention without approval.)"
+        assert_eq!(
+            resolve_turn_budget(
+                &cli_override,
+                turn_env(Some("100"), Some("40"), Some("90"), Some("20")),
+            ),
+            Ok(TurnBudget {
+                max_turns: Some(80),
+                soft_steer_turn: None,
+                wrap_up_turn: Some(72),
+                verifier_max_turns: Some(30),
+            })
+        );
+        // Small --max-turns caps unset verifier_max_turns instead of giving the verifier 25 turns.
+        assert_eq!(
+            resolve_turn_budget(&cfg, turn_env(Some("5"), None, None, None)),
+            Ok(TurnBudget {
+                max_turns: Some(5),
+                soft_steer_turn: None,
+                wrap_up_turn: Some(3),
+                verifier_max_turns: Some(5),
+            })
+        );
+        // Reject wrap-up-turn > 0 symmetrically whenever max-turns is unbounded (0),
+        // whether configured via TRIAGE_MAX_TURNS=0 or --max-turns 0.
+        assert!(matches!(
+            resolve_turn_budget(&cfg, turn_env(Some("0"), None, Some("10"), None)),
+            Err(CliError::Config(msg)) if msg.contains("unbounded")
         ));
-        assert!(md.contains("## Open Questions\n- Did Legal approve the new 7-day retention?"));
-
-        let json_raw = render_json_report(&report, Duration::from_millis(50), metrics, 0)?;
-        let parsed: serde_json::Value = serde_json::from_str(&json_raw)?;
-        for (ptr, expected) in [
-            ("/outcome", "RouteToPerson"),
-            ("/verification_status", "not_run"),
-            ("/route_to_person/owner", "Legal & Compliance"),
-            (
-                "/route_to_person/reason",
-                "Shortens audit retention without approval.",
+        let cli_unbounded = ReviewConfig {
+            max_turns: Some(0),
+            ..ReviewConfig::default()
+        };
+        assert!(matches!(
+            resolve_turn_budget(&cli_unbounded, turn_env(None, None, Some("45"), None)),
+            Err(CliError::Config(msg)) if msg.contains("unbounded")
+        ));
+        let cli_unbounded_wrap_off = ReviewConfig {
+            max_turns: Some(0),
+            wrap_up_turn: Some(0),
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            resolve_turn_budget(
+                &cli_unbounded_wrap_off,
+                turn_env(None, None, Some("45"), None),
             ),
-            (
-                "/open_questions/0",
-                "Did Legal approve the new 7-day retention?",
-            ),
+            Ok(TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            })
+        );
+        for invalid in [
+            turn_env(Some("abc"), None, None, None),
+            turn_env(None, Some("abc"), None, None),
+            turn_env(None, None, Some("abc"), None),
+            turn_env(None, None, None, Some("abc")),
         ] {
-            assert_eq!(
-                parsed.pointer(ptr).and_then(serde_json::Value::as_str),
-                Some(expected)
-            );
+            assert!(resolve_turn_budget(&cfg, invalid).is_err());
         }
-        assert!(
-            parsed
-                .pointer("/verification_reason")
-                .is_some_and(serde_json::Value::is_null)
-        );
-
-        let mut fallback_report = report;
-        fallback_report.analyze.verification = VerificationStatus::FallbackPreservedRaw {
-            reason: "verifier error: invalid JSON".to_owned(),
-            raw_count: 2,
-        };
-        let fallback_json =
-            render_json_report(&fallback_report, Duration::from_millis(50), metrics, 0)?;
-        let fallback: serde_json::Value = serde_json::from_str(&fallback_json)?;
-        assert_eq!(
-            fallback
-                .pointer("/verification_status")
-                .and_then(serde_json::Value::as_str),
-            Some("fallback_preserved_raw")
-        );
-        assert_eq!(
-            fallback
-                .pointer("/verification_reason")
-                .and_then(serde_json::Value::as_str),
-            Some("verifier error: invalid JSON")
-        );
-        Ok(())
     }
 
     #[test]
-    fn read_optional_body_enforces_max_doc_file_bytes() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = env::temp_dir().join(format!("triage-cli-body-limit-{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let ok_path = dir.join("ok.md");
-        let big_path = dir.join("oversized.md");
-        fs::write(&ok_path, "valid body")?;
-        fs::write(&big_path, vec![b'a'; MAX_DOC_FILE_BYTES + 1])?;
+    fn runtime_wiring_uses_unified_default_turn_limits() {
+        let client: Arc<dyn LlmClient> =
+            Arc::new(triage_llm::client::MockLlmClient::new(Vec::new()));
+        let isolation: Arc<dyn Isolation> = Arc::new(MockIsolation::new(Vec::new()));
+        let wiring = RuntimeWiring::new(
+            client,
+            isolation,
+            "test-model".to_owned(),
+            ReasoningStrategy::Adaptive,
+        );
+        assert_eq!(wiring.turn_budget.max_turns, Some(DEFAULT_MAX_TURNS));
+        assert_eq!(wiring.turn_budget.soft_steer_turn, Some(25));
+        assert_eq!(wiring.turn_budget.wrap_up_turn, Some(45));
+        assert_eq!(
+            wiring.turn_budget.verifier_max_turns,
+            Some(DEFAULT_VERIFIER_MAX_TURNS)
+        );
+        assert_eq!(wiring.reasoning, ReasoningStrategy::Adaptive);
+    }
 
-        let ok_res = read_optional_body(Some(&ok_path));
-        let big_res = read_optional_body(Some(&big_path));
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn unbounded_cli_turn_budget_preserves_soft_steer_and_clears_legacy_steer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let CliCommand::Review(unbounded_no_steer) = parse_args(["review", "--max-turns", "0"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let budget_none = resolve_turn_budget(&unbounded_no_steer, TurnBudgetEnv::default())?;
+        assert_eq!(
+            budget_none,
+            TurnBudget {
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            }
+        );
+        let cfg_none = budget_none.into_agent_config("test-model".to_owned());
+        assert_eq!(cfg_none.max_turns, None);
+        assert_eq!(cfg_none.soft_steer_turn, None);
+        assert_eq!(cfg_none.wrap_up_turn, None);
 
-        assert_eq!(ok_res?, "valid body");
-        assert!(matches!(big_res, Err(CliError::Runtime(msg)) if msg.contains("exceeds")));
+        let CliCommand::Review(unbounded_steer_40) =
+            parse_args(["review", "--max-turns", "0", "--steer-turn", "40"])?
+        else {
+            return Err("expected Review command".into());
+        };
+        let budget_40 = resolve_turn_budget(&unbounded_steer_40, TurnBudgetEnv::default())?;
+        assert_eq!(
+            budget_40,
+            TurnBudget {
+                max_turns: None,
+                soft_steer_turn: Some(40),
+                wrap_up_turn: None,
+                verifier_max_turns: None,
+            }
+        );
+        let cfg_40 = budget_40.into_agent_config("test-model".to_owned());
+        assert_eq!(cfg_40.max_turns, None);
+        assert_eq!(cfg_40.soft_steer_turn, Some(40));
+        assert_eq!(cfg_40.wrap_up_turn, None);
         Ok(())
     }
 
@@ -1412,5 +948,67 @@ mod tests {
             executed_commands: AtomicU64::new(0),
         };
         assert_eq!(counting.policy(), custom);
+    }
+
+    #[test]
+    fn exit_code_for_review_fails_closed_on_partial_analyzers_unless_allowed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use triage_proto::keys::{PluginId, SubjectKey};
+        use triage_proto::stages::AnalyzerFailure;
+
+        let policy_hash = Policy::<CodePrDomain>::new(GateMode::Active)
+            .snapshot()
+            .hash;
+        let failed = vec![AnalyzerFailure {
+            plugin_id: PluginId::parse("triage.review.security")?,
+            error: "timed out".to_owned(),
+        }];
+        let output = CliReviewOutput {
+            report: ReviewRunReport {
+                run_id: RunId::parse("run-partial-exit")?,
+                subject: SubjectKey::parse("github:acme/repo#1")?,
+                revision: RevisionKey::parse("deadbeef")?,
+                policy_hash,
+                gather: GatherStageOutput { calls: Vec::new() },
+                analyze: AnalyzeStageOutput {
+                    per_analyzer: Vec::new(),
+                    findings: Vec::new(),
+                    ruled_out: Vec::new(),
+                    verification: VerificationStatus::NotRun,
+                    failed_analyzers: failed.clone(),
+                },
+                brief: Some(Brief {
+                    blocking: false,
+                    outcome: PrOutcome::partial_review_handoff(&["triage.review.security"]),
+                    summary: "Partial review.".to_owned(),
+                    findings: Vec::new(),
+                    open_questions: Vec::new(),
+                    renderable_keys: Vec::new(),
+                    failed_analyzers: failed,
+                }),
+                action_gate: None,
+                artifacts: Vec::new(),
+            },
+            duration: Duration::from_millis(10),
+            metrics: InferenceMetrics::default(),
+            executed_commands: 0,
+            rendered: "# Partial".to_owned(),
+        };
+
+        let strict_cfg = ReviewConfig::default();
+        assert_eq!(
+            exit_code_for_review(&strict_cfg, &output),
+            ExitCode::from(1)
+        );
+
+        let allow_partial_cfg = ReviewConfig {
+            allow_partial: true,
+            ..ReviewConfig::default()
+        };
+        assert_eq!(
+            exit_code_for_review(&allow_partial_cfg, &output),
+            ExitCode::SUCCESS
+        );
+        Ok(())
     }
 }

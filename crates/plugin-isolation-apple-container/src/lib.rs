@@ -10,7 +10,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(any(target_os = "macos", test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use triage_proto::isolation::{
     IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
@@ -19,13 +23,15 @@ use triage_proto::isolation::{
 /// Default OCI image used for ephemeral Linux microVM execution.
 pub const DEFAULT_CONTAINER_IMAGE: &str = "debian:bookworm-slim";
 
-/// Default combined stdout/stderr capture cap (`9_400` bytes).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 9_400;
+/// Default combined stdout/stderr capture cap (64 KiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Default per-command execution timeout (30 seconds).
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONTAINER_WORKSPACE_DIR: &str = "/workspace";
+#[cfg(any(target_os = "macos", test))]
+static CONTAINER_NAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Concrete L2 [`Isolation`] plugin backed by Apple's `container` CLI Linux microVM.
 #[derive(Debug)]
@@ -214,10 +220,37 @@ fn validate_image(image: String) -> Result<String, IsolationError> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn next_container_name() -> String {
+    let pid = std::process::id();
+    let seq = CONTAINER_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("triage-{pid}-{nanos}-{seq}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_guest_timeout_script(timeout: Duration) -> String {
+    let secs = timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0))
+        .max(1)
+        .saturating_add(2);
+    format!(
+        "if command -v timeout >/dev/null 2>&1; then \
+           exec timeout -k 2 {secs} /bin/sh -c \"$1\"; \
+         else \
+           exec /bin/sh -c \"$1\"; \
+         fi"
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn build_run_args(
     repo_root: &Path,
     image: &str,
     policy: &IsolationPolicy,
+    name: &str,
 ) -> Result<Vec<String>, IsolationError> {
     let root_str = repo_root.to_str().ok_or_else(|| {
         IsolationError::InvalidCommand(format!(
@@ -230,6 +263,8 @@ fn build_run_args(
         "run".to_owned(),
         "-d".to_owned(),
         "--rm".to_owned(),
+        "--name".to_owned(),
+        name.to_owned(),
         "--progress".to_owned(),
         "none".to_owned(),
         "--network".to_owned(),
@@ -306,7 +341,9 @@ mod macos {
 
     use triage_proto::isolation::{IsolatedOutput, IsolationError, IsolationPolicy};
 
-    use super::{CONTAINER_WORKSPACE_DIR, build_run_args};
+    use super::{
+        CONTAINER_WORKSPACE_DIR, build_guest_timeout_script, build_run_args, next_container_name,
+    };
 
     const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
     const CONTAINER_CANDIDATE_PATHS: [&str; 2] =
@@ -390,7 +427,8 @@ mod macos {
         image: &str,
         policy: &IsolationPolicy,
     ) -> Result<String, IsolationError> {
-        let args = build_run_args(repo_root, image, policy)?;
+        let name = next_container_name();
+        let args = build_run_args(repo_root, image, policy, &name)?;
         let spawned = Command::new(container_bin)
             .args(&args)
             .stdin(Stdio::null())
@@ -405,18 +443,26 @@ mod macos {
                 ))
             })?;
 
-        let output = run_child_bounded(
+        let output = match run_child_bounded(
             "container-run",
             spawned,
             CONTAINER_LAUNCH_TIMEOUT,
             MAX_LAUNCH_OUTPUT_BYTES,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                remove_container(container_bin, &name);
+                return Err(err);
+            }
+        };
         if output.timed_out {
+            remove_container(container_bin, &name);
             return Err(IsolationError::Unavailable(
                 "timed out launching Apple container microVM".to_owned(),
             ));
         }
         if output.exit_code != 0 {
+            remove_container(container_bin, &name);
             let stderr = output.stderr.trim();
             let detail = if stderr.is_empty() {
                 output.stdout.trim()
@@ -434,6 +480,7 @@ mod macos {
             || cid.chars().any(|ch| ch.is_whitespace() || ch.is_control())
             || cid.starts_with('-')
         {
+            remove_container(container_bin, &name);
             return Err(IsolationError::Io(format!(
                 "container run returned invalid container id: '{cid}'"
             )));
@@ -448,6 +495,7 @@ mod macos {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<IsolatedOutput, IsolationError> {
+        let guest_script = build_guest_timeout_script(timeout);
         let spawned = Command::new(container_bin)
             .args([
                 "exec",
@@ -457,7 +505,8 @@ mod macos {
                 container_id,
                 "/bin/sh",
                 "-c",
-                "--",
+                &guest_script,
+                "triage-exec",
                 command,
             ])
             .stdin(Stdio::null())
@@ -879,6 +928,7 @@ mod tests {
             repo,
             DEFAULT_CONTAINER_IMAGE,
             &AppleContainerIsolation::default_policy(),
+            "triage-test-1",
         )?;
         assert_eq!(
             with_scratch,
@@ -886,6 +936,8 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--name",
+                "triage-test-1",
                 "--progress",
                 "none",
                 "--network",
@@ -910,10 +962,16 @@ mod tests {
             repo,
             DEFAULT_CONTAINER_IMAGE,
             &IsolationPolicy::read_only_offline(),
+            "triage-test-2",
         )?;
         assert!(!without_scratch.iter().any(|arg| arg == "--tmpfs"));
         assert!(without_scratch.iter().any(|arg| arg == "--read-only"));
         assert!(without_scratch.iter().any(|arg| arg == "--network"));
+        assert!(without_scratch.iter().any(|arg| arg == "--name"));
+
+        let guest_script = build_guest_timeout_script(Duration::from_millis(2_500));
+        assert!(guest_script.contains("timeout -k 2 5 /bin/sh -c \"$1\""));
+        assert!(next_container_name().starts_with("triage-"));
         Ok(())
     }
 
