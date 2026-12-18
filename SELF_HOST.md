@@ -88,8 +88,9 @@ Use CLI flags to control review rounds, PR context, comment delivery, and report
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
 - `--docs-dir <DIR>`: Load `.md` and `.txt` specification files into Stage 2 (up to 64 files, 2 MiB per file, 8 MiB total, truncated to 128 KiB per prompt document; symlinks escaping `--docs-dir` and excess files/bytes are skipped or truncated with a stderr warning).
 - `--pr-title <TITLE>` and `--pr-body-file <FILE>`: Pass pull request title and body text (up to 2 MiB) into Stage 2.
+- `--allow-partial`: Exit `0` even if one or more analyzer lenses fail during the review (by default, partial lens failures exit `1`).
 
-Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
+Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--allow-partial`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
 
 ## Supported environment variables
 

@@ -30,8 +30,8 @@ crates/
 ├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
 ├── plugin-git/                         L2: git diff and repo context gather plugin
 ├── plugin-docs/                        L2: PR description and linked docs gather plugin
-├── plugin-dep-delta/                   L2: manifest dependency semver delta plugin
-├── plugin-code-graph/                  L2: tree-sitter caller and symbol gather plugin
+├── plugin-dep-delta/                   L2: manifest dependency semver deltas, offline runtime/toolchain version pins, and host mismatch checks
+├── plugin-code-graph/                  L2: tree-sitter 1-hop callers/callees, referenced types, unresolved local imports, changed-file symbol signatures, and directory siblings
 ├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
 ├── plugin-github/                      L2: GitHub router, review round cap, and action planner
 ├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin

@@ -29,6 +29,7 @@ use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
 
 use crate::SYSTEM_BASE_PROMPT;
+#[cfg(feature = "native")]
 use crate::response::normalize_anchor_path;
 use crate::sections::build_full_system_prompt;
 
