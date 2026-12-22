@@ -372,6 +372,40 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert_capped_round_handoff(config, &diff)
 }
 
+#[test]
+fn review_requires_head_checked_out_and_clean() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_path_buf(),
+        ..ReviewConfig::default()
+    };
+
+    repo.write_file("untracked.txt", "scratch\n")?;
+    run_with_scripted_clients(&config, &diff)?;
+
+    repo.git(&["tag", "-a", "v1", "-m", "v1"])?;
+    let tagged = ReviewConfig {
+        head_ref: "v1".to_owned(),
+        ..config.clone()
+    };
+    run_with_scripted_clients(&tagged, &diff)?;
+
+    repo.write_file("src/config.rs", "// uncommitted\n")?;
+    let err = run_with_scripted_clients(&config, &diff)
+        .err()
+        .ok_or("dirty tree accepted")?;
+    assert!(err.to_string().contains("uncommitted changes"));
+
+    repo.git(&["checkout", "-q", "--", "src/config.rs"])?;
+    repo.git(&["checkout", "-q", "--detach", "HEAD~1"])?;
+    let err = run_with_scripted_clients(&tagged, &diff)
+        .err()
+        .ok_or("mismatched head accepted")?;
+    assert!(err.to_string().contains("not checked out"));
+    Ok(())
+}
+
 fn assert_capped_round_handoff(config: ReviewConfig, diff: &ParsedDiff) -> TestResult {
     let capped_output = run_with_scripted_clients(
         &ReviewConfig {

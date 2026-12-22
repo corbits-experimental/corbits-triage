@@ -54,6 +54,8 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 
 `TRIAGE_CA_CERT` is rejected when paired with an `http://` endpoint.
 
+`--head` must be checked out with no uncommitted changes to tracked files, because analyzers read the working tree.
+
 ## Choosing a sandbox backend
 
 Analyzers and the verifier inspect the repository with read-only shell commands. Every review runs those commands inside an L2 isolation plugin:

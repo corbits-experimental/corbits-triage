@@ -20,7 +20,7 @@ use triage_git::CodePrDomain;
 use triage_git::domain::{
     PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt, PrReviewContext, PrTrigger,
 };
-use triage_git::git::git_rev_parse;
+use triage_git::git::{git_has_tracked_changes, git_rev_parse};
 use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
 use triage_llm::client::{
     ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient,
@@ -406,12 +406,36 @@ fn prepare_review(config: &ReviewConfig) -> Result<PathBuf, CliError> {
             "invalid max_review_rounds 'Some(0)'; use None or >= 1".to_owned(),
         ));
     }
-    fs::canonicalize(&config.repo_root).map_err(|err| {
+    let repo_root = fs::canonicalize(&config.repo_root).map_err(|err| {
         CliError::Runtime(format!(
             "failed to resolve repo '{}': {err}",
             config.repo_root.display()
         ))
-    })
+    })?;
+    require_head_checkout(&repo_root, &config.head_ref)?;
+    Ok(repo_root)
+}
+
+/// Analyzers read files from the working tree, so it must match the commit under review.
+fn require_head_checkout(repo_root: &Path, head_ref: &str) -> Result<(), CliError> {
+    let resolve = |rev: &str| {
+        git_rev_parse(repo_root, &format!("{rev}^{{commit}}"))
+            .map_err(|err| CliError::Runtime(format!("failed to resolve '{rev}': {err}")))
+    };
+    if resolve(head_ref)? != resolve("HEAD")? {
+        return Err(CliError::Config(format!(
+            "--head '{head_ref}' is not checked out; check it out before reviewing"
+        )));
+    }
+    let dirty = git_has_tracked_changes(repo_root)
+        .map_err(|err| CliError::Runtime(format!("failed to check working tree: {err}")))?;
+    if dirty {
+        return Err(CliError::Config(
+            "working tree has uncommitted changes; commit or stash them before reviewing"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn finalize_review_output(
@@ -647,17 +671,6 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
         .map_err(|err| CliError::Runtime(format!("failed to resolve --base ref: {err}")))?;
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --head ref: {err}")))?;
-    if let Ok(worktree_head) = git_rev_parse(&repo_root, "HEAD")
-        && worktree_head != head_sha
-    {
-        let wt_short = worktree_head.get(..12).unwrap_or(&worktree_head);
-        let head_short = head_sha.get(..12).unwrap_or(&head_sha);
-        eprintln!(
-            "warning: working tree HEAD ({wt_short}) differs from --head '{}' ({head_short}); \
-             shell file reads inspect the checked-out working tree unless using `git show {head_short}:<path>`",
-            config.head_ref
-        );
-    }
     let pr_body = config
         .pr_body_file
         .as_deref()
