@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugin_dep_delta::{
-    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaPluginPack, PLUGIN_ID, extract_dep_deltas,
+    DepChange, DepChangeKind, DepDeltaArtifact, DepDeltaGatherer, DepDeltaPluginPack, PLUGIN_ID,
+    RuntimePin, extract_dep_deltas, extract_runtime_pins,
 };
 use triage_git::CodePrDomain;
 use triage_git::diff::parse_unified_diff;
@@ -134,6 +135,7 @@ impl Analyzer<CodePrDomain> for LeanDepObserver {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -541,6 +543,12 @@ fn dep_delta_artifact_codec_round_trip() -> TestResult {
                 major_bump: false,
             },
         ],
+        runtimes: vec![RuntimePin {
+            ecosystem: "python".to_owned(),
+            version: "3.13.1".to_owned(),
+            source: ".python-version".to_owned(),
+            host_version: Some("3.9.6".to_owned()),
+        }],
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
@@ -617,4 +625,287 @@ diff --git a/package.json b/package.json
             },
         ]
     );
+}
+
+#[test]
+fn parses_root_runtime_and_toolchain_pins() {
+    let pin = |eco: &str, ver: &str, src: &str| RuntimePin {
+        ecosystem: eco.to_owned(),
+        version: ver.to_owned(),
+        source: src.to_owned(),
+        host_version: None,
+    };
+
+    // `.python-version` takes precedence over `pyproject.toml` when both exist.
+    let both_py = extract_runtime_pins(&[
+        (
+            "pyproject.toml",
+            "[project]\nrequires-python = \">=3.13\"\n",
+        ),
+        (".python-version", "\n# pinned\n3.13.1\n"),
+    ]);
+    assert_eq!(both_py, vec![pin("python", "3.13.1", ".python-version")]);
+
+    // `pyproject.toml` alone extracts `requires-python` (and falls back to `python_version`).
+    let pyproj = extract_runtime_pins(&[(
+        "pyproject.toml",
+        "[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n",
+    )]);
+    assert_eq!(pyproj, vec![pin("python", ">=3.13", "pyproject.toml")]);
+
+    // Multi-ecosystem root manifests.
+    let multi = extract_runtime_pins(&[
+        (
+            "package.json",
+            r#"{"engines":{"node":">=22.0.0"},"packageManager":"bun@1.1.38+sha256.abc"}"#,
+        ),
+        ("go.mod", "module example.com/svc\n\ngo 1.23.4 // min\n"),
+        (
+            "Cargo.toml",
+            "[workspace.package]\nrust-version = \"1.91\"\nedition = \"2024\"\n",
+        ),
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    rails (8.0.1)\n      activesupport (= 8.0.1)\n    rspec (3.13.0)\n\nRUBY VERSION\n   ruby 3.3.4p94\n",
+        ),
+    ]);
+    assert_eq!(
+        multi,
+        vec![
+            pin("node", ">=22.0.0", "package.json"),
+            pin("bun", "1.1.38", "package.json"),
+            pin("ruby", "3.3.4p94", "Gemfile.lock"),
+            pin("rails", "8.0.1", "Gemfile.lock"),
+            pin("rspec", "3.13.0", "Gemfile.lock"),
+            pin("go", "1.23.4", "go.mod"),
+            pin("rust", "1.91 (edition 2024)", "Cargo.toml"),
+        ]
+    );
+}
+
+#[test]
+fn render_markdown_body_warns_only_on_host_sandbox_mismatch() -> TestResult {
+    let artifact = DepDeltaArtifact {
+        changes: Vec::new(),
+        runtimes: vec![
+            RuntimePin {
+                ecosystem: "python".to_owned(),
+                version: "3.13.1".to_owned(),
+                source: ".python-version".to_owned(),
+                host_version: Some("3.9.6".to_owned()),
+            },
+            RuntimePin {
+                ecosystem: "go".to_owned(),
+                version: "1.23.4".to_owned(),
+                source: "go.mod".to_owned(),
+                host_version: Some("1.23.4".to_owned()),
+            },
+            RuntimePin {
+                ecosystem: "rust".to_owned(),
+                version: "1.91 (edition 2024)".to_owned(),
+                source: "Cargo.toml".to_owned(),
+                host_version: None,
+            },
+        ],
+    };
+
+    let body = artifact.render_markdown_body();
+    let py_line = body
+        .lines()
+        .find(|l| l.starts_with("- python:"))
+        .ok_or("missing python line")?;
+    let go_line = body
+        .lines()
+        .find(|l| l.starts_with("- go:"))
+        .ok_or("missing go line")?;
+    let rust_line = body
+        .lines()
+        .find(|l| l.starts_with("- rust:"))
+        .ok_or("missing rust line")?;
+    assert!(
+        py_line.contains("3.13.1")
+            && py_line.contains(".python-version")
+            && py_line.contains("3.9.6")
+    );
+    assert_eq!(go_line, "- go: 1.23.4 (from go.mod)");
+    assert_eq!(rust_line, "- rust: 1.91 (edition 2024) (from Cargo.toml)");
+    Ok(())
+}
+
+#[test]
+fn gather_emits_runtime_section_even_without_dependency_diff_changes() -> TestResult {
+    let tmp = TempDir::new("plugin-dep-delta-runtimes")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.13.1\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join("app.py"), "x = 2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "touch non-manifest file"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(DepDeltaPluginPack::new())?;
+    engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    engine.handle_trigger(make_trigger("run-py", repo, &base_sha, &head_sha)?, &policy)?;
+    let (artifact, sections) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("LeanOnly analyzer should have observed DepDeltaArtifact")?;
+
+    assert_eq!(artifact.changes, Vec::new());
+    assert_eq!(artifact.runtimes.len(), 1);
+    let py = artifact.runtimes.first().ok_or("missing python runtime")?;
+    assert_eq!(py.ecosystem, "python");
+    assert_eq!(py.version, "3.13.1");
+    assert_eq!(py.source, ".python-version");
+
+    assert_eq!(sections.len(), 1);
+    let sec = sections.first().ok_or("missing context section")?;
+    assert_eq!(sec.heading, "Dependency Deltas");
+    assert!(sec.body.contains("### Runtime & Toolchain Versions"));
+    assert!(sec.body.contains("- python: 3.13.1 (from .python-version"));
+    assert!(!sec.body.contains("| Ecosystem |"));
+    Ok(())
+}
+
+#[test]
+fn gather_reads_runtime_files_from_head_ref_git_blob_ignoring_working_tree_and_symlinks()
+-> TestResult {
+    let tmp = TempDir::new("plugin-dep-delta-git-blob")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.12.0\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join(".python-version"), "3.13.2\n")?;
+    fs::write(repo.join("app.py"), "x = 2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "head"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Replace working-tree `.python-version` with a symlink to an external secret file
+    // and add an uncommitted `.node-version` file that does not exist at `head_sha`.
+    let secret_dir = TempDir::new("plugin-dep-delta-secret")?;
+    let secret_file = secret_dir.path().join("outside-secret");
+    fs::write(&secret_file, "9.9.9-secret\n")?;
+    fs::remove_file(repo.join(".python-version"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret_file, repo.join(".python-version"))?;
+    #[cfg(not(unix))]
+    fs::write(repo.join(".python-version"), "9.9.9-secret\n")?;
+    fs::write(repo.join(".node-version"), "99.0.0\n")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let pack = DepDeltaPluginPack::new().with_probe_host_runtimes(false);
+    assert!(!pack.probe_host_runtimes());
+    engine.register_pack(pack)?;
+    engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+
+    engine.handle_trigger(
+        make_trigger("run-blob", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing DepDeltaArtifact")?;
+
+    assert_eq!(
+        artifact.runtimes,
+        vec![RuntimePin {
+            ecosystem: "python".to_owned(),
+            version: "3.13.2".to_owned(),
+            source: ".python-version".to_owned(),
+            host_version: None,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_input_hash_reflects_committed_runtime_files_and_probe_flag() -> TestResult {
+    use triage_proto::stages::GatherPlugin as _;
+
+    let tmp = TempDir::new("plugin-dep-delta-cache-hash")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join(".python-version"), "3.12.0\n")?;
+    fs::write(repo.join("app.py"), "x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join(".python-version"), "3.13.2\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "bump python"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let make_meta = |head: &str| -> Result<RunMeta<CodePrDomain>, KeyError> {
+        Ok(RunMeta {
+            run_id: RunId::parse("run-hash")?,
+            subject: SubjectKey::parse("github:acme/deps#7")?,
+            revision: RevisionKey::parse(head)?,
+            policy: Policy::<CodePrDomain>::new(GateMode::Active).snapshot(),
+            review: PrReviewContext {
+                repo_root: repo.to_path_buf(),
+                base_ref: base_sha.clone(),
+                head_ref: head.to_owned(),
+                pr_title: "Check hash".to_owned(),
+                pr_body: String::new(),
+                linked_docs: Vec::new(),
+                changed_paths_override: None,
+                review_round: 1,
+            },
+        })
+    };
+
+    let no_probe = DepDeltaGatherer::new()?.with_probe_host_runtimes(false);
+    let with_probe = DepDeltaGatherer::new()?.with_probe_host_runtimes(true);
+    let hash_base = no_probe
+        .cache_input_hash(&make_meta(&base_sha)?)
+        .ok_or("missing base hash")?;
+    let hash_head = no_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing head hash")?;
+    let hash_head_probed = with_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing probed head hash")?;
+
+    assert_ne!(hash_base, hash_head);
+    assert_ne!(hash_head, hash_head_probed);
+
+    // Dirty working-tree edits must not perturb the committed revision cache hash.
+    fs::write(repo.join(".python-version"), "9.9.9-dirty\n")?;
+    let hash_head_after_dirty = no_probe
+        .cache_input_hash(&make_meta(&head_sha)?)
+        .ok_or("missing head hash after dirty edit")?;
+    assert_eq!(hash_head, hash_head_after_dirty);
+    Ok(())
 }

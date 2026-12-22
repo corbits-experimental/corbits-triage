@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use plugin_git::{
     GitContextGatherPlugin, GitGatherConfig, GitPluginPack, build_mermaid_flowchart,
@@ -10,12 +12,14 @@ use plugin_git::{
 };
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{
-    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact,
+    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, FlowchartArtifact, LineageArtifact,
 };
-use triage_git::diff::FileStatus;
+use triage_git::diff::{DiffLineKind, FileStatus};
 use triage_git::domain::{LinkedDoc, PrEvent, PrReviewContext, PrTrigger};
 use triage_git::git::{git_diff_parsed, git_rev_parse};
-use triage_proto::artifact::{ArtifactReader, ArtifactSpec, ContextScope, StoreError};
+use triage_proto::artifact::{
+    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection, StoreError,
+};
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
 use triage_proto::engine::TriageEngine;
@@ -149,6 +153,7 @@ impl Analyzer<CodePrDomain> for AudienceProbeAnalyzer {
                 format!("changed-files:{}", changed.payload.files.len()),
                 flowchart_note,
             ],
+            skipped: false,
         })
     }
 }
@@ -324,7 +329,9 @@ fn engine_gather_emits_three_artifacts_and_enforces_audience() -> TestResult {
         BTreeSet::from([
             "triage.git/diff",
             "triage.git/changed-files",
+            "triage.git/change-clusters",
             "triage.git/flowchart",
+            "triage.git/git.lineage",
         ])
     );
 
@@ -413,15 +420,35 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
     assert_eq!(cache_store.misses(), 2);
     assert_eq!(cache_store.writes(), 2);
 
-    // Tiny max_diff_bytes fails cleanly in Gather instead of silently truncating.
+    // Tiny max_diff_bytes degrades gracefully via numstat/name-status instead of hard-failing Stage 2.
+    let captured_fallback: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
     let mut engine_tiny_diff = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
     let tiny_cfg = GitGatherConfig::new().with_max_diff_bytes(Some(16));
     engine_tiny_diff.register_pack(GitPluginPack::new().with_config(tiny_cfg))?;
+    engine_tiny_diff.add_analyzer(GatherSnapshotProbe {
+        id: PluginId::parse("test.fallback-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured_fallback),
+    });
     let trigger4 = make_pr_trigger("run-4", tmp.path(), &base_sha, &head_sha, "initial body")?;
-    assert!(
-        engine_tiny_diff.handle_trigger(trigger4, &policy).is_err(),
-        "expected diff byte limit error"
-    );
+    engine_tiny_diff.handle_trigger(trigger4, &policy)?;
+    let (fallback_diff, fallback_changed, _) = captured_fallback
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or("expected fallback snapshot")?;
+    assert_eq!(fallback_changed.files.len(), 3);
+    assert_eq!(fallback_diff.diff.files.len(), 3);
+    assert!(fallback_diff.diff.files.iter().all(|f| f.hunks.is_empty()));
+    let routes = fallback_diff
+        .diff
+        .files
+        .iter()
+        .find(|f| f.display_path() == Some("packages/api/src/routes.ts"))
+        .ok_or("missing routes.ts in fallback diff")?;
+    assert_eq!(routes.status, FileStatus::Modified);
+    assert_eq!(routes.additions, 1);
+    assert_eq!(routes.deletions, 1);
 
     Ok(())
 }
@@ -455,4 +482,520 @@ fn mermaid_sanitization_strips_backslash_hash_controls_and_empty_labels() {
     assert!(chart.mermaid.contains("subgraph g0[\"unnamed\"]"));
     assert!(chart.mermaid.contains("n0[\"unnamed (+3/-1)\"]"));
     assert!(chart.mermaid.contains("dirquot;/file (+2/-0)"));
+}
+
+type CapturedLineage = Arc<Mutex<Option<(LineageArtifact, Vec<ContextSection>)>>>;
+
+struct LineageProbeAnalyzer {
+    id: PluginId,
+    version: PluginVersion,
+    captured: CapturedLineage,
+}
+
+impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::Full
+    }
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![LineageArtifact::key()?])
+    }
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let lineage = artifacts.get_required::<LineageArtifact>()?.payload;
+        assert!(
+            artifacts
+                .context_sections_for(Audience::Lean)
+                .iter()
+                .all(|s| s.heading != "Git & Stack Lineage" && s.heading != "Change Clusters")
+        );
+        let sections = artifacts.context_sections_for(Audience::Full);
+        let mut slot = self
+            .captured
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "lineage probe lock poisoned"))?;
+        *slot = Some((lineage, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+            skipped: false,
+        })
+    }
+}
+
+fn setup_stacked_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> u32 { 1 }\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "chore: initial main"])?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/parent"])?;
+    fs::write(
+        repo.join("src/parent_contract.rs"),
+        "pub struct Token(pub u64);\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: add parent contract"])?;
+    fs::write(repo.join("src/shared.rs"), "pub const VERSION: u32 = 2;\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: add shared version"])?;
+    let parent_sha = git_rev_parse(repo, "HEAD")?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feat/child"])?;
+    fs::write(
+        repo.join("src/child_feature.rs"),
+        "pub fn use_token() -> u64 { 42 }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "feat: wire child feature"])?;
+    fs::write(
+        repo.join("src/child_feature.rs"),
+        "pub fn use_token() -> u64 { 99 }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "fix: child return value"])?;
+    let child_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Advance main after the stack branched to verify merge-base and behind-base counts.
+    run_git(repo, &["checkout", "-q", "main"])?;
+    fs::write(repo.join("README.md"), "# Main\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "docs: update main readme"])?;
+
+    Ok((parent_sha, child_sha))
+}
+
+fn gather_lineage_via_engine(
+    repo: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<(LineageArtifact, ContextSection), Box<dyn std::error::Error>> {
+    let captured: CapturedLineage = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(GitPluginPack::new())?;
+    engine.add_analyzer(LineageProbeAnalyzer {
+        id: PluginId::parse("test.lineage-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured),
+    });
+
+    let trigger = make_pr_trigger("run-lineage", repo, base_ref, head_ref, "")?;
+    let _report = engine.handle_trigger(trigger, &Policy::<CodePrDomain>::new(GateMode::Active))?;
+    let (lineage, sections) = captured
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or("probe analyzer did not capture lineage")?;
+    let section = sections
+        .into_iter()
+        .find(|s| s.heading == "Git & Stack Lineage")
+        .ok_or("missing Git & Stack Lineage section")?;
+    Ok((lineage, section))
+}
+
+#[test]
+fn stacked_pr_detects_named_branch_and_rejects_raw_sha_or_relative_refs() -> TestResult {
+    let tmp = TempDir::new("plugin-git-stacked")?;
+    let (parent_sha, child_sha) = setup_stacked_repo(tmp.path())?;
+
+    let (lineage, section) = gather_lineage_via_engine(tmp.path(), "feat/parent", "feat/child")?;
+    assert!(lineage.is_stacked);
+    assert_eq!(lineage.default_branch.as_deref(), Some("main"));
+    assert_eq!(lineage.own_commit_count, 2);
+    assert_eq!(lineage.stack_commit_count, 2);
+    assert_eq!(lineage.stack_changed_file_count, 2);
+    assert_eq!(
+        lineage.stack_changed_files,
+        vec!["src/parent_contract.rs", "src/shared.rs"]
+    );
+    let own_subjects: Vec<&str> = lineage
+        .own_commits
+        .iter()
+        .map(|c| c.subject.as_str())
+        .collect();
+    assert_eq!(
+        own_subjects,
+        vec!["fix: child return value", "feat: wire child feature"]
+    );
+    let stack_subjects: Vec<&str> = lineage
+        .stack_commits
+        .iter()
+        .map(|c| c.subject.as_str())
+        .collect();
+    assert_eq!(
+        stack_subjects,
+        vec!["feat: add shared version", "feat: add parent contract"]
+    );
+
+    assert!(section.body.contains("feat: wire child feature"));
+    assert!(section.body.contains("feat: add parent contract"));
+    assert!(section.body.contains("src/parent_contract.rs"));
+    assert!(section.body.contains("src/shared.rs"));
+
+    // Raw commit SHA base_ref and HEAD~1 relative base_ref must NOT trigger false stacked detection.
+    let (sha_lineage, sha_section) =
+        gather_lineage_via_engine(tmp.path(), parent_sha.as_str(), child_sha.as_str())?;
+    assert!(!sha_lineage.is_stacked);
+    assert_eq!(sha_lineage.stack_commit_count, 0);
+    assert!(!sha_section.body.contains("src/parent_contract.rs"));
+
+    run_git(tmp.path(), &["checkout", "-q", "feat/child"])?;
+    let (rel_lineage, rel_section) = gather_lineage_via_engine(tmp.path(), "HEAD~1", "HEAD")?;
+    assert!(!rel_lineage.is_stacked);
+    assert_eq!(rel_lineage.stack_commit_count, 0);
+    assert!(!rel_section.body.contains("src/parent_contract.rs"));
+
+    Ok(())
+}
+
+#[test]
+fn non_stacked_pr_emits_own_commits_without_foundation_stack() -> TestResult {
+    let tmp = TempDir::new("plugin-git-non-stacked")?;
+    let (_parent_sha, _child_sha) = setup_stacked_repo(tmp.path())?;
+
+    let (lineage, section) = gather_lineage_via_engine(tmp.path(), "main", "feat/parent")?;
+    assert!(!lineage.is_stacked);
+    assert_eq!(lineage.default_branch.as_deref(), Some("main"));
+    assert_eq!(lineage.behind_base_count, 1);
+    assert_eq!(lineage.own_commit_count, 2);
+    assert_eq!(lineage.stack_commit_count, 0);
+    assert_eq!(lineage.stack_commits, Vec::new());
+    assert_eq!(lineage.stack_changed_files, Vec::<String>::new());
+
+    assert!(section.body.contains("feat: add parent contract"));
+    assert!(section.body.contains("feat: add shared version"));
+
+    Ok(())
+}
+
+type CapturedGatherSnapshot =
+    Arc<Mutex<Option<(DiffArtifact, ChangedFilesArtifact, Vec<ContextSection>)>>>;
+
+struct GatherSnapshotProbe {
+    id: PluginId,
+    version: PluginVersion,
+    captured: CapturedGatherSnapshot,
+}
+
+impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
+    fn id(&self) -> PluginId {
+        self.id.clone()
+    }
+    fn version(&self) -> PluginVersion {
+        self.version.clone()
+    }
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::PureCompute
+    }
+    fn context_scope(&self) -> ContextScope {
+        ContextScope::Full
+    }
+    fn requires(&self) -> Result<Vec<ArtifactKey>, KeyError> {
+        Ok(vec![DiffArtifact::key()?, ChangedFilesArtifact::key()?])
+    }
+    fn analyze(
+        &self,
+        _meta: &RunMeta<CodePrDomain>,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
+        let diff = artifacts.get_required::<DiffArtifact>()?.payload;
+        let changed = artifacts.get_required::<ChangedFilesArtifact>()?.payload;
+        assert!(
+            artifacts
+                .context_sections_for(Audience::Lean)
+                .iter()
+                .all(|s| s.heading != "Change Clusters" && s.heading != "Git & Stack Lineage")
+        );
+        let sections = artifacts.context_sections_for(Audience::Full);
+        let mut slot = self
+            .captured
+            .lock()
+            .map_err(|_| StageError::execution("analyze", "snapshot probe lock poisoned"))?;
+        *slot = Some((diff, changed, sections));
+        Ok(AnalyzerOutput {
+            plugin_id: self.id.clone(),
+            plugin_version: self.version.clone(),
+            execution_mode: ExecutionMode::PureCompute,
+            findings: Vec::new(),
+            ruled_out: Vec::new(),
+            notes: Vec::new(),
+            skipped: false,
+        })
+    }
+}
+
+fn gather_snapshot_via_engine(
+    repo: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<(DiffArtifact, ChangedFilesArtifact, Vec<ContextSection>), Box<dyn std::error::Error>> {
+    let captured: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(GitPluginPack::new())?;
+    engine.add_analyzer(GatherSnapshotProbe {
+        id: PluginId::parse("test.snapshot-probe")?,
+        version: PluginVersion::parse("0.1.0")?,
+        captured: Arc::clone(&captured),
+    });
+    let trigger = make_pr_trigger("run-snapshot", repo, base_ref, head_ref, "")?;
+    let _ = engine.handle_trigger(trigger, &Policy::<CodePrDomain>::new(GateMode::Active))?;
+    captured
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or_else(|| "snapshot probe did not capture artifacts".into())
+}
+
+#[test]
+fn diverged_base_commits_do_not_pollute_diff_or_changed_files() -> TestResult {
+    let tmp = TempDir::new("plugin-git-merge-base-diff")?;
+    let (_parent_sha, _child_sha) = setup_stacked_repo(tmp.path())?;
+
+    // `main` has a post-split commit touching `README.md`; merge-base diffing must exclude it.
+    let (diff, changed, sections) = gather_snapshot_via_engine(tmp.path(), "main", "feat/parent")?;
+    let changed_paths: Vec<&str> = changed.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        changed_paths,
+        vec!["src/parent_contract.rs", "src/shared.rs"]
+    );
+    assert_eq!(diff.diff.files.len(), 2);
+    assert!(
+        diff.diff
+            .files
+            .iter()
+            .all(|f| f.display_path() != Some("README.md"))
+    );
+    // Single cluster (`src`) with only 2 files does not emit Change Clusters.
+    assert!(sections.iter().all(|s| s.heading != "Change Clusters"));
+    Ok(())
+}
+
+#[test]
+fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overflow() -> TestResult {
+    let tmp = TempDir::new("plugin-git-clusters")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(repo.join("README.md"), "# Repo\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    // Multi-subsystem diff: packages/api has highest churn, crates/core second, migrations third.
+    fs::create_dir_all(repo.join("packages/api/src"))?;
+    fs::create_dir_all(repo.join("crates/core/src"))?;
+    fs::create_dir_all(repo.join("migrations"))?;
+    fs::write(
+        repo.join("packages/api/src/routes.ts"),
+        "a\nb\nc\nd\ne\nf\ng\nh\n",
+    )?;
+    fs::write(repo.join("packages/api/src/types.ts"), "x\ny\n")?;
+    fs::write(repo.join("crates/core/src/lib.rs"), "1\n2\n3\n4\n")?;
+    fs::write(repo.join("migrations/001.sql"), "SELECT 1;\n")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "multi-subsystem"])?;
+    let multi_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (_, _, sections) = gather_snapshot_via_engine(repo, &base_sha, &multi_sha)?;
+    // Small/medium diffs (<= 15 files) do not duplicate the changed-files list with Change Clusters.
+    assert!(sections.iter().all(|s| s.heading != "Change Clusters"));
+
+    // 15 files stays below the > 15 threshold; 16 files triggers Change Clusters with `+4 more` cap.
+    run_git(repo, &["checkout", "-q", "-b", "single-large", &base_sha])?;
+    fs::create_dir_all(repo.join("crates/big/src"))?;
+    for idx in 0..15_usize {
+        let body = "line\n".repeat(idx + 1);
+        fs::write(repo.join(format!("crates/big/src/f{idx:02}.rs")), body)?;
+    }
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "15 files in one cluster"])?;
+    let fifteen_sha = git_rev_parse(repo, "HEAD")?;
+    let (_, _, fifteen_sections) = gather_snapshot_via_engine(repo, &base_sha, &fifteen_sha)?;
+    assert!(
+        fifteen_sections
+            .iter()
+            .all(|s| s.heading != "Change Clusters")
+    );
+
+    fs::write(repo.join("crates/big/src/f15.rs"), "line\n".repeat(16))?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "16th file triggers clusters"])?;
+    let large_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (_, _, large_sections) = gather_snapshot_via_engine(repo, &base_sha, &large_sha)?;
+    let large_clusters = large_sections
+        .iter()
+        .find(|s| s.heading == "Change Clusters")
+        .ok_or("expected Change Clusters section for 16-file diff")?;
+    assert!(
+        large_clusters
+            .body
+            .contains("**crates/big** (16 files, +136/-0)")
+    );
+    assert!(
+        large_clusters
+            .body
+            .contains("`crates/big/src/f15.rs` (+16/-0)")
+    );
+    assert!(
+        large_clusters
+            .body
+            .contains("`crates/big/src/f04.rs` (+5/-0)")
+    );
+    assert!(!large_clusters.body.contains("f03.rs"));
+    assert!(large_clusters.body.ends_with(", +4 more\n"));
+
+    // >24 distinct clusters are capped at 24 with an explicit overflow note.
+    run_git(repo, &["checkout", "-q", "-b", "many-clusters", &base_sha])?;
+    for idx in 0..27_usize {
+        let dir = repo.join(format!("mod_{idx:02}"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("lib.rs"), "pub fn f() {}\n")?;
+    }
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "27 clusters"])?;
+    let many_clusters_sha = git_rev_parse(repo, "HEAD")?;
+    let (_, _, many_sections) = gather_snapshot_via_engine(repo, &base_sha, &many_clusters_sha)?;
+    let capped_clusters = many_sections
+        .iter()
+        .find(|s| s.heading == "Change Clusters")
+        .ok_or("expected Change Clusters section for 27 clusters")?;
+    assert_eq!(capped_clusters.body.lines().count(), 25);
+    assert!(
+        capped_clusters
+            .body
+            .ends_with("- ... and 3 more change cluster(s)\n")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn small_pr_diff_includes_wide_ten_line_context() -> TestResult {
+    let tmp = TempDir::new("plugin-git-wide-context")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    let mut base_src = String::new();
+    for line in 1..=32_u32 {
+        let _ = writeln!(base_src, "let line_{line:02} = {line};");
+    }
+    fs::write(repo.join("src/guard.rs"), &base_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let head_src = base_src.replace("let line_20 = 20;", "let line_20 = 999;");
+    fs::write(repo.join("src/guard.rs"), head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "edit line 20"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (diff, _, _) = gather_snapshot_via_engine(repo, &base_sha, &head_sha)?;
+    let file = diff
+        .diff
+        .files
+        .first()
+        .ok_or("expected one diff file for src/guard.rs")?;
+    let hunk = file.hunks.first().ok_or("expected one diff hunk")?;
+    assert_eq!(hunk.new_line_range(), Some((10, 30)));
+    for ctx_line in 11..=14_u32 {
+        assert!(
+            hunk.lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Context && l.new_line == Some(ctx_line)),
+            "expected -U10 context line {ctx_line} above edit"
+        );
+    }
+    assert!(
+        hunk.lines
+            .iter()
+            .all(|l| l.new_line != Some(9) && l.new_line != Some(31))
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_wide_diff_falls_back_to_three_line_context() -> TestResult {
+    let tmp = TempDir::new("plugin-git-wide-fallback")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    let padding = "x".repeat(380);
+    let mut base_src = String::new();
+    let mut head_src = String::new();
+    for section in 0..20_u32 {
+        for offset in 1..=30_u32 {
+            let line_no = section * 30 + offset;
+            let _ = writeln!(base_src, "let line_{line_no:04} = \"{padding}\";");
+            if offset == 15 {
+                let _ = writeln!(head_src, "let line_{line_no:04} = \"changed_{padding}\";");
+            } else {
+                let _ = writeln!(head_src, "let line_{line_no:04} = \"{padding}\";");
+            }
+        }
+    }
+    fs::write(repo.join("src/big.rs"), &base_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(repo.join("src/big.rs"), &head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "20 scattered edits"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let (diff, _, _) = gather_snapshot_via_engine(repo, &base_sha, &head_sha)?;
+    let file = diff
+        .diff
+        .files
+        .first()
+        .ok_or("expected one diff file for src/big.rs")?;
+    assert_eq!(file.hunks.len(), 20);
+    let first_hunk = file.hunks.first().ok_or("expected first hunk")?;
+    assert_eq!(first_hunk.new_line_range(), Some((12, 18)));
+    assert!(
+        first_hunk
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Context && l.new_line == Some(12))
+    );
+    assert!(
+        first_hunk
+            .lines
+            .iter()
+            .all(|l| l.new_line != Some(11) && l.new_line != Some(19))
+    );
+    Ok(())
 }

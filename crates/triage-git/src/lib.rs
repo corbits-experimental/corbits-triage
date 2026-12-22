@@ -10,4 +10,6 @@ pub mod domain;
 #[cfg(feature = "native")]
 pub mod git;
 
-pub use domain::CodePrDomain;
+pub use domain::{CodePrDomain, PrSignalKind};
+#[cfg(feature = "native")]
+pub use git::{extract_line_window, git_resolve_diff_base};

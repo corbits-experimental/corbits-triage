@@ -1,8 +1,6 @@
-//! Panic-free unified diff parser and diff-hunk anchor validation.
+//! Panic-free unified diff parser.
 
 use serde::{Deserialize, Serialize};
-
-use crate::domain::CodeAnchor;
 
 /// File-level change status extracted from a unified diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -364,19 +362,4 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
 
     flush_file(&mut active_hunk, &mut current_file, &mut files);
     ParsedDiff { files }
-}
-
-/// Reports whether `anchor` refers to a valid 1-based line range wholly inside a single
-/// head-side hunk of `diff`.
-#[must_use]
-pub fn is_line_in_diff_hunks(diff: &ParsedDiff, anchor: &CodeAnchor) -> bool {
-    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
-        return false;
-    }
-    diff.files
-        .iter()
-        .filter(|file| file.new_path.as_deref() == Some(anchor.path.as_str()))
-        .flat_map(|file| file.hunks.iter())
-        .filter_map(DiffHunk::new_line_range)
-        .any(|(start, end)| anchor.start_line >= start && anchor.end_line <= end)
 }

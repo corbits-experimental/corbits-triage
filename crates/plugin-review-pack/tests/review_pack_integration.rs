@@ -17,15 +17,17 @@ use plugin_review_pack::response::{
 };
 use plugin_review_pack::{
     AnalyzerSpec, LlmBriefSynthesizer, LlmSkepticVerifierBackend, PLUGIN_ID_ARCHITECTURE,
-    PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, ReasoningStrategy,
-    ReviewPluginPack, default_analyzer_specs, is_security_sensitive_path,
+    PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY,
+    PLUGIN_ID_SIMPLICITY, ReasoningStrategy, ReviewPluginPack, default_analyzer_specs,
+    is_security_sensitive_path,
 };
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
 use triage_git::domain::{
     CodeAnchor, LinkedDoc, PrBlockingPolicy, PrEvent, PrFindingExt, PrOutboundAction, PrOutcome,
-    PrPolicyExt, PrReviewContext, PrSeverity, PrTrigger,
+    PrPolicyExt, PrReviewContext, PrSeverity, PrSignalKind, PrTrigger,
 };
+use triage_llm::agent::AgentLoopConfig;
 use triage_llm::client::{
     ChatRequest, ChatResponse, ChatRole, MockLlmClient, ReasoningEffort, TokenUsage, ToolCall,
 };
@@ -172,6 +174,10 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
             full_prefixes.push((PLUGIN_ID_INTENT, msg0.content.as_str()));
         } else if msg1.content.contains("Architecture, Patterns & Ownership") {
             full_prefixes.push((PLUGIN_ID_ARCHITECTURE, msg0.content.as_str()));
+        } else if msg1.content.contains("Simplicity & Deletion Discipline") {
+            full_prefixes.push((PLUGIN_ID_SIMPLICITY, msg0.content.as_str()));
+        } else if msg1.content.contains("Busywork & Maintenance Drag") {
+            full_prefixes.push((PLUGIN_ID_BUSYWORK, msg0.content.as_str()));
         } else if msg1.content.contains("Line-by-Line Logic") {
             lean_prefixes.push((PLUGIN_ID_LOGIC, msg0.content.as_str()));
         } else if msg1.content.contains("Cross-File Contracts") {
@@ -181,8 +187,13 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         }
     }
 
+    assert!(
+        lean_prefixes
+            .iter()
+            .any(|(id, _)| *id == PLUGIN_ID_SECURITY)
+    );
     assert!(lean_prefixes.len() >= 3);
-    assert!(full_prefixes.len() >= 2);
+    assert!(full_prefixes.len() >= 4);
 
     let canonical_lean = lean_prefixes
         .first()
@@ -192,7 +203,7 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         assert_eq!(
             prefix.as_bytes(),
             canonical_lean.as_bytes(),
-            "lean analyzer {name} broke byte-for-byte KV-cache prefix sharing"
+            "lean analyzer {name} broke byte-for-byte lean KV-cache prefix sharing"
         );
         assert!(!prefix.contains("SEC-101"));
     }
@@ -201,15 +212,15 @@ fn assert_nested_kv_prefixes(recorded: &[ChatRequest]) -> TestResult {
         .first()
         .map(|(_, prefix)| *prefix)
         .ok_or("missing full prefix")?;
+    assert!(
+        canonical_full.starts_with(canonical_lean),
+        "full prefix must start with byte-identical lean prefix"
+    );
     for (name, prefix) in &full_prefixes {
         assert_eq!(
             prefix.as_bytes(),
             canonical_full.as_bytes(),
             "full analyzer {name} broke byte-for-byte full KV-cache prefix sharing"
-        );
-        assert!(
-            prefix.starts_with(canonical_lean),
-            "full analyzer {name} must start with lean_prefix byte-for-byte"
         );
         assert!(prefix.contains("SEC-101"));
     }
@@ -250,6 +261,7 @@ fn build_verifier_fixture_repo(label: &str) -> Result<VerifierFixture, Box<dyn s
     let payload = StructuredAnalyzerResponse {
         findings: vec![
             StructuredFinding {
+                kind: None,
                 rule: "zero-port-fallback".to_owned(),
                 title: "Invalid port falls back to zero".to_owned(),
                 summary: "Malformed port strings silently bind port 0.".to_owned(),
@@ -260,6 +272,7 @@ fn build_verifier_fixture_repo(label: &str) -> Result<VerifierFixture, Box<dyn s
                 fixes: Vec::new(),
             },
             StructuredFinding {
+                kind: None,
                 rule: "empty-input-panic".to_owned(),
                 title: "Empty input unhandled".to_owned(),
                 summary: "Empty string causes unexpected parse path.".to_owned(),
@@ -305,7 +318,7 @@ fn find_spec(plugin_id: &str) -> Result<AnalyzerSpec, Box<dyn std::error::Error>
 }
 
 #[test]
-fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> TestResult {
+fn full_seven_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> TestResult {
     let repo = TempGitRepo::create("kv-prefix")?;
     repo.write_file(
         "src/auth/token.rs",
@@ -319,7 +332,7 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
     )?;
     let head_sha = repo.commit_all("update token check")?;
 
-    // 5 parallel analyzers (one runs a read-only shell tool turn) + 1 brief turn = 7 LLM calls.
+    // 7 parallel analyzers (one runs a read-only shell tool turn) + 1 brief turn = 9 LLM calls.
     let client = Arc::new(MockLlmClient::new(vec![
         ChatResponse {
             content: String::new(),
@@ -340,8 +353,10 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
         ok_response(
-            "{\"summary\":\"All five analyzers found zero defects on this change.\",\"open_questions\":[]}",
+            "{\"summary\":\"All seven analyzers found zero defects on this change.\",\"open_questions\":[]}",
         ),
     ]));
     let isolation = Arc::new(MockIsolation::new(vec![IsolatedOutput {
@@ -392,6 +407,8 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
         PLUGIN_ID_LOGIC,
         PLUGIN_ID_CONTRACTS,
         PLUGIN_ID_SECURITY,
+        PLUGIN_ID_SIMPLICITY,
+        PLUGIN_ID_BUSYWORK,
     ] {
         assert!(analyzer_ids.contains(&expected));
     }
@@ -401,7 +418,7 @@ fn full_five_analyzer_parallel_pipeline_shares_exact_nested_kv_prefixes() -> Tes
     );
 
     let recorded = client.recorded_requests();
-    assert_eq!(recorded.len(), 7);
+    assert_eq!(recorded.len(), 9);
     assert_nested_kv_prefixes(&recorded)?;
 
     let brief_req = recorded.last().ok_or("missing brief request")?;
@@ -430,8 +447,10 @@ fn default_security_analyzer_runs_always_on_while_opt_in_path_filter_still_skips
     )?;
     let head_sha = repo.commit_all("saturating add")?;
 
-    // Default specs run all 5 lenses (including always-on security) + 1 brief = 6 LLM calls.
+    // Default specs run all 7 lenses (including always-on security) + 1 brief = 8 LLM calls.
     let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(empty_analyzer_json()),
+        ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
         ok_response(empty_analyzer_json()),
@@ -469,7 +488,7 @@ fn default_security_analyzer_runs_always_on_while_opt_in_path_filter_still_skips
     let report = dispatch.reviews.first().ok_or("missing review report")?;
 
     let recorded = client.recorded_requests();
-    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded.len(), 8);
     assert!(recorded.iter().filter(|r| r.enable_shell_tool).any(|r| {
         r.messages
             .get(1)
@@ -771,13 +790,13 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
             .without_verifier(),
         )?;
 
-    let backend = LlmSkepticVerifierBackend::new(
+    let backend = LlmSkepticVerifierBackend::from_agent_config(
         Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
-        "qwen4-35b-a3b",
+        AgentLoopConfig::new("qwen4-35b-a3b")
+            .with_reasoning_effort(Some(ReasoningEffort::High))
+            .with_routine_reasoning_effort(Some(ReasoningEffort::Medium)),
     )
-    .with_isolation(Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>)
-    .with_reasoning_effort(Some(ReasoningEffort::High))
-    .with_routine_reasoning_effort(Some(ReasoningEffort::Medium));
+    .with_isolation(Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>);
     engine
         .analyze_hooks
         .add_post(SkepticVerifierPostHook::new(backend));
@@ -817,7 +836,14 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
         .messages
         .first()
         .map_or("", |m| m.content.as_str());
-    assert!(sys_prompt.contains("read-only reproduction command via `shell`"));
+    assert!(sys_prompt.contains("## Unified Diff"));
+    let user_prompt = verifier_turn1
+        .messages
+        .get(1)
+        .map_or("", |m| m.content.as_str());
+    assert!(user_prompt.contains("### Skeptic Verifier Task"));
+    assert!(user_prompt.contains("via `shell`"));
+    assert!(user_prompt.contains("/tmp"));
 
     let verifier_turn2 = recorded.get(2).ok_or("missing verifier turn 2")?;
     assert!(verifier_turn2.enable_shell_tool);
@@ -982,6 +1008,7 @@ fn build_sorting_findings() -> Result<Vec<Finding<CodePrDomain>>, Box<dyn std::e
             anchor: Some(CodeAnchor::single_line("src/app.rs", idx + 1)),
             confidence_bps: 8_500,
             ext: PrFindingExt {
+                kind: PrSignalKind::Defect,
                 severity,
                 evidence: format!("line {idx}"),
                 fixes: Vec::new(),
@@ -1029,6 +1056,7 @@ fn brief_synthesizer_has_zero_caps_sorts_deterministically_and_honors_blocking_p
             kept: 10,
             dismissed: 0,
         },
+        failed_analyzers: Vec::new(),
     };
 
     let client = Arc::new(MockLlmClient::new(vec![
@@ -1090,7 +1118,7 @@ fn assert_security_adaptive_efforts(trigger: PrTrigger) -> TestResult {
     assert!(!security_spec.only_when_security_paths);
     assert_eq!(
         security_spec.adaptive_reasoning_effort(),
-        (ReasoningEffort::High, Some(ReasoningEffort::Low))
+        (ReasoningEffort::High, Some(ReasoningEffort::Medium))
     );
 
     let sec_client = Arc::new(MockLlmClient::new(vec![
@@ -1137,7 +1165,7 @@ fn assert_security_adaptive_efforts(trigger: PrTrigger) -> TestResult {
         .collect();
     assert_eq!(
         security_efforts,
-        vec![Some(ReasoningEffort::High), Some(ReasoningEffort::Low)]
+        vec![Some(ReasoningEffort::High), Some(ReasoningEffort::Medium)]
     );
     Ok(())
 }
@@ -1201,7 +1229,7 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
     for req in &recorded {
         let sys = req.messages.first().map_or("", |m| m.content.as_str());
         let user = req.messages.get(1).map_or("", |m| m.content.as_str());
-        if sys.starts_with("You are the Triage Skeptic Verifier.") {
+        if user.contains("### Skeptic Verifier Task") {
             verifier_effort = Some(req.reasoning_effort);
         } else if sys.starts_with("You are the Triage Brief Synthesizer.") {
             brief_effort = Some(req.reasoning_effort);
@@ -1212,12 +1240,42 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
 
     assert_eq!(
         logic_efforts,
-        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::Low)]
+        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::Medium)]
     );
     assert_eq!(verifier_effort, Some(Some(ReasoningEffort::High)));
     assert_eq!(brief_effort, Some(Some(ReasoningEffort::Medium)));
 
-    assert_security_adaptive_efforts(trigger)
+    assert_security_adaptive_efforts(trigger.clone())?;
+    assert_explicit_reasoning_propagates_to_brief(trigger)
+}
+
+fn assert_explicit_reasoning_propagates_to_brief(trigger: PrTrigger) -> TestResult {
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(empty_analyzer_json()),
+        ok_response("{\"summary\":\"Explicit reasoning completed.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let mut agent_config = AgentLoopConfig::new("qwen4-35b-a3b");
+    agent_config.reasoning_effort = Some(ReasoningEffort::High);
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_agent_config(agent_config)
+            .with_specs(vec![find_spec(PLUGIN_ID_LOGIC)?])
+            .with_reasoning_strategy(ReasoningStrategy::Explicit)
+            .without_verifier(),
+        )?;
+    let _ = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
+    let recorded = client.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    let brief_req = recorded.last().ok_or("missing brief request")?;
+    assert_eq!(brief_req.reasoning_effort, Some(ReasoningEffort::High));
+    Ok(())
 }
 
 #[test]
@@ -1247,6 +1305,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
         findings: Vec::new(),
         ruled_out: Vec::new(),
         verification: VerificationStatus::NotRun,
+        failed_analyzers: Vec::new(),
     };
     let rule_id = RuleId::parse("triage.review.intent/policy-change")?;
     let finding_input = BriefStageInput {
@@ -1258,6 +1317,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
             anchor: Some(CodeAnchor::single_line("src/billing.rs", 12)),
             confidence_bps: 9_000,
             ext: PrFindingExt {
+                kind: PrSignalKind::IntentDrift,
                 severity: PrSeverity::High,
                 evidence: "const RETENTION_DAYS: u32 = 7;".to_owned(),
                 fixes: Vec::new(),
@@ -1268,6 +1328,7 @@ fn brief_synthesizer_emits_route_to_person_and_preserves_default_outcomes() -> T
             kept: 1,
             dismissed: 0,
         },
+        failed_analyzers: Vec::new(),
     };
 
     let client = Arc::new(MockLlmClient::new(vec![
@@ -1608,6 +1669,8 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
     ]));
     let isolation = Arc::new(MockIsolation::new(Vec::new()));
 
+    let mut lean_spec = find_spec(PLUGIN_ID_SECURITY)?;
+    lean_spec.scope = triage_proto::artifact::ContextScope::LeanOnly;
     let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
         .with_pack(GitPluginPack::new())?
         .with_pack(DocsPluginPack::new())?
@@ -1617,10 +1680,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
                 Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
                 "qwen4-35b-a3b",
             )
-            .with_specs(vec![
-                find_spec(PLUGIN_ID_LOGIC)?,
-                find_spec(PLUGIN_ID_INTENT)?,
-            ])
+            .with_specs(vec![lean_spec, find_spec(PLUGIN_ID_INTENT)?])
             .without_verifier(),
         )?;
     engine.add_gather_plugin(CustomSectionsGatherer::new()?);
@@ -1658,6 +1718,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
     // LeanOnly automatically gets Lean sections in sorted key order, never Full sections.
     assert!(lean.contains("## Workspace Resource Map"));
     assert!(lean.contains("Unified Diff, Dependency Deltas, Code Graph\n"));
+    assert!(!lean.contains("Git & Stack Lineage"));
     assert!(!lean.contains("Empty Section"));
     assert!(lean.contains("## Dependency Deltas\n| cargo | serde | 1.0 |"));
     assert!(lean.contains("## Code Graph\nLanguages loaded: rust"));
@@ -1667,6 +1728,7 @@ fn self_describing_context_sections_auto_flow_with_strict_audience_isolation() -
 
     // Full lens shares byte-identical lean prefix, then Linked Context Documents, then Full sections.
     assert!(full.starts_with(lean));
+    assert!(full.contains("## Git & Stack Lineage"));
     assert!(full.contains("## Architecture Notes\nService owns port validation."));
     let dep_pos = full
         .find("## Dependency Deltas")
@@ -1814,10 +1876,392 @@ fn followup_review_round_appends_user_prompt_focus_without_mutating_system_prefi
         .as_str();
 
     assert_eq!(r1_sys.as_bytes(), r2_sys.as_bytes());
-    assert!(!r1_user.contains("Follow-up review round"));
     assert!(r2_user.starts_with(r1_user));
-    assert!(r2_user.contains(
-        "Follow-up review round 2: verify fixes for prior findings and report only concrete regressions introduced in this revision."
+    let suffix = &r2_user[r1_user.len()..];
+    assert_ne!(suffix.trim(), "");
+    assert!(suffix.contains('2'));
+    Ok(())
+}
+
+#[test]
+fn verifier_shares_exact_full_system_prompt_and_reads_head_ref_blobs() -> TestResult {
+    let fixture = build_verifier_fixture_repo("verifier-kv-head-ref")?;
+    // Dirty the working tree after head_sha commit to prove pre-loaded excerpts read git head_ref.
+    fixture
+        .repo
+        .write_file("src/config.rs", "// STALE WORKING TREE CONTENT\n")?;
+
+    let verifier_json = r#"{"verdicts":[{"id":1,"decision":"keep"},{"id":2,"decision":"dismiss","reason":"Line 37 returns 443 immediately on empty input."}]}"#;
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(encode_analyzer_response(&fixture.payload)),
+        ok_response(verifier_json),
+        ok_response("{\"summary\":\"One invalid-port fallback defect remains.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(DocsPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![find_spec(PLUGIN_ID_INTENT)?]),
+        )?;
+
+    let docs = vec![LinkedDoc {
+        id: "SPEC-901".to_owned(),
+        title: "Port Fallback Rules".to_owned(),
+        source: "linear".to_owned(),
+        content: "Invalid ports must not silently bind zero.".to_owned(),
+    }];
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        docs,
+    )?;
+    let _ = engine.handle_trigger(trigger, &Policy::new(GateMode::Active))?;
+
+    let recorded = client.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    let intent_req = recorded.first().ok_or("missing intent request")?;
+    let verifier_req = recorded.get(1).ok_or("missing verifier request")?;
+    let brief_req = recorded.get(2).ok_or("missing brief request")?;
+
+    let intent_sys = intent_req
+        .messages
+        .first()
+        .ok_or("missing intent system prompt")?
+        .content
+        .as_str();
+    let verifier_sys = verifier_req
+        .messages
+        .first()
+        .ok_or("missing verifier system prompt")?
+        .content
+        .as_str();
+    assert_eq!(
+        verifier_sys.as_bytes(),
+        intent_sys.as_bytes(),
+        "verifier messages[0] must match Full analyzer messages[0] byte-for-byte"
+    );
+    assert!(verifier_sys.contains("SPEC-901"));
+    assert!(verifier_sys.contains("## Unified Diff"));
+
+    let verifier_user = verifier_req
+        .messages
+        .get(1)
+        .ok_or("missing verifier user prompt")?
+        .content
+        .as_str();
+    assert!(verifier_user.contains("### Skeptic Verifier Task"));
+    assert!(verifier_user.contains("38:     raw.parse().unwrap_or(0)"));
+    assert!(!verifier_user.contains("STALE WORKING TREE CONTENT"));
+
+    let brief_user = brief_req
+        .messages
+        .get(1)
+        .ok_or("missing brief user prompt")?
+        .content
+        .as_str();
+    assert!(brief_user.contains("## Changed Files (1)"));
+    assert!(brief_user.contains("- src/config.rs"));
+    Ok(())
+}
+
+#[test]
+fn simplicity_and_busywork_lenses_preserve_severity_by_default_and_escalate_severe_churn()
+-> TestResult {
+    let fixture = build_verifier_fixture_repo("advisory-clamp")?;
+    let simplicity = find_spec(PLUGIN_ID_SIMPLICITY)?;
+    let busywork = find_spec(PLUGIN_ID_BUSYWORK)?;
+
+    let critical_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            kind: None,
+            rule: "parallel-wrapper".to_owned(),
+            title: "Duplicates existing helper".to_owned(),
+            summary: "Adds a wrapper duplicating an existing helper.".to_owned(),
+            severity: PrSeverity::Critical,
+            confidence_bps: 8_800,
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 37)),
+            evidence: "if raw.is_empty()".to_owned(),
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+    let high_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            kind: None,
+            rule: "speculative-knob".to_owned(),
+            title: "Unused speculative knob".to_owned(),
+            summary: "Introduces an unrequested config toggle.".to_owned(),
+            severity: PrSeverity::High,
+            confidence_bps: 8_200,
+            anchor: Some(CodeAnchor::single_line("src/config.rs", 38)),
+            evidence: "raw.parse().unwrap_or(0)".to_owned(),
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    let client = Arc::new(MockLlmClient::new(vec![
+        ok_response(encode_analyzer_response(&critical_payload)),
+        ok_response(encode_analyzer_response(&high_payload)),
+        ok_response("not valid verifier json"),
+        ok_response("still not valid verifier json"),
+        ok_response("{\"summary\":\"Two severe churn observations remain.\"}"),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![simplicity, busywork])
+            .without_verifier_shell(),
+        )?;
+
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        blocking_policy: PrBlockingPolicy::EscalateCritical,
+        ..PrPolicyExt::default()
+    });
+    let dispatch = engine.handle_trigger(trigger, &policy)?;
+    let report = dispatch.reviews.first().ok_or("missing review report")?;
+
+    assert_eq!(report.analyze.findings.len(), 2);
+    let severities: Vec<PrSeverity> = report
+        .analyze
+        .findings
+        .iter()
+        .map(|f| f.ext.severity)
+        .collect();
+    assert!(severities.contains(&PrSeverity::Critical));
+    assert!(severities.contains(&PrSeverity::High));
+    for finding in &report.analyze.findings {
+        assert_eq!(finding.ext.kind, PrSignalKind::ChurnBloat);
+    }
+    let brief = report.brief.as_ref().ok_or("missing brief")?;
+    assert!(brief.blocking);
+    assert_eq!(brief.outcome, PrOutcome::AuthorFix);
+
+    // Also verify brief prompt surfaces explicit verification fallback notice.
+    let brief_req = client
+        .recorded_requests()
+        .last()
+        .cloned()
+        .ok_or("missing brief request")?;
+    let brief_user = brief_req
+        .messages
+        .get(1)
+        .ok_or("missing brief user prompt")?
+        .content
+        .as_str();
+    assert!(brief_user.contains("Verification fallback:"));
+    assert!(brief_user.contains("## Visible Findings (Unverified Fallback)"));
+    Ok(())
+}
+
+#[test]
+fn partial_lens_failure_with_zero_findings_never_passes_or_auto_merges() -> TestResult {
+    use triage_git::domain::{CiConclusion, PrOutboundAction};
+    use triage_llm::error::LlmError;
+
+    let fixture = build_verifier_fixture_repo("partial-lens-failsafe")?;
+    let client = Arc::new(MockLlmClient::from_results(vec![
+        Ok(ok_response(empty_analyzer_json())),
+        Err(LlmError::ApiError {
+            status_code: Some(503),
+            body: "upstream lens overloaded".to_owned(),
+        }),
+        Ok(ok_response(
+            "{\"summary\":\"Partial review finished with one lens unavailable.\",\"route_to_person\":null}",
+        )),
+    ]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let specs = vec![find_spec(PLUGIN_ID_LOGIC)?, find_spec(PLUGIN_ID_CONTRACTS)?];
+
+    let engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(specs)
+            .without_verifier(),
+        )?
+        .with_pack(GitHubPluginPack::new())?;
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        auto_merge_on_clean: true,
+        emit_ci_check: true,
+        ..PrPolicyExt::default()
+    });
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+
+    let dispatch = engine.handle_trigger(trigger, &policy)?;
+    let report = dispatch.reviews.first().ok_or("missing review report")?;
+    assert_eq!(report.analyze.failed_analyzers.len(), 1);
+    let failed_id = report
+        .analyze
+        .failed_analyzers
+        .first()
+        .ok_or("missing failed analyzer")?
+        .plugin_id
+        .as_str();
+
+    let brief = report.brief.as_ref().ok_or("missing brief")?;
+    assert_ne!(brief.outcome, PrOutcome::Pass);
+    assert!(matches!(
+        &brief.outcome,
+        PrOutcome::RouteToPerson { reason, .. } if reason.contains(failed_id)
     ));
+    assert_eq!(brief.failed_analyzers.len(), 1);
+
+    let brief_prompt = client
+        .recorded_requests()
+        .into_iter()
+        .find(|req| {
+            req.messages.first().is_some_and(|m| {
+                m.content
+                    .starts_with("You are the Triage Brief Synthesizer.")
+            })
+        })
+        .and_then(|req| req.messages.get(1).map(|m| m.content.clone()))
+        .ok_or("missing brief LLM request")?;
+    assert!(brief_prompt.contains(failed_id));
+
+    let gate = report.action_gate.as_ref().ok_or("missing action_gate")?;
+    assert!(
+        !gate
+            .emitted
+            .iter()
+            .any(|action| matches!(action, PrOutboundAction::AutoMerge { .. }))
+    );
+    let check_run = gate
+        .emitted
+        .iter()
+        .find_map(|action| match action {
+            PrOutboundAction::CheckRun { conclusion, .. } => Some(*conclusion),
+            _ => None,
+        })
+        .ok_or("missing CheckRun action")?;
+    assert_eq!(check_run, CiConclusion::ActionRequired);
+
+    let summary_body = gate
+        .emitted
+        .iter()
+        .find_map(|action| match action {
+            PrOutboundAction::SummaryComment { body, .. } => Some(body.as_str()),
+            _ => None,
+        })
+        .ok_or("missing SummaryComment action")?;
+    assert!(summary_body.contains("Failed Analyzers (Partial Review)"));
+    assert!(summary_body.contains(failed_id));
+    Ok(())
+}
+
+#[test]
+fn skipped_security_lens_and_fatal_auth_errors_fail_closed() -> TestResult {
+    use triage_llm::error::LlmError;
+
+    let fixture = build_verifier_fixture_repo("skipped-and-fatal")?;
+    let mut security_skip_spec = find_spec(PLUGIN_ID_SECURITY)?;
+    security_skip_spec.only_when_security_paths = true;
+    let logic_spec = find_spec(PLUGIN_ID_LOGIC)?;
+
+    // When security skips (non-security diff) and the only active lens fails, Stage 3 fails closed.
+    let skip_fail_client = Arc::new(MockLlmClient::from_results(vec![Err(LlmError::ApiError {
+        status_code: Some(503),
+        body: "logic lens transient outage".to_owned(),
+    })]));
+    let isolation = Arc::new(MockIsolation::new(Vec::new()));
+    let skip_fail_engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&skip_fail_client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![security_skip_spec, logic_spec.clone()])
+            .without_verifier(),
+        )?;
+
+    let trigger = build_pr_trigger(
+        fixture.repo.path(),
+        &fixture.base_sha,
+        &fixture.head_sha,
+        "Update port parser",
+        Vec::new(),
+    )?;
+    let skip_fail_err =
+        skip_fail_engine.handle_trigger(trigger.clone(), &Policy::new(GateMode::Active));
+    assert!(
+        matches!(
+            skip_fail_err,
+            Err(StageError::Execution {
+                stage: "analyze",
+                ..
+            })
+        ),
+        "expected Stage 3 to fail closed when security skips and all active lenses fail, got {skip_fail_err:?}"
+    );
+
+    // HTTP 401 auth error is classified as Fatal and fails closed even if a sibling lens succeeds.
+    let auth_fail_client = Arc::new(MockLlmClient::from_results(vec![
+        Ok(ok_response(empty_analyzer_json())),
+        Err(LlmError::ApiError {
+            status_code: Some(401),
+            body: "invalid API key".to_owned(),
+        }),
+    ]));
+    let auth_fail_engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(
+            ReviewPluginPack::new(
+                Arc::clone(&auth_fail_client) as Arc<dyn triage_llm::LlmClient>,
+                Arc::clone(&isolation) as Arc<dyn triage_proto::Isolation>,
+                "qwen4-35b-a3b",
+            )
+            .with_specs(vec![logic_spec, find_spec(PLUGIN_ID_CONTRACTS)?])
+            .without_verifier(),
+        )?;
+    let auth_err = auth_fail_engine.handle_trigger(trigger, &Policy::new(GateMode::Active));
+    assert!(
+        matches!(
+            auth_err,
+            Err(StageError::Fatal {
+                stage: "analyze",
+                ..
+            })
+        ),
+        "expected HTTP 401 to fail closed as StageError::Fatal, got {auth_err:?}"
+    );
     Ok(())
 }

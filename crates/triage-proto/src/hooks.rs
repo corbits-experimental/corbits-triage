@@ -83,12 +83,25 @@ pub enum StageError {
         stage: &'static str,
         message: String,
     },
+    #[error("fatal stage '{stage}' error: {message}")]
+    Fatal {
+        stage: &'static str,
+        message: String,
+    },
 }
 
 impl StageError {
     #[must_use]
     pub fn execution(stage: &'static str, message: impl Into<String>) -> Self {
         Self::Execution {
+            stage,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn fatal(stage: &'static str, message: impl Into<String>) -> Self {
+        Self::Fatal {
             stage,
             message: message.into(),
         }

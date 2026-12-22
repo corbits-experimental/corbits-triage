@@ -19,7 +19,7 @@ cargo run --release -p triage-cli -- review \
   --head HEAD
 ```
 
-Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), review round caps, and test/Wasm verification commands.
+Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), lens selection (`--lenses`, `--disable-lenses`), turn budgets (`--max-turns`, `--steer-turn`, `--wrap-up-turn`, `--verifier-max-turns`), review round caps, and test/Wasm verification commands.
 
 ## Workspace
 
@@ -30,8 +30,8 @@ crates/
 ├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
 ├── plugin-git/                         L2: git diff and repo context gather plugin
 ├── plugin-docs/                        L2: PR description and linked docs gather plugin
-├── plugin-dep-delta/                   L2: manifest dependency semver delta plugin
-├── plugin-code-graph/                  L2: tree-sitter caller and symbol gather plugin
+├── plugin-dep-delta/                   L2: manifest dependency semver deltas, offline runtime/toolchain version pins, and host mismatch checks
+├── plugin-code-graph/                  L2: tree-sitter 1-hop callers/callees, referenced types, unresolved local imports, changed-file symbol signatures, and directory siblings
 ├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
 ├── plugin-github/                      L2: GitHub router, review round cap, and action planner
 ├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin

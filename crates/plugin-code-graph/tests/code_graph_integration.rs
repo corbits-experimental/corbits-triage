@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plugin_code_graph::{
-    CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID, SymbolDef,
+    CalleeDef, CallerEdge, CodeGraphArtifact, CodeGraphPluginPack, FileSymbolSummary, PLUGIN_ID,
+    SymbolDef,
 };
 use triage_git::CodePrDomain;
 use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
@@ -133,6 +134,7 @@ impl Analyzer<CodePrDomain> for LeanGraphObserver {
             findings: Vec::new(),
             ruled_out: Vec::new(),
             notes: Vec::new(),
+            skipped: false,
         })
     }
 }
@@ -563,14 +565,17 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
                     name: "calculateTax".to_owned(),
                     kind: "function".to_owned(),
                     line: 3,
+                    signature: Some("function calculateTax(amount: number): number".to_owned()),
                 },
                 SymbolDef {
                     name: "TaxLedger".to_owned(),
                     kind: "class".to_owned(),
                     line: 8,
+                    signature: None,
                 },
             ],
             imports: vec!["./math".to_owned()],
+            siblings: vec!["checkout.ts".to_owned()],
         }],
         callers: vec![CallerEdge {
             symbol: "calculateTax".to_owned(),
@@ -579,11 +584,31 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
             caller_line: 5,
             snippet: "const tax = calculateTax(subtotal);".to_owned(),
         }],
+        callees: vec![CalleeDef {
+            symbol: "roundCents".to_owned(),
+            path: "src/math.ts".to_owned(),
+            line: 1,
+            signature: "export function roundCents(n: number): number".to_owned(),
+        }],
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
     let decoded: CodeGraphArtifact = serde_json::from_slice(&bytes)?;
     assert_eq!(decoded, artifact);
+
+    // Older v1 JSON payloads without `callees`, `siblings`, or `signature` still decode cleanly.
+    let legacy_json = r#"{"languages_loaded":["rust"],"files":[{"path":"src/lib.rs","language":"rust","definitions":[{"name":"boot","kind":"function","line":1}],"imports":[]}],"callers":[]}"#;
+    let legacy: CodeGraphArtifact = serde_json::from_str(legacy_json)?;
+    assert_eq!(legacy.callees, Vec::<CalleeDef>::new());
+    let legacy_file = legacy.files.first().ok_or("missing legacy file")?;
+    assert_eq!(legacy_file.siblings, Vec::<String>::new());
+    assert_eq!(
+        legacy_file
+            .definitions
+            .first()
+            .and_then(|d| d.signature.as_ref()),
+        None
+    );
     Ok(())
 }
 
@@ -713,8 +738,10 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
                 name: "verify_webhook_signature".to_owned(),
                 kind: "function".to_owned(),
                 line: 12,
+                signature: None,
             }],
             imports: vec!["crate::crypto::hmac_sha256".to_owned()],
+            siblings: Vec::new(),
         }],
         callers: (1..=25)
             .map(|idx| CallerEdge {
@@ -725,6 +752,7 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
                 snippet: format!("verify_webhook_signature(payload_{idx}) // 検証—é"),
             })
             .collect(),
+        callees: Vec::new(),
     };
 
     let full = artifact.render_markdown();
@@ -748,5 +776,626 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
         let out = artifact.render_markdown_bounded(Some(limit));
         assert!(out.len() <= limit);
     }
+    Ok(())
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-scale")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::write(repo.join("README.md"), "# Scale\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::create_dir_all(repo.join("src"))?;
+    for idx in 0..70_usize {
+        fs::write(
+            repo.join(format!("src/a_small_{idx:02}.rs")),
+            format!("pub fn small_fn_{idx:02}() {{}}\n"),
+        )?;
+    }
+    // Alphabetically last, but highest churn — must be prioritized into the 64-file cap.
+    let mut big_body = String::from("pub fn z_hot_entrypoint() {\n");
+    for line in 0..40_usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(big_body, "    let _v{line} = {line};");
+    }
+    big_body.push_str("}\n");
+    fs::write(repo.join("src/z_hot_file.rs"), big_body)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "71 rust files"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-scale", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+    assert_eq!(artifact.files.len(), 64);
+    assert!(
+        artifact.files.iter().any(|f| f.path == "src/z_hot_file.rs"),
+        "highest-churn file must be kept inside the 64-file cap"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "lang-py", feature = "lang-ts"))]
+fn setup_callee_fixture_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("app"))?;
+    fs::create_dir_all(repo.join("tests"))?;
+    fs::create_dir_all(repo.join("web"))?;
+
+    fs::write(
+        repo.join("app/models.py"),
+        "from typing import Optional\n\n\
+         class InvoiceRecord:\n\
+         \x20   invoice_id: str\n\
+         \x20   customer_email: Optional[str] = None\n\
+         \x20   total_cents: int = 0\n",
+    )?;
+    // Test stub with the same symbol name must rank below the real imported model.
+    fs::write(
+        repo.join("tests/test_models.py"),
+        "class InvoiceRecord:\n    fake: bool = True\n",
+    )?;
+    fs::write(
+        repo.join("app/pricing.py"),
+        "def compute_discount(\n\
+         \x20   amount_cents: int,\n\
+         \x20   rate_bps: int,\n\
+         ) -> int:\n\
+         \x20   return (amount_cents * rate_bps) // 10_000\n",
+    )?;
+    fs::write(
+        repo.join("app/checkout.py"),
+        "from typing import Optional\n\
+         from app.models import InvoiceRecord\n\
+         from app.pricing import compute_discount\n\n\
+         def build_receipt(record: InvoiceRecord) -> Optional[int]:\n\
+         \x20   return record.total_cents\n",
+    )?;
+    fs::write(
+        repo.join("web/types.ts"),
+        "export interface PaymentIntent {\n\
+         \x20 intentId: string;\n\
+         \x20 customerEmail: string | null;\n\
+         }\n",
+    )?;
+    fs::write(
+        repo.join("web/format.ts"),
+        "export const formatCurrency = (cents: number, currency = 'USD'): string => `${currency} ${cents}`;\n",
+    )?;
+    fs::write(
+        repo.join("web/view.ts"),
+        "import type { PaymentIntent } from './types';\n\
+         import { formatCurrency } from './format';\n\n\
+         export function renderTotal(intent: PaymentIntent): string {\n\
+         \x20 return intent.intentId;\n\
+         }\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("app/checkout.py"),
+        "from typing import Optional\n\
+         from app.models import InvoiceRecord\n\
+         from app.pricing import compute_discount\n\n\
+         def build_receipt(record: InvoiceRecord) -> Optional[int]:\n\
+         \x20   return compute_discount(record.total_cents, 500)\n",
+    )?;
+    fs::write(
+        repo.join("web/view.ts"),
+        "import type { PaymentIntent } from './types';\n\
+         import { formatCurrency } from './format';\n\n\
+         export function renderTotal(intent: PaymentIntent): string {\n\
+         \x20 return formatCurrency(1200, 'EUR');\n\
+         }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "call helpers"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(all(feature = "lang-py", feature = "lang-ts"))]
+#[test]
+fn extracts_callee_signatures_and_referenced_type_definitions_across_files() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-callees")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_callee_fixture_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-callees", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    let invoice_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "InvoiceRecord")
+        .ok_or("expected InvoiceRecord callee definition")?;
+    assert_eq!(invoice_def.path, "app/models.py");
+    assert_eq!(invoice_def.line, 3);
+    assert!(
+        invoice_def
+            .signature
+            .contains("customer_email: Optional[str] = None"),
+        "expected nullable field in signature, got: {}",
+        invoice_def.signature
+    );
+
+    let discount_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "compute_discount")
+        .ok_or("expected compute_discount callee definition")?;
+    assert_eq!(discount_def.path, "app/pricing.py");
+    assert!(discount_def.signature.contains("amount_cents: int"));
+    assert!(discount_def.signature.contains("rate_bps: int"));
+
+    let intent_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "PaymentIntent")
+        .ok_or("expected PaymentIntent callee definition")?;
+    assert_eq!(intent_def.path, "web/types.ts");
+    assert!(
+        intent_def
+            .signature
+            .contains("customerEmail: string | null")
+    );
+
+    let format_def = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "formatCurrency")
+        .ok_or("expected formatCurrency callee definition")?;
+    assert_eq!(format_def.path, "web/format.ts");
+    assert!(format_def.signature.contains("currency = 'USD'"));
+
+    assert!(
+        artifact
+            .callees
+            .iter()
+            .all(|c| c.symbol != "Optional" && c.symbol != "build_receipt")
+    );
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("### Referenced Callee & Type Definitions"));
+    assert!(md.contains("InvoiceRecord"));
+    assert!(md.contains("customer_email: Optional[str] = None"));
+    assert!(md.contains("compute_discount"));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn explicitly_imported_callee_beats_fifty_method_calls_for_grep_budget() -> TestResult {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new("plugin-code-graph-tier-budget")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src"))?;
+
+    fs::write(
+        repo.join("src/billing.ts"),
+        "export function zebraCharge(cents: number): number {\n  return cents;\n}\n",
+    )?;
+    let mut service_src = String::from("export class MethodNoiseService {\n");
+    for idx in 0..50_usize {
+        let _ = writeln!(service_src, "  public aaaMethod{idx:02}(): void {{}}");
+    }
+    service_src.push_str("}\n");
+    fs::write(repo.join("src/service.ts"), service_src)?;
+    fs::write(
+        repo.join("src/checkout.ts"),
+        "import { zebraCharge } from './billing';\n\
+         export function runCheckout(svc: any): number {\n\
+         \x20 return zebraCharge(0);\n\
+         }\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let mut checkout_head = String::from(
+        "import { zebraCharge } from './billing';\n\
+         export function runCheckout(svc: any): number {\n",
+    );
+    for idx in 0..50_usize {
+        let _ = writeln!(checkout_head, "  svc.aaaMethod{idx:02}();");
+    }
+    checkout_head.push_str("  return zebraCharge(500);\n}\n");
+    fs::write(repo.join("src/checkout.ts"), checkout_head)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "add 50 method calls and zebraCharge"],
+    )?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-tier-budget", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    let zebra = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "zebraCharge")
+        .ok_or("explicitly imported zebraCharge must win a slot in the 48-grep callee budget")?;
+    assert_eq!(zebra.path, "src/billing.ts");
+    assert!(zebra.signature.contains("zebraCharge(cents: number)"));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn bracketed_route_paths_extract_hunks_and_callees_cleanly() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-bracket-path")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("app/users/[id]"))?;
+    fs::create_dir_all(repo.join("lib"))?;
+
+    fs::write(
+        repo.join("lib/users.ts"),
+        "export function loadUserProfile(userId: string): string {\n  return `user:${userId}`;\n}\n",
+    )?;
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "import { loadUserProfile } from '../../../lib/users';\n\n\
+         export function handleGet(id: string): string {\n  return id;\n}\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "import { loadUserProfile } from '../../../lib/users';\n\n\
+         export function handleGet(id: string): string {\n  return loadUserProfile(id);\n}\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "call loadUserProfile in [id] route"],
+    )?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-bracket", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    assert!(
+        artifact
+            .files
+            .iter()
+            .any(|f| f.path == "app/users/[id]/route.ts")
+    );
+    let callee = artifact
+        .callees
+        .iter()
+        .find(|c| c.symbol == "loadUserProfile")
+        .ok_or("expected loadUserProfile callee from bracketed [id] route hunk")?;
+    assert_eq!(callee.path, "lib/users.ts");
+    assert!(callee.signature.contains("loadUserProfile(userId: string)"));
+    Ok(())
+}
+
+#[test]
+fn budget_cap_preserves_callers_and_callees() {
+    let artifact = CodeGraphArtifact {
+        languages_loaded: vec!["python".to_owned()],
+        files: (1..=30)
+            .map(|idx| FileSymbolSummary {
+                path: format!("app/module_{idx:02}.py"),
+                language: "python".to_owned(),
+                definitions: vec![SymbolDef {
+                    name: format!("handle_request_{idx:02}"),
+                    kind: "function".to_owned(),
+                    line: 10,
+                    signature: None,
+                }],
+                imports: vec![format!("app.models_{idx:02}")],
+                siblings: Vec::new(),
+            })
+            .collect(),
+        callers: (1..=20)
+            .map(|idx| CallerEdge {
+                symbol: "handle_request_01".to_owned(),
+                defined_in: "app/module_01.py".to_owned(),
+                caller_path: format!("app/router_{idx:02}.py"),
+                caller_line: idx * 3,
+                snippet: format!("handle_request_01(payload_{idx})"),
+            })
+            .collect(),
+        callees: (1..=20)
+            .map(|idx| CalleeDef {
+                symbol: format!("InvoiceRecord{idx:02}"),
+                path: format!("app/models_{idx:02}.py"),
+                line: 4,
+                signature: format!("class InvoiceRecord{idx:02}: email: Optional[str] = None"),
+            })
+            .collect(),
+    };
+
+    let full = artifact.render_markdown();
+    assert_eq!(
+        artifact.render_markdown_bounded(Some(full.len() + 32)),
+        full
+    );
+
+    let budget = 2_000;
+    let bounded = artifact.render_markdown_bounded(Some(budget));
+    assert!(bounded.len() <= budget);
+    assert!(bounded.contains("### Changed Symbols"));
+    assert!(bounded.contains("### 1-Hop Callers"));
+    assert!(bounded.contains("app/router_01.py"));
+    assert!(bounded.contains("### Referenced Callee & Type Definitions"));
+    assert!(bounded.contains("InvoiceRecord01"));
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn extracts_neighboring_method_signatures_in_changed_file_and_renders_them() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-signatures")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src"))?;
+    let base_src = "export class CalendarMailer {\n\
+        \x20 sendInvite(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }\n\
+        \x20 sendAddGuestsEmails(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }\n\
+        \x20 clearCache() {}\n\
+        \x20 dispatchDetailedNotification(evt: CalendarEvent, recipientEmail: string, locale: string, retryBudget: number): Promise<boolean> { return Promise.resolve(true); }\n\
+        }\n";
+    fs::write(repo.join("src/mailer.ts"), base_src)?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    let head_src = base_src.replace(
+        "sendInvite(evt: CalendarEvent): Promise<void> { return Promise.resolve(); }",
+        "sendInvite(evt: CalendarEvent, urgent = false): Promise<void> { return Promise.resolve(); }",
+    );
+    fs::write(repo.join("src/mailer.ts"), head_src)?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", "update sendInvite"])?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-sigs", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+    let mailer = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "src/mailer.ts")
+        .ok_or("missing src/mailer.ts")?;
+
+    let neighbor = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "sendAddGuestsEmails")
+        .ok_or("missing neighboring sendAddGuestsEmails definition")?;
+    assert_eq!(
+        neighbor.signature.as_deref(),
+        Some("sendAddGuestsEmails(evt: CalendarEvent): Promise<void>")
+    );
+
+    let bare = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "clearCache")
+        .ok_or("missing clearCache definition")?;
+    assert_eq!(bare.signature, None);
+
+    let cls = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "CalendarMailer")
+        .ok_or("missing CalendarMailer class")?;
+    assert_eq!(cls.signature, None);
+
+    let long_def = mailer
+        .definitions
+        .iter()
+        .find(|d| d.name == "dispatchDetailedNotification")
+        .ok_or("missing dispatchDetailedNotification definition")?;
+    let long_sig = long_def
+        .signature
+        .as_deref()
+        .ok_or("expected truncated signature for long method")?;
+    assert!(long_sig.chars().count() <= 96);
+    assert!(long_sig.ends_with("..."));
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("`sendAddGuestsEmails(evt: CalendarEvent): Promise<void>` (L3)"));
+    assert!(md.contains("`method clearCache` (L4)"));
+    Ok(())
+}
+
+#[cfg(all(feature = "lang-java", feature = "lang-ts"))]
+fn setup_siblings_fixture_repo(
+    repo: &Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    fs::create_dir_all(repo.join("src/auth/sub"))?;
+    fs::create_dir_all(repo.join("app/users/[id]"))?;
+    fs::create_dir_all(repo.join("app/users/i"))?;
+
+    for cls in [
+        "ClientPermissions",
+        "GroupPermissions",
+        "RolePermissions",
+        "UserPermissions",
+        "RealmPermissions",
+        "TokenPermissions",
+        "ZebraPermissions",
+    ] {
+        fs::write(
+            repo.join(format!("src/auth/{cls}.java")),
+            format!("public class {cls} {{}}\n"),
+        )?;
+    }
+    for (rel, body) in [
+        (
+            "src/auth/test_permissions.java",
+            "public class TestPermissions {}\n",
+        ),
+        ("src/auth/helper.ts", "export const x = 1;\n"),
+        ("src/auth/README.md", "# Auth\n"),
+        ("src/auth/sub/Nested.java", "public class Nested {}\n"),
+        (
+            "app/users/[id]/schema.ts",
+            "export interface UserParams { id: string }\n",
+        ),
+        (
+            "app/users/i/unrelated.ts",
+            "export const unrelated = true;\n",
+        ),
+    ] {
+        fs::write(repo.join(rel), body)?;
+    }
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = git_rev_parse(repo, "HEAD")?;
+
+    fs::write(
+        repo.join("src/auth/ClientPermissionsV2.java"),
+        "public class ClientPermissionsV2 {\n    public boolean canManage(String clientId) { return true; }\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/auth/GroupPermissions.java"),
+        "public class GroupPermissions {\n    public boolean canView(String groupId) { return true; }\n}\n",
+    )?;
+    fs::write(
+        repo.join("app/users/[id]/route.ts"),
+        "export function handleUser(id: string): string { return id; }\n",
+    )?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(
+        repo,
+        &["commit", "-q", "-m", "add ClientPermissionsV2 and route"],
+    )?;
+    let head_sha = git_rev_parse(repo, "HEAD")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(all(feature = "lang-java", feature = "lang-ts"))]
+#[test]
+fn collects_same_directory_sibling_files_including_bracketed_dirs_and_renders_them() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-siblings")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_siblings_fixture_repo(repo)?;
+
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-siblings", repo, &base_sha, &head_sha)?,
+        &policy,
+    )?;
+
+    let (artifact, _) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+
+    let v2 = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "src/auth/ClientPermissionsV2.java")
+        .ok_or("missing src/auth/ClientPermissionsV2.java")?;
+    assert_eq!(
+        v2.siblings,
+        vec![
+            "ClientPermissions.java",
+            "RealmPermissions.java",
+            "RolePermissions.java",
+            "TokenPermissions.java",
+            "UserPermissions.java",
+            "ZebraPermissions.java",
+        ]
+    );
+    assert!(!v2.siblings.iter().any(|s| s == "GroupPermissions.java"));
+    assert!(!v2.siblings.iter().any(|s| s == "README.md"));
+    assert!(!v2.siblings.iter().any(|s| s == "Nested.java"));
+
+    let route = artifact
+        .files
+        .iter()
+        .find(|f| f.path == "app/users/[id]/route.ts")
+        .ok_or("missing app/users/[id]/route.ts")?;
+    assert_eq!(route.siblings, vec!["schema.ts"]);
+
+    let md = artifact.render_markdown();
+    assert!(md.contains("  - Siblings: ClientPermissions.java, RealmPermissions.java"));
+    assert!(md.contains("  - Siblings: schema.ts"));
     Ok(())
 }

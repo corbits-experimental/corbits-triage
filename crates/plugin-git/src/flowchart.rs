@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use triage_git::artifacts::{ChangedFileEntry, ChangedFilesArtifact, FlowchartArtifact};
 
-fn path_area(path: &str) -> String {
+pub(crate) fn path_area(path: &str) -> String {
     let mut parts = path.split('/').filter(|p| !p.is_empty());
     let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
         return "root".to_owned();

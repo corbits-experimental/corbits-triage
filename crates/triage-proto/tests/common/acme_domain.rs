@@ -309,6 +309,7 @@ impl Analyzer<AcmeDomain> for BlastRadiusAnalyzer {
             findings,
             ruled_out: Vec::new(),
             notes: vec!["evaluated LadybugGraph fanout weights".to_owned()],
+            skipped: false,
         })
     }
 }
@@ -362,6 +363,7 @@ impl BriefSynthesizer<AcmeDomain> for AcmeBriefSynthesizer {
             findings: brief_findings,
             open_questions: Vec::new(),
             renderable_keys: ctx.view(ContextScope::Full).list_renderable_keys(),
+            failed_analyzers: input.failed_analyzers.clone(),
         })
     }
 }

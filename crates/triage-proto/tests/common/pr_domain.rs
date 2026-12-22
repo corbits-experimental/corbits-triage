@@ -629,6 +629,7 @@ impl Analyzer<PrDomain> for PureStaticAnalyzer {
             findings,
             ruled_out: Vec::new(),
             notes: vec!["deterministic scan over Lean DiffHunksPayload".to_owned()],
+            skipped: false,
         })
     }
 }
@@ -761,6 +762,7 @@ impl Analyzer<PrDomain> for SimulatedAgenticAnalyzer {
                 full.payload.files.len(),
                 tickets.payload.tickets.len(),
             )],
+            skipped: false,
         })
     }
 }
@@ -835,6 +837,7 @@ impl BriefSynthesizer<PrDomain> for PrBriefSynthesizer {
             findings: brief_findings,
             open_questions: Vec::new(),
             renderable_keys,
+            failed_analyzers: input.failed_analyzers.clone(),
         })
     }
 }

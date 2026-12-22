@@ -132,6 +132,24 @@ impl PrSeverity {
             Self::Critical => "critical",
         }
     }
+
+    /// Reports whether a finding at `mode`, this severity, and `kind` requires author action
+    /// (`PrOutcome::AuthorFix`) rather than remaining a non-gating advisory comment.
+    #[must_use]
+    pub const fn requires_author_fix(self, mode: RuleMode, kind: PrSignalKind) -> bool {
+        match mode {
+            RuleMode::Block => true,
+            RuleMode::Comment => match kind {
+                PrSignalKind::ChurnBloat => {
+                    matches!(self, Self::Medium | Self::High | Self::Critical)
+                }
+                PrSignalKind::Defect | PrSignalKind::IntentDrift | PrSignalKind::ProductRisk => {
+                    !matches!(self, Self::Info)
+                }
+            },
+            RuleMode::Shadow | RuleMode::Disabled => false,
+        }
+    }
 }
 
 /// Suggested code replacement attached to a finding.
@@ -141,9 +159,48 @@ pub struct CodeFix {
     pub replacement: String,
 }
 
+/// Priority-ordered signal classification attached to pull-request review findings.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrSignalKind {
+    #[default]
+    Defect,
+    IntentDrift,
+    ProductRisk,
+    ChurnBloat,
+}
+
+impl PrSignalKind {
+    /// Returns the canonical `snake_case` wire label for this signal kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Defect => "defect",
+            Self::IntentDrift => "intent_drift",
+            Self::ProductRisk => "product_risk",
+            Self::ChurnBloat => "churn_bloat",
+        }
+    }
+
+    /// Returns the human-readable report section heading for this signal kind.
+    #[must_use]
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Defect => "Verified Defects",
+            Self::IntentDrift => "Intent & Drift",
+            Self::ProductRisk => "Product & Migration Risk",
+            Self::ChurnBloat => "Churn & Bloat Flags",
+        }
+    }
+}
+
 /// Domain extension payload carried by each [`triage_proto::domain::Finding`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrFindingExt {
+    #[serde(default)]
+    pub kind: PrSignalKind,
     pub severity: PrSeverity,
     pub evidence: String,
     pub fixes: Vec<CodeFix>,
@@ -155,6 +212,32 @@ pub enum PrOutcome {
     Pass,
     AuthorFix,
     RouteToPerson { owner: String, reason: String },
+}
+
+impl PrOutcome {
+    /// Builds the fail-safe human handoff outcome when one or more analyzer lenses failed.
+    #[must_use]
+    pub fn partial_review_handoff(failed_ids: &[&str]) -> Self {
+        Self::RouteToPerson {
+            owner: "Code Reviewer".to_owned(),
+            reason: format!(
+                "Partial review only: analyzer lens(es) failed ({}).",
+                failed_ids.join(", ")
+            ),
+        }
+    }
+
+    /// Computes the deterministic default outcome from actionable findings and failed analyzers.
+    #[must_use]
+    pub fn default_for_run(has_actionable: bool, failed_ids: &[&str]) -> Self {
+        if has_actionable {
+            Self::AuthorFix
+        } else if failed_ids.is_empty() {
+            Self::Pass
+        } else {
+            Self::partial_review_handoff(failed_ids)
+        }
+    }
 }
 
 /// Conclusion status reported on a CI check run.
@@ -211,6 +294,13 @@ pub enum PrDeliveryMode {
     Both,
 }
 
+/// Aggregated author-action and blocking flags computed across pull-request findings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrVerdictFlags {
+    pub has_actionable: bool,
+    pub blocking: bool,
+}
+
 /// Controls when findings escalate a review brief to blocking status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrBlockingPolicy {
@@ -231,6 +321,22 @@ impl PrBlockingPolicy {
                         && matches!(severity, PrSeverity::Critical))
             }
         }
+    }
+
+    /// Computes `(has_actionable, blocking)` flags across `(effective_mode, severity, kind)` triples.
+    #[must_use]
+    pub fn summarize_verdict<I>(self, findings: I) -> PrVerdictFlags
+    where
+        I: IntoIterator<Item = (RuleMode, PrSeverity, PrSignalKind)>,
+    {
+        let mut flags = PrVerdictFlags::default();
+        for (mode, severity, kind) in findings {
+            flags.has_actionable |= severity.requires_author_fix(mode, kind);
+            if matches!(mode, RuleMode::Comment | RuleMode::Block) {
+                flags.blocking |= self.is_blocking(mode, severity);
+            }
+        }
+        flags
     }
 }
 
@@ -317,4 +423,54 @@ pub enum PrWorkflowRequest {
         trigger_id: String,
         tick_unix_secs: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_defect_drift_risk_and_medium_plus_churn_require_author_fix() {
+        for kind in [
+            PrSignalKind::Defect,
+            PrSignalKind::IntentDrift,
+            PrSignalKind::ProductRisk,
+        ] {
+            assert!(PrSeverity::Low.requires_author_fix(RuleMode::Comment, kind));
+            assert!(!PrSeverity::Info.requires_author_fix(RuleMode::Comment, kind));
+            assert!(PrSeverity::Info.requires_author_fix(RuleMode::Block, kind));
+        }
+        for sev in [PrSeverity::Info, PrSeverity::Low] {
+            assert!(!sev.requires_author_fix(RuleMode::Comment, PrSignalKind::ChurnBloat));
+            assert!(sev.requires_author_fix(RuleMode::Block, PrSignalKind::ChurnBloat));
+        }
+        for sev in [PrSeverity::Medium, PrSeverity::High, PrSeverity::Critical] {
+            assert!(sev.requires_author_fix(RuleMode::Comment, PrSignalKind::ChurnBloat));
+            assert!(sev.requires_author_fix(RuleMode::Block, PrSignalKind::ChurnBloat));
+        }
+
+        let low_defect = PrBlockingPolicy::EscalateCritical.summarize_verdict([(
+            RuleMode::Comment,
+            PrSeverity::Low,
+            PrSignalKind::Defect,
+        )]);
+        assert!(low_defect.has_actionable);
+        assert!(!low_defect.blocking);
+
+        let low_churn = PrBlockingPolicy::BlockRulesOnly.summarize_verdict([(
+            RuleMode::Comment,
+            PrSeverity::Low,
+            PrSignalKind::ChurnBloat,
+        )]);
+        assert!(!low_churn.has_actionable);
+        assert!(!low_churn.blocking);
+
+        let medium_churn = PrBlockingPolicy::BlockRulesOnly.summarize_verdict([(
+            RuleMode::Comment,
+            PrSeverity::Medium,
+            PrSignalKind::ChurnBloat,
+        )]);
+        assert!(medium_churn.has_actionable);
+        assert!(!medium_churn.blocking);
+    }
 }

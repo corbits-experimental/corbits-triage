@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plugin_review_pack::response::{
-    StructuredAnalyzerResponse, StructuredFinding, encode_analyzer_response,
+    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, encode_analyzer_response,
 };
 use serde_json::json;
 use triage_cli::{
@@ -17,7 +17,7 @@ use triage_cli::{
 };
 use triage_git::diff::{DiffLineKind, ParsedDiff};
 use triage_git::domain::{
-    CodeAnchor, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
+    CodeAnchor, CodeFix, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
 };
 use triage_git::git::git_diff_parsed;
 use triage_llm::ReasoningEffort;
@@ -62,17 +62,25 @@ impl ScriptedTestClient {
         );
         let logic_payload = StructuredAnalyzerResponse {
             findings: vec![StructuredFinding {
+                kind: None,
                 rule: "test-edge-case".to_owned(),
                 title: "Verify boundary handling on modified path".to_owned(),
                 summary: "Test logic analyzer flagged the changed hunk for verification."
                     .to_owned(),
                 severity: PrSeverity::Medium,
                 confidence_bps: 8_500,
-                anchor,
+                anchor: anchor.clone(),
                 evidence,
-                fixes: Vec::new(),
+                fixes: vec![CodeFix {
+                    description: "Return default 30 seconds instead of 0.".to_owned(),
+                    replacement: "return 30;".to_owned(),
+                }],
             }],
-            ruled_out: Vec::new(),
+            ruled_out: vec![StructuredRuledOut {
+                rule: "checked-non-empty".to_owned(),
+                anchor,
+                reason: "Non-empty inputs parse with a bounded default.".to_owned(),
+            }],
             notes: vec!["test logic pass".to_owned()],
         };
         Self {
@@ -88,7 +96,7 @@ impl LlmClient for ScriptedTestClient {
         let system = request.messages.first().map_or("", |m| m.content.as_str());
         let user = request.messages.get(1).map_or("", |m| m.content.as_str());
 
-        if system.starts_with("You are the Triage Skeptic Verifier.") {
+        if user.contains("### Skeptic Verifier Task") {
             let verdicts: Vec<_> = user
                 .lines()
                 .filter_map(|line| line.strip_prefix("- id: "))
@@ -324,6 +332,11 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
             .contains("triage.review.logic/test-edge-case")
     );
     assert!(output.rendered.contains("src/config.rs"));
+    assert!(
+        output
+            .rendered
+            .contains("- Verification: verified (1 kept, 0 dismissed)")
+    );
     assert!(output.rendered.contains("Wall-clock duration:"));
     assert!(output.rendered.contains("Executed commands: 0"));
     assert_eq!(output.executed_commands, 0);
@@ -398,7 +411,8 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     let v: Value = serde_json::from_str(rendered)?;
     for (ptr, expected) in [
         ("/outcome", "AuthorFix"),
-        ("/verification_status", "verified"),
+        ("/verification/status", "verified"),
+        ("/findings/0/kind", "defect"),
         ("/findings/0/rule", "triage.review.logic/test-edge-case"),
         ("/findings/0/plugin", "triage.review.logic"),
         ("/findings/0/severity", "medium"),
@@ -411,13 +425,64 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
             "Test logic analyzer flagged the changed hunk for verification.",
         ),
         ("/findings/0/path", "src/config.rs"),
+        (
+            "/findings/0/fixes/0/description",
+            "Return default 30 seconds instead of 0.",
+        ),
+        ("/findings/0/fixes/0/replacement", "return 30;"),
+        ("/ruled_out/0/plugin", "triage.review.logic"),
+        ("/ruled_out/0/rule", "triage.review.logic/checked-non-empty"),
+        ("/ruled_out/0/path", "src/config.rs"),
+        (
+            "/ruled_out/0/reason",
+            "Non-empty inputs parse with a bounded default.",
+        ),
     ] {
         assert_eq!(v.pointer(ptr).and_then(Value::as_str), Some(expected));
     }
     assert_eq!(v.pointer("/blocking").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        v.pointer("/verification/kept").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        v.pointer("/verification/dismissed").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        v.pointer("/verification/raw_count").and_then(Value::as_u64),
+        Some(1)
+    );
     assert!(
-        v.pointer("/verification_reason")
+        v.pointer("/verification/reason")
             .is_some_and(Value::is_null)
+    );
+    assert_eq!(
+        v.pointer("/findings/0/confidence_bps")
+            .and_then(Value::as_u64),
+        Some(8_500)
+    );
+    assert_json_telemetry_fields(&v);
+    Ok(())
+}
+
+fn assert_json_telemetry_fields(v: &serde_json::Value) {
+    use serde_json::Value;
+
+    assert_eq!(
+        v.pointer("/per_analyzer")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(7)
+    );
+    assert!(
+        v.pointer("/per_analyzer")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|entry| {
+                entry.get("plugin").and_then(Value::as_str) == Some("triage.review.logic")
+                    && entry.get("findings_count").and_then(Value::as_u64) == Some(1)
+                    && entry.get("ruled_out_count").and_then(Value::as_u64) == Some(1)
+            }))
     );
     assert!(v.pointer("/route_to_person").is_some_and(Value::is_null));
     assert_eq!(
@@ -429,6 +494,16 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     assert_eq!(
         v.pointer("/findings_count").and_then(Value::as_u64),
         Some(1)
+    );
+    assert_eq!(
+        v.pointer("/findings_by_kind/defect")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        v.pointer("/findings_by_kind/intent_drift")
+            .and_then(Value::as_u64),
+        Some(0)
     );
     assert_eq!(
         v.pointer("/metrics/executed_commands")
@@ -478,7 +553,6 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     ] {
         assert!(v.pointer(ptr).and_then(Value::as_u64).is_some());
     }
-    Ok(())
 }
 
 #[test]
@@ -486,6 +560,15 @@ fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
     let defaults = ReviewConfig::default();
     assert!(defaults.gather_packs.dep_delta);
     assert!(defaults.gather_packs.code_graph);
+    assert_eq!(defaults.blocking_policy, PrBlockingPolicy::EscalateCritical);
+
+    let CliCommand::Review(default_parsed) = parse_args(["review"])? else {
+        return Err("expected CliCommand::Review".into());
+    };
+    assert_eq!(
+        default_parsed.blocking_policy,
+        PrBlockingPolicy::EscalateCritical
+    );
 
     let parsed = parse_args([
         "review",
@@ -521,5 +604,77 @@ fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
     assert!(parse_args(["review", "--bogus-flag"]).is_err());
     assert!(parse_args(["review", "--reasoning-effort", "ultra"]).is_err());
 
+    Ok(())
+}
+
+#[test]
+fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
+    let (anchor, evidence) = first_added_anchor(&diff).map_or_else(
+        || (None, "diff change detected".to_owned()),
+        |(a, line)| (Some(a), line.trim().to_owned()),
+    );
+    let critical_payload = StructuredAnalyzerResponse {
+        findings: vec![StructuredFinding {
+            kind: None,
+            rule: "critical-auth-bypass".to_owned(),
+            title: "Critical auth bypass".to_owned(),
+            summary: "Verified critical defect.".to_owned(),
+            severity: PrSeverity::Critical,
+            confidence_bps: 9_500,
+            anchor,
+            evidence,
+            fixes: Vec::new(),
+        }],
+        ruled_out: Vec::new(),
+        notes: Vec::new(),
+    };
+    let make_client = || -> Arc<dyn LlmClient> {
+        Arc::new(ScriptedTestClient {
+            logic_content: encode_analyzer_response(&critical_payload),
+            empty_content: encode_analyzer_response(&StructuredAnalyzerResponse::default()),
+        })
+    };
+
+    let default_cfg = ReviewConfig {
+        repo_root: repo.path().to_path_buf(),
+        base_ref: "HEAD~1".to_owned(),
+        head_ref: "HEAD".to_owned(),
+        ..ReviewConfig::default()
+    };
+    let default_out = run_review_with_clients(
+        &default_cfg,
+        make_client(),
+        Arc::new(MockIsolation::new(Vec::new())),
+        TEST_MODEL_NAME,
+    )?;
+    assert!(
+        default_out
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| b.blocking),
+        "default blocking_policy (EscalateCritical) must block on Critical findings"
+    );
+
+    let advisory_cfg = ReviewConfig {
+        blocking_policy: PrBlockingPolicy::AdvisoryOnly,
+        ..default_cfg
+    };
+    let advisory_out = run_review_with_clients(
+        &advisory_cfg,
+        make_client(),
+        Arc::new(MockIsolation::new(Vec::new())),
+        TEST_MODEL_NAME,
+    )?;
+    assert!(
+        !advisory_out
+            .report
+            .brief
+            .as_ref()
+            .is_some_and(|b| b.blocking),
+        "--advisory-only must keep blocking=false even on Critical findings"
+    );
     Ok(())
 }

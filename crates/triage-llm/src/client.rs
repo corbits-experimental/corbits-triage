@@ -9,11 +9,13 @@ use std::fs;
 use std::io::{self, BufRead as _, Read as _};
 #[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(feature = "native")]
 use std::thread;
 #[cfg(feature = "native")]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "native")]
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem};
@@ -45,9 +47,16 @@ const MAX_EMPTY_SSE_RETRIES: u32 = 1;
 #[cfg(feature = "native")]
 const MAX_ERROR_PREVIEW_BYTES: usize = 16 * 1024;
 #[cfg(feature = "native")]
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+#[cfg(feature = "native")]
+const MAX_RETRY_JITTER_MS: u64 = 250;
+#[cfg(feature = "native")]
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TEMPERATURE_MILLI: u16 = 2_000;
 pub(crate) const SHELL_TOOL_NAME: &str = "shell";
+
+#[cfg(feature = "native")]
+static RETRY_JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Participant role for a single [`ChatMessage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -320,6 +329,31 @@ impl LlmClient for MockLlmClient {
     }
 }
 
+#[cfg(feature = "native")]
+struct AttemptError {
+    error: LlmError,
+    retry_cap: Option<u32>,
+    retry_after: Option<Duration>,
+}
+
+#[cfg(feature = "native")]
+impl AttemptError {
+    const fn fatal(error: LlmError) -> Self {
+        Self {
+            error,
+            retry_cap: Some(0),
+            retry_after: None,
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+enum SseReadOutcome {
+    Completed(SseStreamDecoder),
+    DecoderError(LlmError),
+    DeadlineExceeded { reasoning_only: bool },
+}
+
 /// Live synchronous OpenAI-compatible `/v1/chat/completions` client backed by `ureq`.
 #[cfg(feature = "native")]
 pub struct OpenAiCompatClient {
@@ -465,6 +499,15 @@ impl OpenAiCompatClient {
             .map_err(|err| self.classify_transport_error(&err))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
+            let retry_after = matches!(status, 429 | 503)
+                .then(|| {
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_retry_after_header)
+                })
+                .flatten();
             // Expected: if an error body disconnects mid-read, preserve the HTTP status code.
             let error_bytes =
                 read_capped(response.into_body().into_reader(), MAX_ERROR_PREVIEW_BYTES)
@@ -479,10 +522,11 @@ impl OpenAiCompatClient {
                 status_code: Some(status),
                 body: body_text,
             };
-            return Err(AttemptError(
-                err,
-                (!is_retryable_http_status(status)).then_some(0),
-            ));
+            return Err(AttemptError {
+                error: err,
+                retry_cap: (!is_retryable_http_status(status)).then_some(0),
+                retry_after,
+            });
         }
 
         let reader = response.into_body().into_reader();
@@ -525,16 +569,17 @@ impl OpenAiCompatClient {
                         EMPTY_SSE_STREAM_ERROR,
                     )))
                 } else {
-                    Err(AttemptError(
-                        LlmError::Transport {
+                    Err(AttemptError {
+                        error: LlmError::Transport {
                             context: format!("POST {}", self.endpoint_url),
                             detail: format!(
                                 "streaming response exceeded {}s wall-clock deadline",
                                 self.timeout_secs
                             ),
                         },
-                        None,
-                    ))
+                        retry_cap: None,
+                        retry_after: None,
+                    })
                 }
             }
             Err((io_err, reasoning_only)) => {
@@ -555,7 +600,11 @@ impl OpenAiCompatClient {
             context: format!("POST {}", self.endpoint_url),
             detail: err.to_string(),
         };
-        AttemptError(llm_err, (!is_retryable_transport_error(err)).then_some(0))
+        AttemptError {
+            error: llm_err,
+            retry_cap: (!is_retryable_transport_error(err)).then_some(0),
+            retry_after: None,
+        }
     }
 }
 
@@ -595,23 +644,17 @@ fn build_agent(
 }
 
 #[cfg(feature = "native")]
-struct AttemptError(LlmError, Option<u32>);
-
-#[cfg(feature = "native")]
-impl AttemptError {
-    const fn fatal(error: LlmError) -> Self {
-        Self(error, Some(0))
-    }
-}
-
-#[cfg(feature = "native")]
 fn classify_sse_decode_error(err: LlmError) -> AttemptError {
     let limit = if is_empty_sse_stream_error(&err) {
         MAX_EMPTY_SSE_RETRIES
     } else {
         0
     };
-    AttemptError(err, Some(limit))
+    AttemptError {
+        error: err,
+        retry_cap: Some(limit),
+        retry_after: None,
+    }
 }
 
 #[cfg(feature = "native")]
@@ -633,14 +676,18 @@ where
     loop {
         match attempt_fn() {
             Ok(resp) => return Ok(resp),
-            Err(AttemptError(err, cap)) => {
-                let effective = cap.map_or(max_retries, |limit| max_retries.min(limit));
+            Err(AttemptError {
+                error,
+                retry_cap,
+                retry_after,
+            }) => {
+                let effective = retry_cap.map_or(max_retries, |limit| max_retries.min(limit));
                 if attempt < effective {
-                    sleep_fn(retry_backoff_duration(attempt));
+                    sleep_fn(retry_delay_with_jitter(attempt, retry_after));
                     attempt = attempt.saturating_add(1);
                     continue;
                 }
-                return Err(err);
+                return Err(error);
             }
         }
     }
@@ -672,6 +719,33 @@ fn is_retryable_transport_error(err: &ureq::Error) -> bool {
 #[cfg(feature = "native")]
 const fn retry_backoff_duration(retry_attempt: u32) -> Duration {
     Duration::from_secs(if retry_attempt == 0 { 1 } else { 3 })
+}
+
+#[cfg(feature = "native")]
+fn parse_retry_after_header(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+#[cfg(feature = "native")]
+fn retry_jitter_duration() -> Duration {
+    let seq = RETRY_JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u64, |d| u64::from(d.subsec_nanos()));
+    let mixed = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Duration::from_millis(mixed % MAX_RETRY_JITTER_MS)
+}
+
+#[cfg(feature = "native")]
+fn retry_delay_with_jitter(retry_attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let cap = Duration::from_secs(MAX_RETRY_AFTER_SECS);
+    let base = retry_after.map_or_else(|| retry_backoff_duration(retry_attempt), |d| d.min(cap));
+    base.saturating_add(retry_jitter_duration()).min(cap)
 }
 
 #[cfg(feature = "native")]
@@ -827,13 +901,6 @@ fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, LlmError> {
         )));
     }
     Ok(certs)
-}
-
-#[cfg(feature = "native")]
-enum SseReadOutcome {
-    Completed(SseStreamDecoder),
-    DecoderError(LlmError),
-    DeadlineExceeded { reasoning_only: bool },
 }
 
 #[cfg(feature = "native")]
@@ -1373,7 +1440,13 @@ data: [DONE]
             |delay| sleeps.push(delay),
         )?;
         assert_eq!(attempts, 2);
-        assert_eq!(sleeps, vec![Duration::from_secs(1)]);
+        assert_eq!(sleeps.len(), 1);
+        let first_sleep = sleeps.first().copied().ok_or("missing sleep duration")?;
+        assert!(
+            first_sleep >= Duration::from_secs(1)
+                && first_sleep < Duration::from_millis(1_000 + MAX_RETRY_JITTER_MS),
+            "unexpected jittered backoff: {first_sleep:?}"
+        );
         assert_eq!(recovered.content, "{\"findings\":[]}");
         assert_eq!(recovered.usage.cached_input_tokens, 400);
 
@@ -1421,6 +1494,54 @@ data: [DONE]
         );
         assert_eq!(fatal_attempts, 1);
         assert!(matches!(fatal, Err(LlmError::JsonParse { .. })));
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn retry_after_header_is_bounded_and_jittered() -> TestResult {
+        assert_eq!(parse_retry_after_header("5"), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after_header("120"),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+        assert_eq!(parse_retry_after_header("invalid"), None);
+
+        let mut ra_attempts: u32 = 0;
+        let mut ra_sleeps = Vec::new();
+        let _ = retry_with_backoff(
+            2,
+            || {
+                ra_attempts = ra_attempts.saturating_add(1);
+                if ra_attempts == 1 {
+                    Err(AttemptError {
+                        error: LlmError::ApiError {
+                            status_code: Some(429),
+                            body: "rate limited".to_owned(),
+                        },
+                        retry_cap: None,
+                        retry_after: parse_retry_after_header("7"),
+                    })
+                } else {
+                    Ok(ChatResponse {
+                        content: "{\"ok\":true}".to_owned(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            },
+            |delay| ra_sleeps.push(delay),
+        )?;
+        assert_eq!(ra_sleeps.len(), 1);
+        let ra_delay = ra_sleeps
+            .first()
+            .copied()
+            .ok_or("missing retry-after sleep")?;
+        assert!(
+            ra_delay >= Duration::from_secs(7)
+                && ra_delay < Duration::from_millis(7_000 + MAX_RETRY_JITTER_MS),
+            "unexpected Retry-After delay: {ra_delay:?}"
+        );
         Ok(())
     }
 
