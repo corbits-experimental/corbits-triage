@@ -26,7 +26,7 @@ use triage_proto::stages::{GatherPlugin, RunMeta};
 use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v8";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v9";
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
 const DEFAULT_DIFF_CONTEXT_LINES: u32 = 3;
 /// Default upper bound on inline-parsed unified `git diff` bytes (64 MiB) when `max_diff_bytes` is `None`.
@@ -333,19 +333,64 @@ fn entry_churn(entry: &ChangedFileEntry) -> u64 {
     u64::from(entry.additions).saturating_add(u64::from(entry.deletions))
 }
 
+/// Collects lineage facts git failed to report.
+#[derive(Default)]
+struct Unresolved(Vec<String>);
+
+impl Unresolved {
+    fn record(&mut self, fact: &str, err: &GitError) {
+        self.0.push(format!("{fact}: {err}"));
+    }
+
+    fn ok<T>(&mut self, fact: &str, result: Result<T, GitError>) -> Option<T> {
+        result.map_err(|err| self.record(fact, &err)).ok()
+    }
+}
+
 fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageArtifact {
-    let Ok(merge_base_sha) = git_merge_base(repo_root, base_ref, head_ref) else {
-        return LineageArtifact {
-            base_ref: base_ref.to_owned(),
-            head_ref: head_ref.to_owned(),
-            ..LineageArtifact::default()
-        };
+    let mut unresolved = Unresolved::default();
+    let merge_base_sha = match git_merge_base(repo_root, base_ref, head_ref) {
+        Ok(sha) => sha,
+        Err(err) => {
+            // Exit code 1 is git's answer that the histories are unrelated, not a failure.
+            if !matches!(
+                err,
+                GitError::CommandFailed {
+                    exit_code: Some(1),
+                    ..
+                }
+            ) {
+                unresolved.record("merge base", &err);
+            }
+            return LineageArtifact {
+                base_ref: base_ref.to_owned(),
+                head_ref: head_ref.to_owned(),
+                unresolved: unresolved.0,
+                ..LineageArtifact::default()
+            };
+        }
     };
-    let head_sha = git_rev_parse(repo_root, head_ref).unwrap_or_default();
-    let behind_base_count = git_rev_list_count(repo_root, &merge_base_sha, base_ref).unwrap_or(0);
-    let own_commits = list_lineage_commits(repo_root, &merge_base_sha, head_ref);
-    let own_commit_count =
-        git_rev_list_count(repo_root, &merge_base_sha, head_ref).unwrap_or(own_commits.len());
+    let head_sha = unresolved
+        .ok("head commit", git_rev_parse(repo_root, head_ref))
+        .unwrap_or_default();
+    let behind_base_count = unresolved
+        .ok(
+            "commits landed on the base since the split",
+            git_rev_list_count(repo_root, &merge_base_sha, base_ref),
+        )
+        .unwrap_or(0);
+    let own_commits = unresolved
+        .ok(
+            "this PR's own commits",
+            list_lineage_commits(repo_root, &merge_base_sha, head_ref),
+        )
+        .unwrap_or_default();
+    let own_commit_count = unresolved
+        .ok(
+            "this PR's commit count",
+            git_rev_list_count(repo_root, &merge_base_sha, head_ref),
+        )
+        .unwrap_or(own_commits.len());
 
     let mut artifact = LineageArtifact {
         default_branch: None,
@@ -362,6 +407,7 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
         stack_commits: Vec::new(),
         stack_changed_file_count: 0,
         stack_changed_files: Vec::new(),
+        unresolved: Vec::new(),
     };
 
     if let Some((default_name, default_ref)) = git_detect_default_branch(repo_root) {
@@ -372,28 +418,46 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
                 !is_default_branch_ref(&base_full_ref, &default_name, default_full_ref.as_deref())
             });
         let stack_count = if is_named_non_default_branch {
-            git_rev_list_count(repo_root, &default_ref, &merge_base_sha).unwrap_or(0)
+            unresolved
+                .ok(
+                    "whether this PR is stacked on another",
+                    git_rev_list_count(repo_root, &default_ref, &merge_base_sha),
+                )
+                .unwrap_or(0)
         } else {
             0
         };
         if stack_count > 0
-            && let Ok(stack_mb) = git_merge_base(repo_root, &default_ref, &merge_base_sha)
-        {
-            let all_files = git_diff_range_name_only(
-                repo_root,
-                &stack_mb,
-                &merge_base_sha,
-                DEFAULT_MAX_OUTPUT_BYTES,
+            && let Some(stack_mb) = unresolved.ok(
+                "where the stack left the default branch",
+                git_merge_base(repo_root, &default_ref, &merge_base_sha),
             )
-            .unwrap_or_default();
+        {
+            let all_files = unresolved
+                .ok(
+                    "foundation files",
+                    git_diff_range_name_only(
+                        repo_root,
+                        &stack_mb,
+                        &merge_base_sha,
+                        DEFAULT_MAX_OUTPUT_BYTES,
+                    ),
+                )
+                .unwrap_or_default();
             artifact.is_stacked = true;
-            artifact.stack_commits = list_lineage_commits(repo_root, &stack_mb, &merge_base_sha);
+            artifact.stack_commits = unresolved
+                .ok(
+                    "foundation commits",
+                    list_lineage_commits(repo_root, &stack_mb, &merge_base_sha),
+                )
+                .unwrap_or_default();
             artifact.stack_merge_base_sha = Some(stack_mb);
             artifact.stack_commit_count = stack_count;
             artifact.stack_changed_file_count = all_files.len();
             artifact.stack_changed_files = all_files.into_iter().take(MAX_STACK_FILES).collect();
         }
     }
+    artifact.unresolved = unresolved.0;
     artifact
 }
 
@@ -417,18 +481,33 @@ fn is_default_branch_ref(
         .is_some_and(|(remote, branch)| !remote.is_empty() && branch == default_name)
 }
 
-fn list_lineage_commits(repo_root: &Path, from_ref: &str, to_ref: &str) -> Vec<LineageCommit> {
-    git_log_oneline(repo_root, from_ref, to_ref, MAX_LINEAGE_COMMITS)
-        .unwrap_or_default()
+fn list_lineage_commits(
+    repo_root: &Path,
+    from_ref: &str,
+    to_ref: &str,
+) -> Result<Vec<LineageCommit>, GitError> {
+    let commits = git_log_oneline(repo_root, from_ref, to_ref, MAX_LINEAGE_COMMITS)?;
+    Ok(commits
         .into_iter()
         .map(|(short_sha, subject)| LineageCommit { short_sha, subject })
-        .collect()
+        .collect())
 }
 
 fn render_lineage_section(lineage: &LineageArtifact) -> Option<ContextSection> {
-    if lineage.merge_base_sha.is_empty() {
-        return None;
+    let mut out = String::new();
+    if !lineage.merge_base_sha.is_empty() {
+        write_lineage(&mut out, lineage);
     }
+    if !lineage.unresolved.is_empty() {
+        out.push_str("\nGit could not report these facts, so do not assume them:\n");
+        for item in &lineage.unresolved {
+            let _ = writeln!(out, "- {}", sanitize_line(item));
+        }
+    }
+    (!out.is_empty()).then(|| ContextSection::new(LINEAGE_SECTION_TITLE, out))
+}
+
+fn write_lineage(out: &mut String, lineage: &LineageArtifact) {
     let mb = lineage
         .merge_base_sha
         .get(..7)
@@ -438,7 +517,6 @@ fn render_lineage_section(lineage: &LineageArtifact) -> Option<ContextSection> {
     } else {
         lineage.head_sha.get(..7).unwrap_or(&lineage.head_sha)
     };
-    let mut out = String::new();
     let _ = write!(
         out,
         "Judge this PR only on `{mb}..{head}` ({} {}).",
@@ -463,7 +541,7 @@ fn render_lineage_section(lineage: &LineageArtifact) -> Option<ContextSection> {
 
     if !lineage.own_commits.is_empty() {
         out.push_str("\nThis PR's own commits:\n");
-        write_commits(&mut out, &lineage.own_commits, lineage.own_commit_count, "");
+        write_commits(out, &lineage.own_commits, lineage.own_commit_count, "");
     }
 
     if lineage.is_stacked {
@@ -474,7 +552,7 @@ fn render_lineage_section(lineage: &LineageArtifact) -> Option<ContextSection> {
             commit_word(lineage.stack_commit_count),
         );
         write_commits(
-            &mut out,
+            out,
             &lineage.stack_commits,
             lineage.stack_commit_count,
             "foundation ",
@@ -502,8 +580,6 @@ fn render_lineage_section(lineage: &LineageArtifact) -> Option<ContextSection> {
             }
         }
     }
-
-    Some(ContextSection::new(LINEAGE_SECTION_TITLE, out))
 }
 
 fn write_commits(out: &mut String, commits: &[LineageCommit], total: usize, prefix: &str) {
@@ -531,7 +607,7 @@ fn sanitize_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_default_branch_ref;
+    use super::*;
 
     #[test]
     fn is_default_branch_ref_matches_any_remote_default_branch() {
@@ -566,5 +642,20 @@ mod tests {
             Some("refs/remotes/origin/main"),
         ));
         assert!(!is_default_branch_ref("refs/remotes//main", "main", None));
+    }
+
+    #[test]
+    fn failed_git_lookups_are_reported_instead_of_defaulted() {
+        let lineage = gather_lineage(Path::new("/nonexistent/repo"), "main", "HEAD");
+        assert!(
+            matches!(lineage.unresolved.as_slice(), [fact] if fact.starts_with("merge base: ")),
+            "{:?}",
+            lineage.unresolved
+        );
+        let section = render_lineage_section(&lineage).map(|s| format!("{s:?}"));
+        assert!(
+            section.is_some_and(|text| text.contains("do not assume them")),
+            "failed lookups must reach the reviewer"
+        );
     }
 }
