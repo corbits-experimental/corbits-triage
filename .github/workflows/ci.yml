@@ -14,8 +14,9 @@ env:
 
 jobs:
   check:
-    # The sandbox plugins only compile their real code on macOS.
-    runs-on: macos-latest
+    # The sandbox plugins only compile their real code on macOS. Intel runners,
+    # because the Apple Silicon pool ran out of capacity.
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
