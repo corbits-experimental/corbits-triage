@@ -347,8 +347,8 @@ fn line_bounds_for_byte(source: &str, byte_offset: usize) -> (usize, usize) {
 fn definition_body_start(node: Node<'_>) -> Option<usize> {
     node.child_by_field_name("body")
         .or_else(|| {
-            node.child_by_field_name("value")
-                .and_then(|v| v.child_by_field_name("body"))
+            let v = node.child_by_field_name("value")?;
+            v.child_by_field_name("body")
         })
         .map(|b| b.start_byte())
 }
@@ -609,7 +609,8 @@ fn py_import_target_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str>
         "dotted_name" | "identifier" => Some(node),
         _ => None,
     };
-    target.and_then(|n| node_text(n, source))
+    let n = target?;
+    node_text(n, source)
 }
 
 fn collect_imported_symbols(
@@ -778,8 +779,8 @@ fn collect_import(
 ) {
     use LanguageKind as L;
     let field = |name| {
-        node.child_by_field_name(name)
-            .and_then(|n| node_text(n, source))
+        let n = node.child_by_field_name(name)?;
+        node_text(n, source)
     };
     let mut push = |val: &str| {
         if !val.is_empty() {

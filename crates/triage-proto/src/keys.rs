@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 
 const ERR_ASCII_TOKEN: &str = "must be non-empty ASCII graphic characters";
 const ERR_SHA256_HEX: &str = "must be a 64-char lowercase hex SHA-256 digest";
@@ -39,7 +39,7 @@ const fn validate_segments(s: &str, allow_dot: bool, require_dot: bool) -> bool 
             if !allow_dot || at_start {
                 return false;
             }
-            dots += 1;
+            dots = dots.saturating_add(1);
             at_start = true;
         } else if at_start {
             if !is_lower_or_digit(*byte) {
@@ -123,7 +123,7 @@ fn split_namespaced<'a>(kind: &'static str, raw: &'a str) -> Result<(&'a str, &'
 }
 
 fn encode_hex(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
+    let mut out = String::with_capacity(digest.len().saturating_mul(2));
     for byte in digest {
         let _ = write!(out, "{byte:02x}");
     }
@@ -373,8 +373,8 @@ impl fmt::Display for RulePattern {
 }
 
 impl Serialize for RulePattern {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
     }
 }
 

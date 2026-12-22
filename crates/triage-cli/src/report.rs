@@ -58,10 +58,14 @@ fn count_finding_kinds(findings: &[BriefFinding<CodePrDomain>]) -> FindingKindCo
     let mut counts = FindingKindCounts::default();
     for bf in findings {
         match bf.finding.ext.kind {
-            PrSignalKind::IntentDrift => counts.intent_drift += 1,
-            PrSignalKind::ProductRisk => counts.product_risk += 1,
-            PrSignalKind::ChurnBloat => counts.churn_bloat += 1,
-            PrSignalKind::Defect => counts.defect += 1,
+            PrSignalKind::IntentDrift => {
+                counts.intent_drift = counts.intent_drift.saturating_add(1);
+            }
+            PrSignalKind::ProductRisk => {
+                counts.product_risk = counts.product_risk.saturating_add(1);
+            }
+            PrSignalKind::ChurnBloat => counts.churn_bloat = counts.churn_bloat.saturating_add(1),
+            PrSignalKind::Defect => counts.defect = counts.defect.saturating_add(1),
         }
     }
     counts
@@ -74,10 +78,18 @@ fn count_actions(report: &ReviewRunReport<CodePrDomain>) -> ActionCounts {
     };
     for action in &gate.emitted {
         match action {
-            PrOutboundAction::InlineComment { .. } => counts.inline_comments += 1,
-            PrOutboundAction::SummaryComment { .. } => counts.summary_comments += 1,
-            PrOutboundAction::CheckRun { .. } => counts.check_runs += 1,
-            PrOutboundAction::AutoMerge { .. } => counts.auto_merge += 1,
+            PrOutboundAction::InlineComment { .. } => {
+                counts.inline_comments = counts.inline_comments.saturating_add(1);
+            }
+            PrOutboundAction::SummaryComment { .. } => {
+                counts.summary_comments = counts.summary_comments.saturating_add(1);
+            }
+            PrOutboundAction::CheckRun { .. } => {
+                counts.check_runs = counts.check_runs.saturating_add(1);
+            }
+            PrOutboundAction::AutoMerge { .. } => {
+                counts.auto_merge = counts.auto_merge.saturating_add(1);
+            }
             PrOutboundAction::DirectReply { .. } => {}
         }
     }

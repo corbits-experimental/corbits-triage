@@ -373,13 +373,13 @@ pub(crate) struct AcmeActionPlanner;
 impl ActionPlanner<AcmeDomain> for AcmeActionPlanner {
     fn plan_actions(
         &self,
-        visible_brief: &Brief<AcmeDomain>,
+        brief: &Brief<AcmeDomain>,
         ctx: &ReadOnlyContext<AcmeDomain>,
     ) -> Result<ActionPlan<AcmeDomain>, StageError> {
         let mut actions = Vec::new();
         let mut rules = Vec::new();
 
-        for bf in &visible_brief.findings {
+        for bf in &brief.findings {
             if !rules.contains(&bf.finding.rule_id) {
                 rules.push(bf.finding.rule_id.clone());
             }
@@ -399,18 +399,18 @@ impl ActionPlanner<AcmeDomain> for AcmeActionPlanner {
         actions.push(CandidateAction {
             action: AcmeOutboundAction::ArchitectureGateCheck {
                 release_id: ctx.review().release_id.clone(),
-                outcome: visible_brief.outcome,
-                blocking: visible_brief.blocking,
+                outcome: brief.outcome,
+                blocking: brief.blocking,
             },
             contributing_rules: rules.clone(),
             requires_approval: false,
         });
 
-        if visible_brief.blocking {
+        if brief.blocking {
             actions.push(CandidateAction {
                 action: AcmeOutboundAction::PagerDutyAlert {
                     service: ctx.review().changed_service.clone(),
-                    summary: visible_brief.summary.clone(),
+                    summary: brief.summary.clone(),
                 },
                 contributing_rules: rules,
                 requires_approval: false,
@@ -428,7 +428,7 @@ pub(crate) struct AcmeImprover {
 }
 
 impl AcmeImprover {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         min_samples: usize,
         fp_threshold_bps: u16,
         tighten_blast_radius_to: Option<u16>,

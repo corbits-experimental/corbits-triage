@@ -74,13 +74,20 @@ impl CodeGraphArtifact {
         let has_callee_defs = !callee_defs_full.is_empty();
 
         let avail = max_bytes.map(|lim| lim.saturating_sub(out.len()));
-        let denom = (usize::from(has_symbols) * 30
-            + usize::from(has_callers) * 35
-            + usize::from(has_callee_defs) * 35)
+        let denom = [(has_symbols, 30), (has_callers, 35), (has_callee_defs, 35)]
+            .into_iter()
+            .filter_map(|(present, weight)| present.then_some(weight))
+            .fold(0_usize, usize::saturating_add)
             .max(1);
         let reserve_share = |present: bool, rendered_len: usize| {
             if present {
-                rendered_len.min(avail.unwrap_or(0).saturating_mul(35) / denom)
+                rendered_len.min(
+                    avail
+                        .unwrap_or(0)
+                        .saturating_mul(35)
+                        .checked_div(denom)
+                        .unwrap_or(0),
+                )
             } else {
                 0
             }

@@ -36,8 +36,9 @@ impl MacOsSeatbeltIsolation {
     ///
     /// Returns [`IsolationError::Unavailable`] on non-macOS hosts or when
     /// `/usr/bin/sandbox-exec` is missing, [`IsolationError::Io`] if `repo_root` cannot be
-    /// canonicalized, or [`IsolationError::InvalidCommand`] if `repo_root` is not a directory
-    /// or contains unsafe path characters.
+    /// canonicalized or its linked-worktree git directory cannot be resolved, or
+    /// [`IsolationError::InvalidCommand`] if `repo_root` is not a directory, contains unsafe
+    /// path characters, or points to an unusable git directory.
     pub fn new(repo_root: impl AsRef<Path>) -> Result<Self, IsolationError> {
         let raw = repo_root.as_ref();
         let canonical = fs::canonicalize(raw).map_err(|err| {
@@ -54,6 +55,7 @@ impl MacOsSeatbeltIsolation {
         }
         let _ = escape_sbpl_path(&canonical)?;
         ensure_seatbelt_available()?;
+        resolve_worktree_git_dirs(&canonical, canonical_home().as_deref())?;
 
         Ok(Self {
             cwd: canonical.clone(),
@@ -104,12 +106,11 @@ impl MacOsSeatbeltIsolation {
     ///
     /// # Errors
     ///
-    /// Returns [`IsolationError::InvalidCommand`] if `repo_root` cannot be escaped for SBPL.
+    /// Returns [`IsolationError`] if `repo_root` cannot be escaped for SBPL or its
+    /// linked-worktree git directories cannot be resolved.
     pub fn build_seatbelt_profile(&self) -> Result<String, IsolationError> {
         let escaped_root = escape_sbpl_path(&self.repo_root)?;
-        let home_path = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .and_then(|p| fs::canonicalize(p).ok());
+        let home_path = canonical_home();
         let home_deny = home_path
             .as_deref()
             .and_then(|p| escape_sbpl_path(p).ok())
@@ -117,7 +118,7 @@ impl MacOsSeatbeltIsolation {
                 format!("(deny file-read* (subpath \"{escaped_home}\"))\n")
             });
 
-        let worktree_dirs = resolve_worktree_git_dirs(&self.repo_root, home_path.as_deref());
+        let worktree_dirs = resolve_worktree_git_dirs(&self.repo_root, home_path.as_deref())?;
         let mut extra_read_rules = String::new();
         let mut extra_write_denies = String::new();
         for dir in &worktree_dirs {
@@ -231,13 +232,9 @@ fn resolve_safe_cwd(repo_root: &Path, candidate: &Path) -> Result<PathBuf, Isola
     Ok(canonical)
 }
 
-fn is_valid_git_metadata_dir(dir: &Path, home_path: Option<&Path>) -> bool {
-    if !dir.is_dir() || dir.parent().is_none() || home_path.is_some_and(|h| dir == h) {
-        return false;
-    }
-    let has_head = dir.join("HEAD").is_file();
-    let has_objects_or_common = dir.join("objects").is_dir() || dir.join("commondir").is_file();
-    has_head && has_objects_or_common
+fn canonical_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    fs::canonicalize(home).ok()
 }
 
 fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {
@@ -249,51 +246,79 @@ fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn resolve_worktree_git_dirs(repo_root: &Path, home_path: Option<&Path>) -> Vec<PathBuf> {
+fn read_git_pointer(file: &Path) -> Result<String, IsolationError> {
+    fs::read_to_string(file).map_err(|err| {
+        IsolationError::Io(format!(
+            "failed to read git worktree file '{}': {err}",
+            file.display()
+        ))
+    })
+}
+
+fn resolve_git_metadata_dir(
+    pointer: &Path,
+    target: &Path,
+    home_path: Option<&Path>,
+) -> Result<PathBuf, IsolationError> {
+    let dir = fs::canonicalize(target).map_err(|err| {
+        IsolationError::Io(format!(
+            "'{}' points to git directory '{}', which cannot be resolved: {err}",
+            pointer.display(),
+            target.display()
+        ))
+    })?;
+    let is_git_dir = dir.join("HEAD").is_file()
+        && (dir.join("objects").is_dir() || dir.join("commondir").is_file());
+    if !is_git_dir || dir.parent().is_none() || home_path == Some(dir.as_path()) {
+        return Err(IsolationError::InvalidCommand(format!(
+            "'{}' points to '{}', which is not a usable git directory",
+            pointer.display(),
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+/// Returns git directories outside `repo_root` that a linked worktree needs to read.
+fn resolve_worktree_git_dirs(
+    repo_root: &Path,
+    home_path: Option<&Path>,
+) -> Result<BTreeSet<PathBuf>, IsolationError> {
+    let mut dirs = BTreeSet::new();
     let dot_git = repo_root.join(".git");
     if !dot_git.is_file() {
-        return Vec::new();
+        return Ok(dirs);
     }
-    let Ok(raw) = fs::read_to_string(&dot_git) else {
-        return Vec::new();
-    };
-    let Some(gitdir_raw) = raw
+    let raw = read_git_pointer(&dot_git)?;
+    let gitdir_raw = raw
         .lines()
         .find_map(|line| line.trim().strip_prefix("gitdir:"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Vec::new();
-    };
-    let candidate = resolve_relative_or_abs(repo_root, gitdir_raw);
-    let Ok(canonical_gitdir) = fs::canonicalize(&candidate) else {
-        return Vec::new();
-    };
-    if !is_valid_git_metadata_dir(&canonical_gitdir, home_path) {
-        return Vec::new();
-    }
+        .ok_or_else(|| {
+            IsolationError::InvalidCommand(format!(
+                "'{}' has no 'gitdir:' entry",
+                dot_git.display()
+            ))
+        })?;
+    let gitdir = resolve_git_metadata_dir(
+        &dot_git,
+        &resolve_relative_or_abs(repo_root, gitdir_raw),
+        home_path,
+    )?;
 
-    let mut dirs = BTreeSet::new();
-    if !canonical_gitdir.starts_with(repo_root) {
-        dirs.insert(canonical_gitdir.clone());
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file() {
+        let common_raw = read_git_pointer(&commondir_file)?;
+        dirs.insert(resolve_git_metadata_dir(
+            &commondir_file,
+            &resolve_relative_or_abs(&gitdir, common_raw.trim()),
+            home_path,
+        )?);
     }
-
-    let commondir_file = canonical_gitdir.join("commondir");
-    if commondir_file.is_file()
-        && let Ok(common_raw) = fs::read_to_string(&commondir_file)
-    {
-        let trimmed = common_raw.trim();
-        if !trimmed.is_empty() {
-            let common_candidate = resolve_relative_or_abs(&canonical_gitdir, trimmed);
-            if let Ok(canonical_common) = fs::canonicalize(&common_candidate)
-                && is_valid_git_metadata_dir(&canonical_common, home_path)
-                && !canonical_common.starts_with(repo_root)
-            {
-                dirs.insert(canonical_common);
-            }
-        }
-    }
-    dirs.into_iter().collect()
+    dirs.insert(gitdir);
+    dirs.retain(|dir| !dir.starts_with(repo_root));
+    Ok(dirs)
 }
 
 fn escape_sbpl_path(path: &Path) -> Result<String, IsolationError> {
@@ -336,79 +361,18 @@ use macos::{ensure_seatbelt_available, run_sandboxed};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::io::Read;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
-    use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError, mpsc};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
 
+    use triage_process::run_child_bounded;
     use triage_proto::isolation::{IsolatedOutput, IsolationError};
 
     use super::MacOsSeatbeltIsolation;
 
-    const MAX_DRAIN_OVERFLOW_BYTES: usize = 256 * 1024;
-    const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
     const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
     const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-    const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-    #[derive(Default)]
-    struct StreamCapture {
-        bytes: Vec<u8>,
-        truncated: bool,
-    }
-
-    struct ShellChildGuard {
-        child: Option<Child>,
-    }
-
-    impl ShellChildGuard {
-        fn new(child: Child) -> Self {
-            Self { child: Some(child) }
-        }
-
-        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-            let Some(child) = self.child.as_mut() else {
-                return Ok(None);
-            };
-            if let Some(status) = child.try_wait()? {
-                self.child = None;
-                return Ok(Some(status));
-            }
-            Ok(None)
-        }
-
-        fn kill_and_reap(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let pid = child.id();
-                let _ = child.kill();
-                // Signal the isolated process group before wait() reaps `pid` so
-                // timed-out grandchildren cannot survive or collide with a reused PID.
-                kill_process_group(pid);
-                let _ = child.wait();
-            }
-        }
-    }
-
-    fn kill_process_group(pgid: u32) {
-        if pgid > 0 {
-            let _ = Command::new("/bin/kill")
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-
-    impl Drop for ShellChildGuard {
-        fn drop(&mut self) {
-            self.kill_and_reap();
-        }
-    }
 
     fn check_sandbox_exec_path(path: &Path) -> Result<(), IsolationError> {
         if !path.is_file() {
@@ -453,208 +417,9 @@ mod macos {
         run_child_bounded("sandbox-exec", spawned, timeout, max_bytes)
     }
 
-    fn run_child_bounded(
-        label: &str,
-        spawned: Child,
-        timeout: Duration,
-        max_bytes: usize,
-    ) -> Result<IsolatedOutput, IsolationError> {
-        let pgid = spawned.id();
-        let mut child = ShellChildGuard::new(spawned);
-        let stdout_pipe = child
-            .child
-            .as_mut()
-            .and_then(|c| c.stdout.take())
-            .ok_or_else(|| IsolationError::Io(format!("missing {label} stdout pipe")))?;
-        let stderr_pipe = child
-            .child
-            .as_mut()
-            .and_then(|c| c.stderr.take())
-            .ok_or_else(|| IsolationError::Io(format!("missing {label} stderr pipe")))?;
-
-        let overflow = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stdout_thread = format!("{label}-stdout");
-        let stderr_thread = format!("{label}-stderr");
-        let (stdout_cap, stdout_done) = spawn_stream_reader(
-            &stdout_thread,
-            stdout_pipe,
-            max_bytes,
-            Arc::clone(&overflow),
-            Arc::clone(&stop),
-        )?;
-        let (stderr_cap, stderr_done) = spawn_stream_reader(
-            &stderr_thread,
-            stderr_pipe,
-            max_bytes,
-            Arc::clone(&overflow),
-            Arc::clone(&stop),
-        )?;
-
-        let (exit_code, timed_out) = match wait_with_timeout(label, &mut child, timeout, &overflow)
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                stop.store(true, Ordering::Relaxed);
-                return Err(err);
-            }
-        };
-
-        // Wait only a bounded grace window for pipe EOF so orphaned grandchildren holding
-        // inherited stdout/stderr descriptors can never block the host indefinitely.
-        let drain_start = Instant::now();
-        let mut all_drained = true;
-        for rx in [&stdout_done, &stderr_done] {
-            let remaining = PIPE_DRAIN_GRACE.saturating_sub(drain_start.elapsed());
-            if matches!(
-                rx.recv_timeout(remaining),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                all_drained = false;
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        if !all_drained {
-            // A descendant is still holding stdout/stderr open, so `pgid` remains live.
-            kill_process_group(pgid);
-        }
-
-        let stdout_buf =
-            std::mem::take(&mut *stdout_cap.lock().unwrap_or_else(PoisonError::into_inner));
-        let stderr_buf =
-            std::mem::take(&mut *stderr_cap.lock().unwrap_or_else(PoisonError::into_inner));
-        let (stdout, stderr, combined_truncated) =
-            finalize_bounded_output(&stdout_buf.bytes, &stderr_buf.bytes, max_bytes);
-
-        Ok(IsolatedOutput {
-            exit_code,
-            stdout,
-            stderr,
-            truncated: stdout_buf.truncated || stderr_buf.truncated || combined_truncated,
-            timed_out,
-        })
-    }
-
-    fn spawn_stream_reader<R: Read + Send + 'static>(
-        thread_name: &str,
-        reader: R,
-        max_bytes: usize,
-        overflow: Arc<AtomicBool>,
-        stop: Arc<AtomicBool>,
-    ) -> Result<(Arc<Mutex<StreamCapture>>, mpsc::Receiver<()>), IsolationError> {
-        let capture = Arc::new(Mutex::new(StreamCapture::default()));
-        let thread_capture = Arc::clone(&capture);
-        let (done_tx, done_rx) = mpsc::channel();
-        thread::Builder::new()
-            .name(thread_name.to_owned())
-            .spawn(move || {
-                read_stream_bounded(reader, max_bytes, &overflow, &stop, &thread_capture);
-                let _ = done_tx.send(());
-            })
-            .map_err(|err| {
-                IsolationError::Io(format!(
-                    "failed to spawn {thread_name} reader thread: {err}"
-                ))
-            })?;
-        Ok((capture, done_rx))
-    }
-
-    fn read_stream_bounded<R: Read>(
-        mut reader: R,
-        max_bytes: usize,
-        overflow: &AtomicBool,
-        stop: &AtomicBool,
-        capture: &Mutex<StreamCapture>,
-    ) {
-        let mut chunk = [0u8; 4096];
-        let mut drained: usize = 0;
-
-        while !stop.load(Ordering::Relaxed) {
-            let Ok(n) = reader.read(&mut chunk) else {
-                break;
-            };
-            let Some(slice) = chunk.get(..n).filter(|s| !s.is_empty()) else {
-                break;
-            };
-            {
-                let mut guard = capture.lock().unwrap_or_else(PoisonError::into_inner);
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let take = max_bytes.saturating_sub(guard.bytes.len()).min(slice.len());
-                if let Some(head) = slice.get(..take) {
-                    guard.bytes.extend_from_slice(head);
-                }
-                if slice.len() > take {
-                    guard.truncated = true;
-                    drained = drained.saturating_add(slice.len().saturating_sub(take));
-                }
-            }
-            if drained >= MAX_DRAIN_OVERFLOW_BYTES {
-                overflow.store(true, Ordering::Relaxed);
-                break;
-            }
-        }
-    }
-
-    fn wait_with_timeout(
-        label: &str,
-        child: &mut ShellChildGuard,
-        timeout: Duration,
-        overflow: &AtomicBool,
-    ) -> Result<(i32, bool), IsolationError> {
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|err| IsolationError::Io(format!("failed polling {label}: {err}")))?
-            {
-                return Ok((status.code().unwrap_or(-1), false));
-            }
-            if overflow.load(Ordering::Relaxed) {
-                child.kill_and_reap();
-                return Ok((-1, false));
-            }
-            if start.elapsed() >= timeout {
-                child.kill_and_reap();
-                return Ok((-1, true));
-            }
-            thread::sleep(WAIT_POLL_INTERVAL);
-        }
-    }
-
-    fn finalize_bounded_output(
-        stdout_bytes: &[u8],
-        stderr_bytes: &[u8],
-        max_bytes: usize,
-    ) -> (String, String, bool) {
-        let stdout_raw = String::from_utf8_lossy(stdout_bytes);
-        let stderr_raw = String::from_utf8_lossy(stderr_bytes);
-        let mut truncated = false;
-        let stdout = truncate_utf8_bytes(&stdout_raw, max_bytes, &mut truncated);
-        let stderr = truncate_utf8_bytes(
-            &stderr_raw,
-            max_bytes.saturating_sub(stdout.len()),
-            &mut truncated,
-        );
-        (stdout, stderr, truncated)
-    }
-
-    fn truncate_utf8_bytes(text: &str, max_bytes: usize, truncated: &mut bool) -> String {
-        if text.len() <= max_bytes {
-            return text.to_owned();
-        }
-        *truncated = true;
-        let end = text.floor_char_boundary(max_bytes);
-        text.get(..end).unwrap_or_default().to_owned()
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::DEFAULT_MAX_OUTPUT_BYTES;
-
-        type TestResult = Result<(), Box<dyn std::error::Error>>;
 
         #[test]
         fn sandbox_exec_availability_fails_closed_when_missing_or_directory() {
@@ -667,65 +432,6 @@ mod macos {
                 Err(IsolationError::Unavailable(_))
             ));
             assert!(ensure_seatbelt_available().is_ok());
-        }
-
-        #[test]
-        fn orphaned_grandchild_holding_stdout_returns_within_drain_grace() -> TestResult {
-            let spawned = Command::new("/bin/sh")
-                .args(["-c", "(sleep 10) & echo done"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()?;
-            let pgid = spawned.id();
-
-            let started = Instant::now();
-            let output = run_child_bounded(
-                "seatbelt",
-                spawned,
-                Duration::from_secs(5),
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )?;
-            let elapsed = started.elapsed();
-
-            assert!(
-                elapsed < Duration::from_secs(2),
-                "pipe drain hung on orphaned grandchild: elapsed={elapsed:?}"
-            );
-            assert_eq!(output.exit_code, 0);
-            assert!(!output.timed_out);
-            assert_eq!(output.stdout.trim(), "done");
-            // Ensure no orphaned process remains in the spawned process group.
-            kill_process_group(pgid);
-
-            // Timed-out command with a background grandchild also returns promptly with timed_out = true.
-            let slow_spawned = Command::new("/bin/sh")
-                .args(["-c", "(sleep 10) & sleep 10"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()?;
-            let slow_pgid = slow_spawned.id();
-
-            let timeout_started = Instant::now();
-            let timed_out = run_child_bounded(
-                "seatbelt",
-                slow_spawned,
-                Duration::from_millis(150),
-                DEFAULT_MAX_OUTPUT_BYTES,
-            )?;
-            let timeout_elapsed = timeout_started.elapsed();
-            kill_process_group(slow_pgid);
-
-            assert!(
-                timeout_elapsed < Duration::from_secs(2),
-                "timed-out child with grandchild hung: elapsed={timeout_elapsed:?}"
-            );
-            assert!(timed_out.timed_out);
-            assert_eq!(timed_out.exit_code, -1);
-            Ok(())
         }
     }
 }

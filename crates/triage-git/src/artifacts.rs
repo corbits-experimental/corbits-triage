@@ -93,6 +93,9 @@ pub struct LineageArtifact {
     pub stack_commits: Vec<LineageCommit>,
     pub stack_changed_file_count: usize,
     pub stack_changed_files: Vec<String>,
+    /// Lineage facts git failed to report, so their fields hold defaults.
+    #[serde(default)]
+    pub unresolved: Vec<String>,
 }
 impl_artifact_spec!(
     LineageArtifact,

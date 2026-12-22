@@ -74,12 +74,10 @@ impl InferenceMetrics {
     /// Returns the KV-cache hit percentage in tenths (`800` = `80.0%`).
     #[must_use]
     pub fn cache_hit_tenths_pct(self) -> u64 {
-        if self.prompt_tokens == 0 {
-            return 0;
-        }
-        let scaled =
-            u128::from(self.cached_tokens).saturating_mul(1_000) / u128::from(self.prompt_tokens);
-        u64::try_from(scaled).unwrap_or(1_000)
+        u128::from(self.cached_tokens)
+            .saturating_mul(1_000)
+            .checked_div(u128::from(self.prompt_tokens))
+            .map_or(0, |scaled| u64::try_from(scaled).unwrap_or(1_000))
     }
 }
 
@@ -280,6 +278,7 @@ impl RuntimeWiring {
 }
 
 /// Runs the CLI from process arguments, writing report output to stdout and errors to stderr.
+#[must_use]
 pub fn run_from_env() -> ExitCode {
     match parse_args(env::args().skip(1)) {
         Ok(CliCommand::Help(usage)) => {

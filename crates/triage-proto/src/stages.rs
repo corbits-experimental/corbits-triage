@@ -347,7 +347,7 @@ pub struct ActionPlan<D: TriageDomain> {
 
 impl<D: TriageDomain> ActionPlan<D> {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             candidates: Vec::new(),
             dropped: Vec::new(),
@@ -355,7 +355,7 @@ impl<D: TriageDomain> ActionPlan<D> {
     }
 
     #[must_use]
-    pub fn from_candidates(candidates: Vec<CandidateAction<D>>) -> Self {
+    pub const fn from_candidates(candidates: Vec<CandidateAction<D>>) -> Self {
         Self {
             candidates,
             dropped: Vec::new(),

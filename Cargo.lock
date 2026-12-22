@@ -464,6 +464,7 @@ dependencies = [
 name = "plugin-isolation-apple-container"
 version = "0.1.0"
 dependencies = [
+ "triage-process",
  "triage-proto",
 ]
 
@@ -471,6 +472,7 @@ dependencies = [
 name = "plugin-isolation-seatbelt"
 version = "0.1.0"
 dependencies = [
+ "triage-process",
  "triage-proto",
 ]
 
@@ -874,6 +876,13 @@ dependencies = [
  "thiserror",
  "triage-proto",
  "ureq",
+]
+
+[[package]]
+name = "triage-process"
+version = "0.1.0"
+dependencies = [
+ "triage-proto",
 ]
 
 [[package]]

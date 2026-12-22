@@ -223,7 +223,7 @@ fn plan_comment_delivery(
                 inline_action(target, anchor.clone(), bf),
                 vec![bf.finding.rule_id.clone()],
             );
-            inline_emitted += 1;
+            inline_emitted = inline_emitted.saturating_add(1);
         } else if emits_summary {
             let note = emits_inline
                 .then(|| match &bf.placement {
@@ -323,7 +323,7 @@ fn count_visible_and_actionable(
             let (mut visible, mut actionable) = (0_usize, 0_usize);
             for bf in findings {
                 if matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block) {
-                    visible += 1;
+                    visible = visible.saturating_add(1);
                 }
                 if bf
                     .finding
@@ -331,7 +331,7 @@ fn count_visible_and_actionable(
                     .severity
                     .requires_author_fix(bf.effective_mode, bf.finding.ext.kind)
                 {
-                    actionable += 1;
+                    actionable = actionable.saturating_add(1);
                 }
             }
             (visible, actionable)

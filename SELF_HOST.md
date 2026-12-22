@@ -117,14 +117,15 @@ Run formatting, lints, workspace tests, and the seven-crate WebAssembly build ch
 
 ```sh
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-cargo check --target wasm32-unknown-unknown --no-default-features \
+cargo clippy --target wasm32-unknown-unknown --no-default-features \
   -p triage-proto \
   -p triage-git \
   -p triage-llm \
   -p plugin-docs \
   -p plugin-dep-delta \
   -p plugin-github \
-  -p plugin-review-pack
+  -p plugin-review-pack \
+  -- -D warnings
 ```

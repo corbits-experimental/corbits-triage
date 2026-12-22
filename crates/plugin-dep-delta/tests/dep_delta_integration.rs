@@ -13,7 +13,7 @@ use triage_git::diff::parse_unified_diff;
 use triage_git::domain::{PrEvent, PrReviewContext, PrTrigger};
 use triage_git::git::git_rev_parse;
 use triage_proto::artifact::{
-    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection,
+    ArtifactReader, ArtifactSpec as _, Audience, ContextScope, ContextSection,
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
@@ -123,11 +123,11 @@ impl Analyzer<CodePrDomain> for LeanDepObserver {
     ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
         let record = artifacts.get_required::<DepDeltaArtifact>()?;
         let sections = artifacts.context_sections_for(Audience::Lean);
-        let mut slot = self
+        *self
             .observed
             .lock()
-            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))?;
-        *slot = Some((record.payload, sections));
+            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))? =
+            Some((record.payload, sections));
         Ok(AnalyzerOutput {
             plugin_id: self.id.clone(),
             plugin_version: self.version.clone(),

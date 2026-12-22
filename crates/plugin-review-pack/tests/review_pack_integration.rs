@@ -45,7 +45,7 @@ use triage_proto::keys::{
     Fingerprint, KeyError, PluginId, PluginVersion, RevisionKey, RuleId, RunId, SubjectKey,
 };
 use triage_proto::stages::{
-    BriefStageInput, BriefSynthesizer, GatherPlugin, ReadOnlyContext, ReviewPlan, RunMeta,
+    BriefStageInput, BriefSynthesizer as _, GatherPlugin, ReadOnlyContext, ReviewPlan, RunMeta,
     VerificationStatus,
 };
 
@@ -885,9 +885,15 @@ fn assert_hot_cache_verifier_repair(
             .any(|m| m.role == ChatRole::Tool && m.content.contains("repro-checked"))
     );
     if expect_empty_previous {
-        assert_eq!(repair_req.messages.len(), verifier_turn2.messages.len() + 1);
+        assert_eq!(
+            repair_req.messages.len(),
+            verifier_turn2.messages.len().saturating_add(1)
+        );
     } else {
-        assert_eq!(repair_req.messages.len(), verifier_turn2.messages.len() + 2);
+        assert_eq!(
+            repair_req.messages.len(),
+            verifier_turn2.messages.len().saturating_add(2)
+        );
         let assistant_msg = repair_req
             .messages
             .get(verifier_turn2.messages.len())
@@ -1005,7 +1011,7 @@ fn build_sorting_findings() -> Result<Vec<Finding<CodePrDomain>>, Box<dyn std::e
             fingerprint: fp,
             title: format!("Finding {idx}"),
             summary: format!("Detail for finding {idx}."),
-            anchor: Some(CodeAnchor::single_line("src/app.rs", idx + 1)),
+            anchor: Some(CodeAnchor::single_line("src/app.rs", idx.saturating_add(1))),
             confidence_bps: 8_500,
             ext: PrFindingExt {
                 kind: PrSignalKind::Defect,
@@ -1876,8 +1882,9 @@ fn followup_review_round_appends_user_prompt_focus_without_mutating_system_prefi
         .as_str();
 
     assert_eq!(r1_sys.as_bytes(), r2_sys.as_bytes());
-    assert!(r2_user.starts_with(r1_user));
-    let suffix = &r2_user[r1_user.len()..];
+    let suffix = r2_user
+        .strip_prefix(r1_user)
+        .ok_or("round 2 prompt must extend the round 1 prompt")?;
     assert_ne!(suffix.trim(), "");
     assert!(suffix.contains('2'));
     Ok(())

@@ -642,7 +642,10 @@ fn scan_pom_file(
 fn take_any_quoted(s: &str) -> Option<(&str, &str)> {
     s.strip_prefix('"')
         .and_then(|r| r.split_once('"'))
-        .or_else(|| s.strip_prefix('\'').and_then(|r| r.split_once('\'')))
+        .or_else(|| {
+            let r = s.strip_prefix('\'')?;
+            r.split_once('\'')
+        })
 }
 
 fn looks_like_version(val: &str) -> bool {

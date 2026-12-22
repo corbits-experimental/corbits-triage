@@ -1017,6 +1017,10 @@ pub fn read_line_window_bounded(
 
     let pre_meta = fs::symlink_metadata(&canonical_target)
         .map_err(|err| GitError::io(format!("failed to stat '{}'", anchor.path), err))?;
+    #[expect(
+        clippy::filetype_is_file,
+        reason = "only regular files may be read; symlinks and devices are rejected"
+    )]
     if !pre_meta.file_type().is_file() {
         return Err(GitError::path_traversal(
             &anchor.path,

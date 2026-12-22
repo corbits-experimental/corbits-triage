@@ -124,7 +124,7 @@ impl LlmClient for ScriptedTestClient {
     }
 }
 
-fn text_response(content: String, usage: TokenUsage) -> ChatResponse {
+const fn text_response(content: String, usage: TokenUsage) -> ChatResponse {
     ChatResponse {
         content,
         tool_calls: Vec::new(),
