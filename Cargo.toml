@@ -3,6 +3,7 @@ members = [
     "crates/triage-proto",
     "crates/triage-git",
     "crates/triage-llm",
+    "crates/triage-process",
     "crates/plugin-code-graph",
     "crates/plugin-dep-delta",
     "crates/plugin-docs",

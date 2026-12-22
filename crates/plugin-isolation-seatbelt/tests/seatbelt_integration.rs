@@ -234,3 +234,26 @@ fn seatbelt_profile_grants_readonly_worktree_git_dirs_and_blocks_ipc_services() 
 
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn broken_worktree_pointers_are_reported_when_the_sandbox_is_created() -> TestResult {
+    let repo = TempDir::create("wt-broken")?;
+    let not_git = TempDir::create("wt-not-git")?;
+    let cases = [
+        ("no pointer here\n".to_owned(), "has no 'gitdir:' entry"),
+        ("gitdir: missing-dir\n".to_owned(), "cannot be resolved"),
+        (
+            format!("gitdir: {}\n", not_git.path().display()),
+            "not a usable git directory",
+        ),
+    ];
+    for (pointer, expected) in cases {
+        fs::write(repo.path().join(".git"), &pointer)?;
+        let err = MacOsSeatbeltIsolation::new(repo.path())
+            .err()
+            .ok_or_else(|| format!("expected an error for {pointer:?}"))?;
+        assert!(err.to_string().contains(expected), "{pointer:?}: {err}");
+    }
+    Ok(())
+}

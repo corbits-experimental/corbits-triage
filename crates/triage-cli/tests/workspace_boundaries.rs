@@ -2,16 +2,20 @@
 //!
 //! Parses `cargo metadata --no-deps --format-version 1` with `serde_json`
 //! and verifies that every workspace crate obeys the
-//! L0 -> L1 -> L2 -> L3 architectural layering rules.
+//! L0 -> L1 -> L2 -> L3 architectural layering rules, including in its
+//! dev- and build-dependencies.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 use serde_json::Value;
 
+/// L1 child-process runner reserved for the isolation plugins.
+const PROCESS_CRATE: &str = "triage-process";
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {
     L0,
     L1,
@@ -53,7 +57,7 @@ struct PackageSpec {
 fn classify_package(name: &str) -> Option<Layer> {
     match name {
         "triage-proto" => Some(Layer::L0),
-        "triage-git" | "triage-llm" => Some(Layer::L1),
+        "triage-git" | "triage-llm" | PROCESS_CRATE => Some(Layer::L1),
         "triage-cli" => Some(Layer::L3),
         _ if name
             .strip_prefix("plugin-")
@@ -156,7 +160,7 @@ fn parse_cargo_metadata(raw_json: &str) -> Result<Vec<PackageSpec>, String> {
     Ok(packages)
 }
 
-fn validate_normal_dep(
+fn validate_linked_dep(
     pkg_name: &str,
     pkg_layer: Layer,
     dep: &DepSpec,
@@ -172,6 +176,13 @@ fn validate_normal_dep(
             "{} crate '{pkg_name}' has non-allowlisted external dependency '{}'",
             pkg_layer.as_str(),
             dep.name
+        ));
+    }
+
+    if dep.name == PROCESS_CRATE && !is_isolation_plugin(pkg_name) {
+        return Some(format!(
+            "{} crate '{pkg_name}' may not depend on '{PROCESS_CRATE}'; only isolation plugins run child processes through it",
+            pkg_layer.as_str()
         ));
     }
 
@@ -194,8 +205,9 @@ fn validate_normal_dep(
         },
         Layer::L2 if is_isolation_plugin(pkg_name) => match classify_package(&dep.name) {
             Some(Layer::L0) => None,
+            Some(Layer::L1) if dep.name == PROCESS_CRATE => None,
             Some(other) => Some(format!(
-                "L2 isolation crate '{pkg_name}' may only depend on L0, found {} crate '{}'",
+                "L2 isolation crate '{pkg_name}' may only depend on L0 or '{PROCESS_CRATE}', found {} crate '{}'",
                 other.as_str(),
                 dep.name
             )),
@@ -231,6 +243,28 @@ fn validate_normal_dep(
     }
 }
 
+/// Tests may reach sideways to sibling crates, but never up a layer.
+fn validate_dev_dep(
+    pkg_name: &str,
+    pkg_layer: Layer,
+    dep: &DepSpec,
+    workspace_names: &BTreeSet<&str>,
+) -> Option<String> {
+    if dep.has_external_source || !workspace_names.contains(dep.name.as_str()) {
+        return None;
+    }
+    classify_package(&dep.name)
+        .filter(|dep_layer| *dep_layer > pkg_layer)
+        .map(|dep_layer| {
+            format!(
+                "{} crate '{pkg_name}' has a dev-dependency on higher {} crate '{}'",
+                pkg_layer.as_str(),
+                dep_layer.as_str(),
+                dep.name
+            )
+        })
+}
+
 fn validate_workspace_boundaries(packages: &[PackageSpec]) -> Vec<String> {
     let mut violations = Vec::new();
     if packages.is_empty() {
@@ -250,12 +284,12 @@ fn validate_workspace_boundaries(packages: &[PackageSpec]) -> Vec<String> {
         };
 
         for dep in &pkg.deps {
-            if dep.kind != DepKind::Normal {
-                continue;
-            }
-            if let Some(violation) = validate_normal_dep(&pkg.name, layer, dep, &workspace_names) {
-                violations.push(violation);
-            }
+            violations.extend(match dep.kind {
+                DepKind::Normal | DepKind::Build => {
+                    validate_linked_dep(&pkg.name, layer, dep, &workspace_names)
+                }
+                DepKind::Dev => validate_dev_dep(&pkg.name, layer, dep, &workspace_names),
+            });
         }
     }
 
@@ -310,23 +344,17 @@ fn workspace_crates_obey_layer_boundaries() -> TestResult {
 
     let stdout = String::from_utf8(output.stdout)?;
     let packages = parse_cargo_metadata(&stdout)?;
-    assert!(
-        packages.len() >= 12,
-        "expected full 12-crate workspace package list, found {}",
-        packages.len()
-    );
-    assert!(
-        packages
-            .iter()
-            .any(|pkg| pkg.name == "plugin-isolation-seatbelt"),
-        "workspace must include plugin-isolation-seatbelt"
-    );
-    assert!(
-        packages
-            .iter()
-            .any(|pkg| pkg.name == "plugin-isolation-apple-container"),
-        "workspace must include plugin-isolation-apple-container"
-    );
+    let readme = include_str!("../../../README.md");
+    for pkg in &packages {
+        let layer = classify_package(&pkg.name).map_or("unclassified", Layer::as_str);
+        assert!(
+            readme.lines().any(|line| {
+                line.contains(&format!("── {}/", pkg.name)) && line.contains(&format!(" {layer}: "))
+            }),
+            "README workspace map must list '{}' as {layer}",
+            pkg.name
+        );
+    }
 
     let violations = validate_workspace_boundaries(&packages);
     if !violations.is_empty() {
@@ -387,9 +415,13 @@ fn boundary_validator_accepts_allowlisted_graph() {
                 external_dep("tree-sitter-rust"),
             ],
         ),
+        pkg("triage-process", vec![workspace_dep("triage-proto")]),
         pkg(
             "plugin-isolation-seatbelt",
-            vec![workspace_dep("triage-proto")],
+            vec![
+                workspace_dep("triage-proto"),
+                workspace_dep("triage-process"),
+            ],
         ),
         pkg(
             "plugin-isolation-apple-container",
@@ -520,4 +552,37 @@ fn boundary_validator_rejects_synthetic_violations() {
     assert!(violations.iter().any(|msg| msg.contains("reqwest")));
     assert!(violations.iter().any(|msg| msg.contains("toml")));
     assert!(violations.iter().any(|msg| msg.contains("anyhow")));
+}
+
+#[test]
+fn boundary_validator_covers_dev_build_and_process_dependencies() {
+    let graph = |deps| {
+        vec![
+            pkg("triage-proto", Vec::new()),
+            pkg("triage-process", Vec::new()),
+            pkg("plugin-git", Vec::new()),
+            pkg("triage-git", deps),
+        ]
+    };
+    let rejects = |deps, expected: &str| {
+        let violations = validate_workspace_boundaries(&graph(deps));
+        assert!(
+            matches!(violations.as_slice(), [only] if only.contains(expected)),
+            "expected one violation containing {expected:?}, got {violations:?}"
+        );
+    };
+
+    rejects(vec![dev_dep("plugin-git")], "higher L2 crate 'plugin-git'");
+    rejects(
+        vec![DepSpec {
+            kind: DepKind::Build,
+            ..workspace_dep("plugin-git")
+        }],
+        "found L2 crate 'plugin-git'",
+    );
+    rejects(
+        vec![workspace_dep("triage-process")],
+        "only isolation plugins",
+    );
+    assert!(validate_workspace_boundaries(&graph(vec![dev_dep("triage-process")])).is_empty());
 }

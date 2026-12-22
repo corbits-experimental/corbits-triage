@@ -28,6 +28,7 @@ crates/
 ├── triage-proto/                       L0: 6-stage engine, ReviewSession, IsolationPolicy, Access
 ├── triage-git/                         L1: git diff parser and PR domain types
 ├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
+├── triage-process/                     L1: bounded child-process runner for the isolation plugins
 ├── plugin-git/                         L2: git diff and repo context gather plugin
 ├── plugin-docs/                        L2: PR description and linked docs gather plugin
 ├── plugin-dep-delta/                   L2: manifest dependency semver deltas, offline runtime/toolchain version pins, and host mismatch checks
@@ -39,4 +40,4 @@ crates/
 └── triage-cli/                         L3: CLI runner and report output
 ```
 
-Reviews isolate analyzer shell commands with macOS Seatbelt by default or Apple `container` Linux microVMs (`--sandbox apple-container`). Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`.
+Reviews isolate analyzer shell commands with macOS Seatbelt by default or Apple `container` Linux microVMs (`--sandbox apple-container`). Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`, including dev- and build-dependencies.

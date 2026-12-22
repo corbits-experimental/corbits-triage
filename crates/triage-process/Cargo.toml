@@ -1,0 +1,14 @@
+[package]
+name = "triage-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "L1 bounded child-process runner for Triage isolation plugins"
+
+[dependencies]
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

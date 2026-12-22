@@ -10,5 +10,8 @@ description = "L2 macOS Seatbelt sandbox-exec isolation plugin for Triage"
 [dependencies]
 triage-proto = { path = "../triage-proto" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+triage-process = { path = "../triage-process" }
+
 [lints]
 workspace = true
