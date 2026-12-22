@@ -948,6 +948,25 @@ pub fn extract_line_window(
     Ok(excerpt.join("\n"))
 }
 
+/// Reports whether tracked files in `repo_root` differ from `HEAD`. Untracked files are ignored.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `git status` fails or its output exceeds the default cap.
+pub fn git_has_tracked_changes(repo_root: &Path) -> Result<bool, GitError> {
+    let out = run_git_bounded(
+        repo_root,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+        GitRunOptions::strict(DEFAULT_MAX_OUTPUT_BYTES),
+    )?;
+    Ok(!out.is_empty())
+}
+
 /// Reads a 1-based line-numbered excerpt covering `anchor.start_line - radius` through
 /// `anchor.end_line + radius` from `repo_root`.
 ///
