@@ -707,7 +707,7 @@ fn build_turn_request(
     }
 }
 
-fn add_usage(total: &mut TokenUsage, delta: TokenUsage) {
+const fn add_usage(total: &mut TokenUsage, delta: TokenUsage) {
     total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
     total.cached_input_tokens = total
@@ -888,7 +888,8 @@ fn index_and_validate_tool_results(
     let mut expected_counts: HashMap<&str, usize> = HashMap::new();
     for slot in slots {
         if let PendingToolSlot::Pending { id, .. } = slot {
-            *expected_counts.entry(id.as_str()).or_insert(0) += 1;
+            let count = expected_counts.entry(id.as_str()).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
 
@@ -925,7 +926,7 @@ fn index_and_validate_tool_results(
             {
                 return Err(LlmError::from(err.clone()));
             }
-            *offset += 1;
+            *offset = offset.saturating_add(1);
         }
     }
 

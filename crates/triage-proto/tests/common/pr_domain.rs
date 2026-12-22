@@ -654,7 +654,7 @@ impl SimulatedAgenticAnalyzer {
         })
     }
 
-    pub(crate) fn with_out_of_hunk_finding(mut self, enabled: bool) -> Self {
+    pub(crate) const fn with_out_of_hunk_finding(mut self, enabled: bool) -> Self {
         self.emit_out_of_hunk_finding = enabled;
         self
     }
@@ -856,9 +856,10 @@ impl PostHook<BriefStageInput<PrDomain>, Brief<PrDomain>, ReadOnlyContext<PrDoma
     fn after(
         &self,
         _input: &BriefStageInput<PrDomain>,
-        mut brief: Brief<PrDomain>,
+        output: Brief<PrDomain>,
         ctx: &ReadOnlyContext<PrDomain>,
     ) -> Result<Brief<PrDomain>, HookError> {
+        let mut brief = output;
         let reader = ctx.view(ContextScope::Full);
         let hunks = reader
             .get_required::<DiffHunksPayload>()

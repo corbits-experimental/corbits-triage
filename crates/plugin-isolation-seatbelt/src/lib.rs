@@ -233,7 +233,8 @@ fn resolve_safe_cwd(repo_root: &Path, candidate: &Path) -> Result<PathBuf, Isola
 }
 
 fn canonical_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok())
+    let home = std::env::var_os("HOME")?;
+    fs::canonicalize(home).ok()
 }
 
 fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {

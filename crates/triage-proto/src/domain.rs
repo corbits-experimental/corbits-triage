@@ -200,7 +200,7 @@ impl<D: TriageDomain> Policy<D> {
     }
 
     #[must_use]
-    pub fn with_default_rule(mut self, default_rule: RulePolicy) -> Self {
+    pub const fn with_default_rule(mut self, default_rule: RulePolicy) -> Self {
         self.default_rule = default_rule;
         self
     }

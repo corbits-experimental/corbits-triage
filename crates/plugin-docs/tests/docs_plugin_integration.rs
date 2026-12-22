@@ -8,7 +8,9 @@ use plugin_docs::{
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DocsBundleArtifact;
 use triage_git::domain::{LinkedDoc, PrEvent, PrReviewContext, PrTrigger};
-use triage_proto::artifact::{ArtifactReader, ArtifactSpec, Audience, ContextScope, StoreError};
+use triage_proto::artifact::{
+    ArtifactReader, ArtifactSpec as _, Audience, ContextScope, StoreError,
+};
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
 use triage_proto::engine::TriageEngine;
@@ -17,7 +19,7 @@ use triage_proto::keys::{
     ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
 };
 use triage_proto::stages::{
-    Analyzer, EventRouter, GatherPlugin, ReviewPlan, RouteCommand, RouteOutput, RunMeta,
+    Analyzer, EventRouter, GatherPlugin as _, ReviewPlan, RouteCommand, RouteOutput, RunMeta,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -154,11 +156,11 @@ impl Analyzer<CodePrDomain> for FullDocsConsumerAnalyzer {
         artifacts: ArtifactReader<'_>,
     ) -> Result<AnalyzerOutput<CodePrDomain>, StageError> {
         let record = artifacts.get_required::<DocsBundleArtifact>()?;
-        let mut slot = self
+        *self
             .observed
             .lock()
-            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))?;
-        *slot = Some(record.payload);
+            .map_err(|_| StageError::execution("analyze", "observed mutex poisoned"))? =
+            Some(record.payload);
         Ok(AnalyzerOutput {
             plugin_id: self.id.clone(),
             plugin_version: self.version.clone(),
@@ -427,7 +429,7 @@ fn configurable_max_doc_bytes_is_unlimited_by_default_and_utf8_safe() -> TestRes
 
     let large_body = "a".repeat(120_000);
     let mut review = sample_review_context(&large_body);
-    review.pr_body = large_body.clone();
+    review.pr_body = large_body;
     let unlimited = build_docs_bundle(&review, None);
     let pr_doc = unlimited.docs.first().ok_or("missing PR doc")?;
     assert!(pr_doc.content.len() > 120_000);

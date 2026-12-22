@@ -6,7 +6,7 @@ use std::path::Path;
 use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact};
 use triage_git::domain::PrSignalKind;
 use triage_llm::client::ReasoningEffort;
-use triage_proto::artifact::{ArtifactSpec, ContextScope};
+use triage_proto::artifact::{ArtifactSpec as _, ContextScope};
 use triage_proto::keys::{ArtifactKey, KeyError};
 
 const PLUGIN_ID_PREFIX: &str = "triage.review.";

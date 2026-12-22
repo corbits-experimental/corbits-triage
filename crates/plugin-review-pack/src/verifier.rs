@@ -52,7 +52,10 @@ pub struct LlmSkepticVerifierBackend {
     max_file_bytes: usize,
 }
 
-#[cfg_attr(not(feature = "native"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "native"),
+    expect(dead_code, reason = "only the native verifier reads these fields")
+)]
 #[derive(Clone, Copy)]
 struct ExcerptSource<'a> {
     repo_root: &'a Path,
@@ -121,7 +124,7 @@ impl LlmSkepticVerifierBackend {
     }
 }
 
-fn verifier_shell_guidance(with_shell: bool) -> &'static str {
+const fn verifier_shell_guidance(with_shell: bool) -> &'static str {
     if with_shell {
         "When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c`, `node -e`, `bun -e`, `pytest`, or `cargo test`; direct any caches or build output to `/tmp`) and cite the observed output.\n"
     } else {
@@ -129,7 +132,7 @@ fn verifier_shell_guidance(with_shell: bool) -> &'static str {
     }
 }
 
-fn verifier_closing(with_shell: bool) -> &'static str {
+const fn verifier_closing(with_shell: bool) -> &'static str {
     if with_shell {
         "Batch related checks and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:"
     } else {
@@ -513,13 +516,15 @@ fn resolve_fingerprint(
             CandidateIdField::Int(n) => {
                 usize::try_from(n).map_err(|_| format!("candidate id out of range: {n}"))?
             }
-            CandidateIdField::Str(s) => s
-                .trim()
-                .strip_prefix('#')
-                .unwrap_or(s.trim())
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid candidate id '{s}'"))?,
+            CandidateIdField::Str(s) => {
+                let trimmed = s.trim();
+                trimmed
+                    .strip_prefix('#')
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid candidate id '{s}'"))?
+            }
         };
         let (_, finding) = ordinal
             .checked_sub(1)

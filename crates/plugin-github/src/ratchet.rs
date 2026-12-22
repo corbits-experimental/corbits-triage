@@ -34,9 +34,10 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
     fn after(
         &self,
         input: &BriefStageInput<CodePrDomain>,
-        mut brief: Brief<CodePrDomain>,
+        output: Brief<CodePrDomain>,
         ctx: &ReadOnlyContext<CodePrDomain>,
     ) -> Result<Brief<CodePrDomain>, HookError> {
+        let mut brief = output;
         let diff_rec = ctx
             .view(ContextScope::Full)
             .get::<DiffArtifact>()

@@ -77,7 +77,7 @@ impl ShellAgentAnalyzer {
     }
 
     #[must_use]
-    pub fn spec(&self) -> &AnalyzerSpec {
+    pub const fn spec(&self) -> &AnalyzerSpec {
         &self.spec
     }
     fn build_system_prompt(

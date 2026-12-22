@@ -55,13 +55,13 @@ impl<D: TriageDomain> Improver<D> for NoiseDemotionImprover {
         let mut by_rule: BTreeMap<RuleId, RuleAccumulator> = BTreeMap::new();
         for event in outcomes {
             let acc = by_rule.entry(event.rule_id.clone()).or_default();
-            acc.total += 1;
+            acc.total = acc.total.saturating_add(1);
             match &event.signal {
                 OutcomeSignal::DismissedAsFalsePositive | OutcomeSignal::ResolvedWithoutChange => {
-                    acc.false_positives += 1;
+                    acc.false_positives = acc.false_positives.saturating_add(1);
                 }
                 OutcomeSignal::Accepted | OutcomeSignal::FixedInFollowup => {
-                    acc.accepted_or_fixed += 1;
+                    acc.accepted_or_fixed = acc.accepted_or_fixed.saturating_add(1);
                 }
                 OutcomeSignal::HumanOverride { .. } => {}
             }

@@ -17,7 +17,7 @@ use triage_git::git::{
     git_resolve_branch_ref, git_resolve_diff_base, git_rev_list_count, git_rev_parse,
 };
 use triage_proto::artifact::{
-    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, ContextSection,
+    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec as _, ContextSection,
 };
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
@@ -397,7 +397,7 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
         base_ref: base_ref.to_owned(),
         head_ref: head_ref.to_owned(),
         head_sha,
-        merge_base_sha: merge_base_sha.clone(),
+        merge_base_sha,
         behind_base_count,
         own_commit_count,
         own_commits,
@@ -410,18 +410,25 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
         unresolved: Vec::new(),
     };
 
+    gather_stack(repo_root, &mut artifact, &mut unresolved);
+    artifact.unresolved = unresolved.0;
+    artifact
+}
+
+/// Fills the stack fields of `artifact` when its base is a named non-default branch.
+fn gather_stack(repo_root: &Path, artifact: &mut LineageArtifact, unresolved: &mut Unresolved) {
     if let Some((default_name, default_ref)) = git_detect_default_branch(repo_root) {
         artifact.default_branch = Some(default_name.clone());
         let default_full_ref = git_resolve_branch_ref(repo_root, &default_ref);
-        let is_named_non_default_branch =
-            git_resolve_branch_ref(repo_root, base_ref).is_some_and(|base_full_ref| {
+        let is_named_non_default_branch = git_resolve_branch_ref(repo_root, &artifact.base_ref)
+            .is_some_and(|base_full_ref| {
                 !is_default_branch_ref(&base_full_ref, &default_name, default_full_ref.as_deref())
             });
         let stack_count = if is_named_non_default_branch {
             unresolved
                 .ok(
                     "whether this PR is stacked on another",
-                    git_rev_list_count(repo_root, &default_ref, &merge_base_sha),
+                    git_rev_list_count(repo_root, &default_ref, &artifact.merge_base_sha),
                 )
                 .unwrap_or(0)
         } else {
@@ -430,7 +437,7 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
         if stack_count > 0
             && let Some(stack_mb) = unresolved.ok(
                 "where the stack left the default branch",
-                git_merge_base(repo_root, &default_ref, &merge_base_sha),
+                git_merge_base(repo_root, &default_ref, &artifact.merge_base_sha),
             )
         {
             let all_files = unresolved
@@ -439,7 +446,7 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
                     git_diff_range_name_only(
                         repo_root,
                         &stack_mb,
-                        &merge_base_sha,
+                        &artifact.merge_base_sha,
                         DEFAULT_MAX_OUTPUT_BYTES,
                     ),
                 )
@@ -448,7 +455,7 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
             artifact.stack_commits = unresolved
                 .ok(
                     "foundation commits",
-                    list_lineage_commits(repo_root, &stack_mb, &merge_base_sha),
+                    list_lineage_commits(repo_root, &stack_mb, &artifact.merge_base_sha),
                 )
                 .unwrap_or_default();
             artifact.stack_merge_base_sha = Some(stack_mb);
@@ -457,8 +464,6 @@ fn gather_lineage(repo_root: &Path, base_ref: &str, head_ref: &str) -> LineageAr
             artifact.stack_changed_files = all_files.into_iter().take(MAX_STACK_FILES).collect();
         }
     }
-    artifact.unresolved = unresolved.0;
-    artifact
 }
 
 fn is_default_branch_ref(

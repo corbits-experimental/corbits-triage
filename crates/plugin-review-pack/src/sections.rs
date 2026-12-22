@@ -80,8 +80,9 @@ pub fn render_lean_sections(
     changed_files: &ChangedFilesArtifact,
     extra_lean_sections: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut body_sections = Vec::with_capacity(2 + extra_lean_sections.len());
-    let mut map_headings: Vec<&str> = Vec::with_capacity(2 + extra_lean_sections.len());
+    let mut body_sections = Vec::with_capacity(extra_lean_sections.len().saturating_add(2));
+    let mut map_headings: Vec<&str> =
+        Vec::with_capacity(extra_lean_sections.len().saturating_add(2));
 
     map_headings.push("Changed Files");
     body_sections.push((
@@ -111,7 +112,7 @@ pub fn render_lean_sections(
         changed_files.files.len(),
         map_headings.join(", ")
     );
-    let mut sections = Vec::with_capacity(1 + body_sections.len());
+    let mut sections = Vec::with_capacity(body_sections.len().saturating_add(1));
     sections.push(("Workspace Resource Map".to_owned(), resource_map));
     sections.extend(body_sections);
     sections
@@ -278,7 +279,7 @@ fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
             omitted.push(item.file);
             continue;
         }
-        let avail = remaining - sep;
+        let avail = remaining.saturating_sub(sep);
 
         if item.tier == 3 {
             if min_diff_file_bytes(item.file) > avail {
@@ -297,7 +298,9 @@ fn render_budgeted_diff_body(diff: &DiffArtifact) -> String {
         }
 
         let cap = if remaining_tier_bytes > remaining {
-            (remaining / remaining_in_tier)
+            remaining
+                .checked_div(remaining_in_tier)
+                .unwrap_or(remaining)
                 .clamp(MIN_OVERFLOW_FILE_BYTES, MAX_OVERFLOW_FILE_BYTES)
                 .min(avail)
         } else {

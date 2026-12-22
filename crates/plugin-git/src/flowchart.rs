@@ -109,7 +109,7 @@ pub fn build_mermaid_flowchart(
                 "    n{node_idx}[\"{short} (+{}/-{})\"]",
                 e.additions, e.deletions
             );
-            node_idx += 1;
+            node_idx = node_idx.saturating_add(1);
         }
         mermaid.push_str("  end\n");
     }

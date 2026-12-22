@@ -229,7 +229,7 @@ pub(crate) fn collect_callers(
                 caller_line,
                 snippet,
             });
-            sym_count += 1;
+            sym_count = sym_count.saturating_add(1);
             if limits.callers.is_some_and(|lim| callers.len() >= lim) {
                 return Ok(callers);
             }
@@ -509,7 +509,7 @@ fn path_matches_import(def_path: &str, origin_path: &str, import_str: &str) -> b
             .is_some_and(|dir| dir == as_path || dir.ends_with(&format!("/{as_path}")))
 }
 
-fn is_ident_byte(b: u8) -> bool {
+const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -751,7 +751,7 @@ fn match_method_declaration_line(path: &str, trimmed: &str, symbol: &str) -> boo
             continue;
         }
         let after_generics = after_balanced(after_sym.trim_start(), '<', '>')
-            .map_or(after_sym.trim_start(), str::trim_start);
+            .map_or_else(|| after_sym.trim_start(), str::trim_start);
         if !after_generics.starts_with('(') {
             continue;
         }

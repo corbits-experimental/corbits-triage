@@ -40,8 +40,8 @@ use triage_proto::keys::{
 };
 use triage_proto::stages::{
     ActionPlan, ActionPlanner, ActionVisibility, Analyzer, AnchorPlacement, Brief, BriefFinding,
-    BriefStageInput, BriefSynthesizer, CandidateAction, EventRouter, GatherCache, GatherPlugin,
-    ReadOnlyContext, RouteCommand, RunMeta, SuppressionReason, VerificationStatus,
+    BriefStageInput, BriefSynthesizer, CandidateAction, EventRouter as _, GatherCache,
+    GatherPlugin, ReadOnlyContext, RouteCommand, RunMeta, SuppressionReason, VerificationStatus,
 };
 use triage_proto::{AnalyzeTaskOutput, GatherTaskOutput, ReviewStep};
 
@@ -335,11 +335,18 @@ fn test_01_full_pr_review_pipeline() -> TestResult {
 
     let v1 = PluginVersion::parse("1.0.0")?;
     let mut engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
-        .with_gather_plugin(GitDiffGatherPlugin::new(v1.clone(), diff_runs.clone())?)
-        .with_gather_plugin(TicketsGatherPlugin::new(v1.clone(), ticket_runs.clone())?)
-        .with_analyzer(PureStaticAnalyzer::new(v1.clone(), pure_runs.clone())?)
+        .with_gather_plugin(GitDiffGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&diff_runs),
+        )?)
+        .with_gather_plugin(TicketsGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&ticket_runs),
+        )?)
+        .with_analyzer(PureStaticAnalyzer::new(v1.clone(), Arc::clone(&pure_runs))?)
         .with_analyzer(
-            SimulatedAgenticAnalyzer::new(v1, agent_runs.clone())?.with_out_of_hunk_finding(true),
+            SimulatedAgenticAnalyzer::new(v1, Arc::clone(&agent_runs))?
+                .with_out_of_hunk_finding(true),
         );
 
     let dismiss_rule = RuleId::parse("triage.static-lint/no-unwrap")?;
@@ -475,7 +482,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
         )?)
         .with_analyzer(SimulatedAgenticAnalyzer::new(
             v1.clone(),
-            agent_runs.clone(),
+            Arc::clone(&agent_runs),
         )?);
     let ok_report = engine_full.handle_trigger(sample_pr_trigger("run-02b", "sha2b")?, &policy)?;
     assert_eq!(ok_report.reviews.len(), 1);
@@ -486,7 +493,10 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
     let missing_key = ArtifactKey::parse("triage.sbom/dependencies")?;
     let bad_analyzer_id = PluginId::parse("triage.sbom-check")?;
     let engine_missing = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
-        .with_gather_plugin(GitDiffGatherPlugin::new(v1.clone(), gather_runs.clone())?)
+        .with_gather_plugin(GitDiffGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&gather_runs),
+        )?)
         .with_analyzer(UnmetDependencyAnalyzer {
             id: bad_analyzer_id.clone(),
             version: v1,
@@ -512,7 +522,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
     let engine_bad_scope = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(TicketsGatherPlugin::new(
             PluginVersion::parse("1.0.0")?,
-            scope_gather_runs.clone(),
+            Arc::clone(&scope_gather_runs),
         )?)
         .with_analyzer(UnmetDependencyAnalyzer {
             id: scope_bad_id.clone(),
@@ -646,11 +656,11 @@ fn test_04_gather_cache_and_selective_invalidation() -> TestResult {
                 TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
                     .with_gather_plugin(GitDiffGatherPlugin::new(
                         PluginVersion::parse(diff_ver)?,
-                        diff_runs.clone(),
+                        Arc::clone(&diff_runs),
                     )?)
                     .with_gather_plugin(TicketsGatherPlugin::new(
                         PluginVersion::parse(ticket_ver)?,
-                        ticket_runs.clone(),
+                        Arc::clone(&ticket_runs),
                     )?)
                     .with_analyzer(PureStaticAnalyzer::new(
                         PluginVersion::parse("1.0.0")?,
@@ -719,8 +729,11 @@ fn test_05_slack_interactive_trigger_bypasses_pr_pipeline() -> TestResult {
     let v1 = PluginVersion::parse("1.0.0")?;
 
     let engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
-        .with_gather_plugin(GitDiffGatherPlugin::new(v1.clone(), diff_runs.clone())?)
-        .with_analyzer(PureStaticAnalyzer::new(v1, pure_runs.clone())?);
+        .with_gather_plugin(GitDiffGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&diff_runs),
+        )?)
+        .with_analyzer(PureStaticAnalyzer::new(v1, Arc::clone(&pure_runs))?);
 
     let trigger = PrTrigger::SlackMention {
         channel_id: "C01ENG".to_owned(),
@@ -1571,8 +1584,8 @@ fn test_12_optional_stages_and_all_findings_visibility() -> TestResult {
         .with_analyzer(PureStaticAnalyzer::new(v1, Arc::new(AtomicUsize::new(0)))?)
         .with_brief_synthesizer(PrBriefSynthesizer)
         .with_action_planner(AllFindingsAuditPlanner {
-            seen_total: seen_total.clone(),
-            seen_shadow: seen_shadow.clone(),
+            seen_total: Arc::clone(&seen_total),
+            seen_shadow: Arc::clone(&seen_shadow),
         });
     let rep_all = engine_all.handle_trigger(sample_pr_trigger("run-12c", "sha12c")?, &policy)?;
     let gate_all = at(&rep_all.reviews, 0)?
@@ -1694,7 +1707,7 @@ impl Analyzer<PrDomain> for BarrierAnalyzer {
     }
 }
 
-fn assert_send_sync<T: Send + Sync>() {}
+const fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
 fn test_13_parallel_execution_and_send_sync_proof() -> TestResult {
@@ -1713,7 +1726,7 @@ fn test_13_parallel_execution_and_send_sync_proof() -> TestResult {
         .with_gather_plugin(BarrierGatherPlugin {
             plugin_id: PluginId::parse("triage.git-diff")?,
             version: v1.clone(),
-            barrier: gather_barrier.clone(),
+            barrier: Arc::clone(&gather_barrier),
             kind: BarrierArtifactKind::Diff,
         })
         .with_gather_plugin(BarrierGatherPlugin {
@@ -1725,7 +1738,7 @@ fn test_13_parallel_execution_and_send_sync_proof() -> TestResult {
         .with_analyzer(BarrierAnalyzer {
             plugin_id: analyzer_a.clone(),
             version: v1.clone(),
-            barrier: analyze_barrier.clone(),
+            barrier: Arc::clone(&analyze_barrier),
         })
         .with_analyzer(BarrierAnalyzer {
             plugin_id: analyzer_b.clone(),
@@ -2029,8 +2042,14 @@ fn verify_strict_verifier_and_input_cache_invalidation(
     let diff_runs = Arc::new(AtomicUsize::new(0));
     let ticket_runs = Arc::new(AtomicUsize::new(0));
     let cache_eng = TriageEngine::minimal(PrEventRouter)
-        .with_gather_plugin(GitDiffGatherPlugin::new(v1.clone(), diff_runs.clone())?)
-        .with_gather_plugin(TicketsGatherPlugin::new(v1.clone(), ticket_runs.clone())?)
+        .with_gather_plugin(GitDiffGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&diff_runs),
+        )?)
+        .with_gather_plugin(TicketsGatherPlugin::new(
+            v1.clone(),
+            Arc::clone(&ticket_runs),
+        )?)
         .with_gather_cache(cache);
 
     let trig_1 = sample_pr_trigger("run-14-cache-1", "same-sha")?;
@@ -2579,10 +2598,10 @@ fn verify_plugin_packs(v1: &PluginVersion, policy: &Policy<PrDomain>) -> TestRes
     pack_eng.register_pack(PrStandardReviewPack {
         version: v1.clone(),
         cache: cache.clone(),
-        diff_runs: diff_runs.clone(),
-        ticket_runs: ticket_runs.clone(),
-        static_runs: static_runs.clone(),
-        agent_runs: agent_runs.clone(),
+        diff_runs: Arc::clone(&diff_runs),
+        ticket_runs: Arc::clone(&ticket_runs),
+        static_runs: Arc::clone(&static_runs),
+        agent_runs: Arc::clone(&agent_runs),
     })?;
 
     let mut pack_policy = Policy::<PrDomain>::new(GateMode::Active);

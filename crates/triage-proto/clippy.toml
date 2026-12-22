@@ -1,0 +1,27 @@
+# L0 stays free of I/O so it can run anywhere, including wasm32.
+disallowed-types = [
+  { path = "std::fs::File", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::OpenOptions", reason = "L0 must not touch the filesystem" },
+  { path = "std::net::TcpListener", reason = "L0 must not use the network" },
+  { path = "std::net::TcpStream", reason = "L0 must not use the network" },
+  { path = "std::net::UdpSocket", reason = "L0 must not use the network" },
+  { path = "std::process::Command", reason = "L0 must not start processes" },
+]
+disallowed-methods = [
+  { path = "std::fs::canonicalize", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::copy", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::create_dir", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::create_dir_all", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::metadata", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::read", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::read_dir", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::read_to_string", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::remove_dir", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::remove_dir_all", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::remove_file", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::rename", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::symlink_metadata", reason = "L0 must not touch the filesystem" },
+  { path = "std::fs::write", reason = "L0 must not touch the filesystem" },
+  { path = "std::env::var", reason = "L0 must not read the environment" },
+  { path = "std::env::var_os", reason = "L0 must not read the environment" },
+]

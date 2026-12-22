@@ -18,7 +18,7 @@ use triage_git::diff::{DiffLineKind, FileStatus};
 use triage_git::domain::{LinkedDoc, PrEvent, PrReviewContext, PrTrigger};
 use triage_git::git::{git_diff_parsed, git_rev_parse};
 use triage_proto::artifact::{
-    ArtifactReader, ArtifactSpec, Audience, ContextScope, ContextSection, StoreError,
+    ArtifactReader, ArtifactSpec as _, Audience, ContextScope, ContextSection, StoreError,
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
@@ -521,11 +521,11 @@ impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
                 .all(|s| s.heading != "Git & Stack Lineage" && s.heading != "Change Clusters")
         );
         let sections = artifacts.context_sections_for(Audience::Full);
-        let mut slot = self
+        *self
             .captured
             .lock()
-            .map_err(|_| StageError::execution("analyze", "lineage probe lock poisoned"))?;
-        *slot = Some((lineage, sections));
+            .map_err(|_| StageError::execution("analyze", "lineage probe lock poisoned"))? =
+            Some((lineage, sections));
         Ok(AnalyzerOutput {
             plugin_id: self.id.clone(),
             plugin_version: self.version.clone(),
@@ -727,11 +727,11 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
                 .all(|s| s.heading != "Change Clusters" && s.heading != "Git & Stack Lineage")
         );
         let sections = artifacts.context_sections_for(Audience::Full);
-        let mut slot = self
+        *self
             .captured
             .lock()
-            .map_err(|_| StageError::execution("analyze", "snapshot probe lock poisoned"))?;
-        *slot = Some((diff, changed, sections));
+            .map_err(|_| StageError::execution("analyze", "snapshot probe lock poisoned"))? =
+            Some((diff, changed, sections));
         Ok(AnalyzerOutput {
             plugin_id: self.id.clone(),
             plugin_version: self.version.clone(),

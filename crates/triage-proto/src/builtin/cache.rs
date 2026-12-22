@@ -63,19 +63,21 @@ impl InMemoryGatherCache {
 impl GatherCache for InMemoryGatherCache {
     fn get(&self, key: &CacheKey) -> Result<Option<ArtifactBundle>, StageError> {
         let mut guard = self.lock()?;
-        if let Some(bundle) = guard.entries.get(key).cloned() {
-            guard.hits += 1;
-            Ok(Some(bundle))
+        let bundle = guard.entries.get(key).cloned();
+        if bundle.is_some() {
+            guard.hits = guard.hits.saturating_add(1);
         } else {
-            guard.misses += 1;
-            Ok(None)
+            guard.misses = guard.misses.saturating_add(1);
         }
+        drop(guard);
+        Ok(bundle)
     }
 
     fn put(&self, key: CacheKey, bundle: ArtifactBundle) -> Result<(), StageError> {
         let mut guard = self.lock()?;
         guard.entries.insert(key, bundle);
-        guard.writes += 1;
+        guard.writes = guard.writes.saturating_add(1);
+        drop(guard);
         Ok(())
     }
 }

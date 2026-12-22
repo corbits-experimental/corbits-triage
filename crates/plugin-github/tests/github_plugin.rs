@@ -1638,7 +1638,7 @@ fn router_caps_reviews_above_max_review_rounds_with_human_handoff() -> TestResul
 #[test]
 fn partial_review_with_author_fix_keeps_action_required_check_run() -> TestResult {
     use triage_proto::artifact::TypedBlobStore;
-    use triage_proto::stages::{ActionPlanner, AnalyzerFailure, ReviewPlan};
+    use triage_proto::stages::{ActionPlanner as _, AnalyzerFailure, ReviewPlan};
 
     let finding = make_finding(
         "triage.review.logic/bug",

@@ -5,6 +5,11 @@
 //! `plugin-isolation-seatbelt`, `plugin-isolation-apple-container`) into
 //! [`triage_proto::engine::TriageEngine`] with synchronous OpenAI-compatible
 //! inference and isolated command execution.
+#![expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the CLI reports through stdout and stderr"
+)]
 
 mod cli;
 mod docs;

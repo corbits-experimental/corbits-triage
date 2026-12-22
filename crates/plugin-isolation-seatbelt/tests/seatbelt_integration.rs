@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
 use triage_proto::isolation::{
-    IsolatedCommand, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
+    IsolatedCommand, Isolation as _, IsolationError, IsolationPolicy, NetworkPolicy,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

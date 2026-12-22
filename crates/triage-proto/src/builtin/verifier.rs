@@ -177,7 +177,7 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
         for finding in &output.findings {
             match verdict_map.get(&finding.fingerprint) {
                 Some(VerifierDecision::Dismiss { reason }) => {
-                    dismissed += 1;
+                    dismissed = dismissed.saturating_add(1);
                     output.ruled_out.push(RuledOut {
                         rule_id: finding.rule_id.clone(),
                         anchor: finding.anchor.clone(),

@@ -17,7 +17,7 @@ use triage_git::artifacts::DocsBundleArtifact;
 use triage_git::domain::{LinkedDoc, PrReviewContext};
 use triage_proto::PluginPack;
 use triage_proto::artifact::{
-    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec,
+    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec as _,
 };
 use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
@@ -156,7 +156,7 @@ pub fn build_docs_bundle(
     review: &PrReviewContext,
     max_doc_bytes: Option<usize>,
 ) -> DocsBundleArtifact {
-    let mut docs = Vec::with_capacity(review.linked_docs.len() + 1);
+    let mut docs = Vec::with_capacity(review.linked_docs.len().saturating_add(1));
     let pr_title = normalize_inline(&review.pr_title);
     let pr_body = normalize_markdown(&review.pr_body);
     if !pr_title.is_empty() || !pr_body.is_empty() {

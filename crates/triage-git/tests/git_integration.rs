@@ -20,7 +20,7 @@ use triage_git::git::{
     git_diff_parsed, git_diff_summary_parsed, git_grep_bounded, git_resolve_diff_base,
     git_rev_parse, git_show, git_show_bounded, read_line_window, read_line_window_bounded,
 };
-use triage_proto::artifact::{ArtifactSpec, ContextScope, StoreError, TypedBlobStore};
+use triage_proto::artifact::{ArtifactSpec as _, ContextScope, StoreError, TypedBlobStore};
 use triage_proto::domain::{GateMode, Policy, PolicyError, PolicyProposal};
 use triage_proto::keys::{PluginId, PluginVersion};
 

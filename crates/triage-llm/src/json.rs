@@ -326,7 +326,7 @@ impl SseStreamDecoder {
         Ok(())
     }
 
-    fn record_payload_bytes(&mut self, added: usize) -> Result<(), LlmError> {
+    const fn record_payload_bytes(&mut self, added: usize) -> Result<(), LlmError> {
         let next = self.payload_bytes.saturating_add(added);
         if next > self.max_payload_bytes {
             return Err(LlmError::ResponseLimitExceeded {
@@ -693,9 +693,10 @@ fn scan_json_candidates(trimmed: &str) -> ScannedJsonCandidates<'_> {
     out
 }
 
-/// Returns valid JSON candidates extracted from `raw` in preference order
-/// (whole response, `json`-tagged fenced blocks, other fenced blocks, top-level objects),
-/// ordered newest-first within each tier so final revisions win while trailing examples are skipped.
+/// Returns valid JSON candidates extracted from `raw` in preference order.
+///
+/// Tiers are the whole response, `json`-tagged fenced blocks, other fenced blocks, then top-level
+/// objects, ordered newest-first within each tier so final revisions win while trailing examples are skipped.
 #[must_use]
 pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
     let trimmed = raw.trim();

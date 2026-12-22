@@ -918,20 +918,20 @@ impl<D: TriageDomain> TriageEngine<D> {
         loop {
             match session.next_step() {
                 ReviewStep::RunGather(tasks) => {
-                    let indices: Vec<usize> = tasks.iter().map(|t| t.plugin_idx).collect();
                     let session_ref = &session;
-                    let jobs = indices
-                        .into_iter()
+                    let jobs = tasks
+                        .iter()
+                        .map(|t| t.plugin_idx)
                         .map(|idx| move || session_ref.execute_gather_task(idx))
                         .collect();
                     let outputs = run_parallel_indexed("gather", jobs)?;
                     session.apply_gather_outputs(outputs)?;
                 }
                 ReviewStep::RunAnalyze(tasks) => {
-                    let indices: Vec<usize> = tasks.iter().map(|t| t.analyzer_idx).collect();
                     let session_ref = &session;
-                    let jobs = indices
-                        .into_iter()
+                    let jobs = tasks
+                        .iter()
+                        .map(|t| t.analyzer_idx)
                         .map(|idx| {
                             move || {
                                 let result = session_ref

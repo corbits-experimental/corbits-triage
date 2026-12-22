@@ -277,7 +277,7 @@ pub struct ArtifactBatch {
 
 impl ArtifactBatch {
     #[must_use]
-    pub fn producer(&self) -> &PluginId {
+    pub const fn producer(&self) -> &PluginId {
         &self.producer
     }
 
@@ -287,12 +287,12 @@ impl ArtifactBatch {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -307,7 +307,7 @@ pub struct ArtifactBatchBuilder {
 
 impl ArtifactBatchBuilder {
     #[must_use]
-    pub fn new(producer: PluginId, version: PluginVersion) -> Self {
+    pub const fn new(producer: PluginId, version: PluginVersion) -> Self {
         Self {
             producer,
             version,
@@ -370,12 +370,12 @@ impl ArtifactBundle {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -650,7 +650,7 @@ mod tests {
     use crate::builtin::cache::InMemoryGatherCache;
     use crate::domain::{GateMode, Policy};
     use crate::keys::{CacheKey, RevisionKey, SubjectKey};
-    use crate::stages::GatherCache;
+    use crate::stages::GatherCache as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

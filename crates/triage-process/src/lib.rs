@@ -28,7 +28,7 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    const fn new(child: Child) -> Self {
         Self { child: Some(child) }
     }
 
@@ -216,6 +216,7 @@ fn read_stream_bounded<R: Read>(
                 guard.truncated = true;
                 drained = drained.saturating_add(slice.len().saturating_sub(take));
             }
+            drop(guard);
         }
         if drained >= MAX_DRAIN_OVERFLOW_BYTES {
             overflow.store(true, Ordering::Relaxed);
