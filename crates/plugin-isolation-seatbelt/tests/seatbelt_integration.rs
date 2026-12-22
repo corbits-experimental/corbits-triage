@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
-use triage_proto::isolation::{
-    IsolatedCommand, Isolation as _, IsolationError, IsolationPolicy, NetworkPolicy,
-};
+use triage_proto::isolation::IsolationError;
+#[cfg(target_os = "macos")]
+use triage_proto::isolation::{IsolatedCommand, Isolation as _, IsolationPolicy, NetworkPolicy};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

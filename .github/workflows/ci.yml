@@ -14,9 +14,9 @@ env:
 
 jobs:
   check:
-    # The sandbox plugins only compile their real code on macOS. Intel runners,
-    # because the Apple Silicon pool ran out of capacity.
-    runs-on: macos-26-intel
+    # The sandbox plugins' macOS code is not compiled here; run the checks in
+    # SELF_HOST.md on a Mac when changing it.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

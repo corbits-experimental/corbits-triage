@@ -29,6 +29,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Default per-command execution timeout (30 seconds).
 pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(any(target_os = "macos", test))]
 const CONTAINER_WORKSPACE_DIR: &str = "/workspace";
 #[cfg(any(target_os = "macos", test))]
 static CONTAINER_NAME_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -323,7 +324,7 @@ fn exec_in_container(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn remove_container(_container_bin: &Path, _container_id: &str) {}
+const fn remove_container(_container_bin: &Path, _container_id: &str) {}
 
 #[cfg(target_os = "macos")]
 use macos::{exec_in_container, launch_container, remove_container, resolve_container_binary};
