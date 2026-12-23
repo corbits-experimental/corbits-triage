@@ -1,0 +1,16 @@
+[package]
+name = "plugin-isolation-none"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "L2 direct host shell execution for Triage without sandboxing"
+
+[dependencies]
+triage-process = { path = "../triage-process" }
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true

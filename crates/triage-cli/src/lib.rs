@@ -2,9 +2,9 @@
 //!
 //! Wires L2 plugin packs (`plugin-git`, `plugin-docs`, `plugin-dep-delta`,
 //! `plugin-code-graph`, `plugin-review-pack`, `plugin-github`,
-//! `plugin-isolation-seatbelt`, `plugin-isolation-apple-container`) into
+//! `plugin-isolation-none`, `plugin-isolation-seatbelt`, `plugin-isolation-apple-container`) into
 //! [`triage_proto::engine::TriageEngine`] with synchronous OpenAI-compatible
-//! inference and isolated command execution.
+//! inference and optional command isolation.
 #![expect(
     clippy::print_stderr,
     clippy::print_stdout,

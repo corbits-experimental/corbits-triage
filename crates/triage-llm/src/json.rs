@@ -19,7 +19,7 @@ const MAX_REASONING_ONLY_BYTES: usize = 512 * 1024;
 const MAX_SSE_CHUNKS: usize = 250_000;
 const MAX_SSE_LINES: usize = 1_000_000;
 const MAX_SSE_TOOL_CALLS: usize = 64;
-const SHELL_TOOLS_JSON: &str = "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"description\":\"Run a read-only shell command inside the isolated workspace.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false}}}]";
+const SHELL_TOOLS_JSON: &str = "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"description\":\"Run a read-only shell command in the repository. Do not modify files or access the network.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false}}}]";
 
 pub(crate) const EMPTY_SSE_STREAM_ERROR: &str =
     "SSE stream completed without content or tool_calls";
@@ -872,7 +872,9 @@ mod tests {
             parsed
                 .pointer("/tools/0/function/description")
                 .and_then(Value::as_str),
-            Some("Run a read-only shell command inside the isolated workspace.")
+            Some(
+                "Run a read-only shell command in the repository. Do not modify files or access the network."
+            )
         );
         assert_eq!(
             parsed

@@ -25,11 +25,13 @@ pub enum OutputFormat {
     Json,
 }
 
-/// L2 command isolation backend for executing analyzer shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Execution backend for analyzer shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum SandboxBackend {
-    /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
+    /// Run directly on the host without process isolation.
     #[default]
+    None,
+    /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
     Seatbelt,
     /// Ephemeral Linux microVM managed via Apple's `container` CLI.
     AppleContainer,
@@ -126,13 +128,8 @@ pub struct ReviewConfig {
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
     #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
-    /// Command isolation backend (`seatbelt` or `apple-container`).
-    #[arg(
-        long = "sandbox",
-        default_value = "seatbelt",
-        value_parser = PossibleValuesParser::new(["seatbelt", "apple-container"])
-            .try_map(|raw| parse_sandbox_backend(&raw)),
-    )]
+    /// Run analyzer commands directly on the host by default, or select a sandbox.
+    #[arg(long, value_enum, default_value_t = SandboxBackend::default())]
     pub sandbox: SandboxBackend,
     /// OCI container image used when `--sandbox apple-container` is selected.
     #[arg(
@@ -196,7 +193,7 @@ impl Default for ReviewConfig {
             lenses: None,
             disable_lenses: None,
             gather_packs: GatherPacksConfig::default(),
-            sandbox: SandboxBackend::Seatbelt,
+            sandbox: SandboxBackend::default(),
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
             review_round: 1,
             max_review_rounds: Some(2),
@@ -295,16 +292,6 @@ fn parse_delivery_mode(raw: &str) -> Result<PrDeliveryMode, String> {
         "none" => Ok(PrDeliveryMode::None),
         other => Err(format!(
             "invalid --delivery '{other}'; expected both, inline, summary, or none"
-        )),
-    }
-}
-
-fn parse_sandbox_backend(raw: &str) -> Result<SandboxBackend, String> {
-    match raw {
-        "seatbelt" => Ok(SandboxBackend::Seatbelt),
-        "apple-container" => Ok(SandboxBackend::AppleContainer),
-        other => Err(format!(
-            "invalid --sandbox '{other}'; expected seatbelt or apple-container"
         )),
     }
 }
@@ -446,6 +433,14 @@ mod tests {
             Ok(ReasoningStrategy::Uniform(ReasoningEffort::Low))
         );
         assert!(resolve_reasoning_strategy(None, Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn sandbox_defaults_to_direct_execution() -> Result<(), CliError> {
+        let default = parse_args(["review"])?;
+        assert_eq!(default, parse_args(["review", "--sandbox", "none"])?);
+        assert!(matches!(default, CliCommand::Review(cfg) if cfg.sandbox == SandboxBackend::None));
+        Ok(())
     }
 
     #[test]

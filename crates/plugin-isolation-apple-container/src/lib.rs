@@ -159,6 +159,9 @@ fn validate_policy(policy: &IsolationPolicy) -> Result<(), IsolationError> {
             "AppleContainerIsolation cannot enforce NetworkPolicy::Allowlist; only NetworkPolicy::Denied is supported"
                 .to_owned(),
         )),
+        NetworkPolicy::Unrestricted => Err(IsolationError::Unavailable(
+            "AppleContainerIsolation only supports NetworkPolicy::Denied".to_owned(),
+        )),
         NetworkPolicy::PublicNoPrivateIps => Err(IsolationError::Unavailable(
             "AppleContainerIsolation cannot enforce NetworkPolicy::PublicNoPrivateIps; only NetworkPolicy::Denied is supported"
                 .to_owned(),
@@ -524,6 +527,10 @@ mod tests {
         let dir = temp_dir("policy")?;
 
         let unsupported = [
+            IsolationPolicy {
+                writable_scratch: true,
+                network: NetworkPolicy::Unrestricted,
+            },
             IsolationPolicy {
                 writable_scratch: true,
                 network: NetworkPolicy::Allowlist(vec!["api.github.com".to_owned()]),

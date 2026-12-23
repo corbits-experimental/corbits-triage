@@ -13,6 +13,15 @@ env:
   RUSTUP_TOOLCHAIN: "1.91.1"
 
 jobs:
+  windows-shell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo test --locked -p triage-cli --lib direct_shell
+
   check:
     strategy:
       fail-fast: false

@@ -6,6 +6,8 @@ This repo is the Rust prototype built to test the pipeline, shared prompt cachin
 
 ## Quickstart
 
+**By default, reviews run model-generated commands directly on your host** (`--sandbox none`). Commands can modify files and use the network with your permissions. For untrusted reviews, use an isolated VM or container, or select `--sandbox seatbelt` or `--sandbox apple-container` on macOS.
+
 Export any OpenAI-compatible endpoint and model, then run `triage-cli` against a local git repo:
 
 ```sh
@@ -35,9 +37,10 @@ crates/
 ├── plugin-code-graph/                  L2: tree-sitter 1-hop callers/callees, referenced types, unresolved local imports, changed-file symbol signatures, and directory siblings
 ├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
 ├── plugin-github/                      L2: GitHub router, review round cap, and action planner
+├── plugin-isolation-none/              L2: direct host shell execution
 ├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin
 ├── plugin-isolation-apple-container/   L2: Apple container Linux microVM plugin
 └── triage-cli/                         L3: CLI runner and report output
 ```
 
-Reviews isolate analyzer shell commands with macOS Seatbelt by default or Apple `container` Linux microVMs (`--sandbox apple-container`). Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`, including dev- and build-dependencies.
+Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`, including dev- and build-dependencies.

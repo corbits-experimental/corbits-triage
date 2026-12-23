@@ -5,10 +5,10 @@ This guide covers running Corbits Triage reviews locally or in CI against cloud 
 ## Requirements
 
 - Rust toolchain 1.91 or newer (`Cargo.toml` uses Rust edition 2024 and sets `rust-version = "1.91"`).
-- macOS for local command isolation:
-  - `plugin-isolation-seatbelt` (`--sandbox seatbelt`, default) requires `/usr/bin/sandbox-exec`.
+- Git and `/bin/sh` on Linux and macOS, or Git for Windows on `PATH` with its bundled POSIX shell.
+- Optional macOS isolation backends
+  - `plugin-isolation-seatbelt` (`--sandbox seatbelt`) requires `/usr/bin/sandbox-exec`.
   - `plugin-isolation-apple-container` (`--sandbox apple-container`) requires the Apple `container` CLI at `/opt/homebrew/bin/container` or `/usr/local/bin/container`.
-- Non-macOS hosts fail closed with `IsolationError::Unavailable` rather than running analyzer commands unsandboxed.
 - Any operating system (macOS, Linux, or Windows) can compile the seven pure workspace crates to `wasm32-unknown-unknown`.
 
 ## Running against an OpenAI-compatible endpoint
@@ -58,9 +58,15 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 
 ## Choosing a sandbox backend
 
-Analyzers and the verifier inspect the repository with read-only shell commands. Every review runs those commands inside an L2 isolation plugin:
+Omitting `--sandbox` is equivalent to `--sandbox none`. Triage warns once on stderr and runs model-generated commands directly on the host. **Commands can write files and access the network with your permissions.** Use a dedicated VM or container for untrusted reviews.
 
-- `--sandbox seatbelt` (default, `plugin-isolation-seatbelt`): Uses macOS `/usr/bin/sandbox-exec`. The profile allows read-only access to the repository, denies network egress, denies `$HOME` reads, and clears the child environment to `PATH`, `LANG`, `LC_ALL`, `HOME=/tmp`, and `TMPDIR=/tmp`.
+Direct commands start in `--repo` with a scrubbed environment, a 30-second default timeout, and a 64 KiB combined stdout/stderr limit. Triage checks that the requested commit is checked out and tracked files are clean before and after direct reviews. This check does not undo changes or detect untracked files.
+
+On Windows, Triage attempts to stop the command tree on timeout. Background processes can survive if their parent has already exited.
+
+On macOS, choose either sandbox explicitly. If the selected backend is unavailable, the review fails without falling back to direct execution.
+
+- `--sandbox seatbelt` (`plugin-isolation-seatbelt`): Uses macOS `/usr/bin/sandbox-exec`. The profile allows read-only access to the repository, denies network egress, denies `$HOME` reads, and clears the child environment to `PATH`, `LANG`, `LC_ALL`, `HOME=/tmp`, and `TMPDIR=/tmp`.
 - `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. For full shell inspection, `--container-image` must provide `git` (and optionally `rg` and `python3`); bare `debian:bookworm-slim` does not pre-install `git`. The microVM is removed with `container rm -f` when the review exits.
 
 ```sh
@@ -70,7 +76,7 @@ cargo run --release -p triage-cli -- review \
   --container-image debian:bookworm-slim
 ```
 
-Both isolation plugins enforce the same defaults:
+Both macOS sandboxes enforce the same defaults.
 
 - Read-only repository access with zero writes to the workspace.
 - Zero network egress from sandboxed commands.
