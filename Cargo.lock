@@ -469,6 +469,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-isolation-none"
+version = "0.1.0"
+dependencies = [
+ "triage-process",
+ "triage-proto",
+]
+
+[[package]]
 name = "plugin-isolation-seatbelt"
 version = "0.1.0"
 dependencies = [
@@ -847,6 +855,7 @@ dependencies = [
  "plugin-git",
  "plugin-github",
  "plugin-isolation-apple-container",
+ "plugin-isolation-none",
  "plugin-isolation-seatbelt",
  "plugin-review-pack",
  "serde",

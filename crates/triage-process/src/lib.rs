@@ -1,8 +1,8 @@
 //! L1 bounded child-process runner shared by the native isolation plugins.
 //!
-//! Captures output up to a byte cap, enforces a wall-clock timeout, and kills the
-//! child's process group so no descendant outlives the call. Empty on non-Unix hosts.
-#![cfg(unix)]
+//! Captures output up to a byte cap and enforces a wall-clock timeout.
+//! Stops the Unix process group or Windows process tree on timeout or overflow.
+#![cfg(any(unix, windows))]
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -45,16 +45,48 @@ impl ChildGuard {
 
     fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.child.take() {
+            // Windows needs a live parent to locate its descendants.
+            #[cfg(windows)]
+            kill_process_tree(child.id());
+            #[cfg(unix)]
             let pid = child.id();
             let _ = child.kill();
             // Signal the isolated process group before wait() reaps `pid` so
             // timed-out grandchildren cannot survive or collide with a reused PID.
+            #[cfg(unix)]
             kill_process_group(pid);
             let _ = child.wait();
         }
     }
 }
 
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let Ok(mut taskkill) =
+            Command::new(std::path::PathBuf::from(root).join(r"System32\taskkill.exe"))
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        else {
+            return;
+        };
+        // Fall back to Child::kill if the tree cleanup utility stalls.
+        let start = Instant::now();
+        while start.elapsed() < PIPE_DRAIN_GRACE {
+            if !matches!(taskkill.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(WAIT_POLL_INTERVAL);
+        }
+        let _ = taskkill.kill();
+        let _ = taskkill.wait();
+    }
+}
+
+#[cfg(unix)]
 fn kill_process_group(pgid: u32) {
     if pgid > 0 {
         let _ = Command::new("/bin/kill")
@@ -74,8 +106,8 @@ impl Drop for ChildGuard {
 
 /// Waits for `spawned` up to `timeout`, capturing at most `max_bytes` of its combined output.
 ///
-/// `spawned` must have piped stdout and stderr and lead its own process group
-/// (`process_group(0)`), because the whole group is killed on timeout or overflow.
+/// `spawned` must have piped stdout and stderr. On Unix it must lead its own
+/// process group (`process_group(0)`) for group cleanup.
 ///
 /// # Errors
 ///
@@ -87,6 +119,7 @@ pub fn run_child_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<IsolatedOutput, IsolationError> {
+    #[cfg(unix)]
     let pgid = spawned.id();
     let mut child = ChildGuard::new(spawned);
     let stdout_pipe = child
@@ -142,6 +175,7 @@ pub fn run_child_bounded(
     }
     stop.store(true, Ordering::Relaxed);
     if !all_drained {
+        #[cfg(unix)]
         // A descendant is still holding stdout/stderr open, so `pgid` remains live.
         kill_process_group(pgid);
     }
@@ -277,7 +311,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize, truncated: &mut bool) -> St
     text.get(..end).unwrap_or_default().to_owned()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::CommandExt as _;
 

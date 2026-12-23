@@ -14,6 +14,7 @@ use plugin_docs::DocsPluginPack;
 use plugin_git::{GitGatherConfig, GitPluginPack};
 use plugin_github::GitHubPluginPack;
 use plugin_isolation_apple_container::AppleContainerIsolation;
+use plugin_isolation_none::DirectShell;
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
 use plugin_review_pack::{AnalyzerSpec, ReasoningStrategy, ReviewPluginPack};
 use triage_git::CodePrDomain;
@@ -30,7 +31,7 @@ use triage_proto::domain::{GateMode, Policy};
 use triage_proto::engine::{ReviewRunReport, TriageEngine};
 use triage_proto::hooks::StageError;
 use triage_proto::isolation::{
-    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
+    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
 };
 use triage_proto::keys::{KeyError, PolicyHash, RevisionKey, RunId};
 use triage_proto::stages::{
@@ -90,7 +91,7 @@ pub struct CliReviewOutput {
     pub duration: Duration,
     /// Aggregated LLM call and KV-cache metrics.
     pub metrics: InferenceMetrics,
-    /// Total isolated shell commands executed across all analyzers and the skeptic verifier.
+    /// Total shell commands executed across all analyzers and the skeptic verifier.
     pub executed_commands: u64,
     /// Formatted Markdown or JSON report ready for stdout.
     pub rendered: String,
@@ -278,7 +279,7 @@ impl RuntimeWiring {
 }
 
 /// Runs the CLI from process arguments, writing report output to stdout and errors to stderr.
-#[must_use]
+#[must_use = "return the CLI exit code to the caller"]
 pub fn run_from_env() -> ExitCode {
     match parse_args(env::args().skip(1)) {
         Ok(CliCommand::Help(usage)) => {
@@ -354,7 +355,12 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
         );
     }
     let runtime = build_runtime(config, &repo_root)?;
-    execute_review(config, &trigger, &policy, &runtime, started)
+    let output = execute_review(config, &trigger, &policy, &runtime, started)?;
+    if config.sandbox == SandboxBackend::None {
+        // Compare with the original SHA even when --head is a moving ref like HEAD.
+        require_head_checkout(&repo_root, output.report.revision.as_str())?;
+    }
+    Ok(output)
 }
 
 /// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
@@ -534,7 +540,26 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             .with_ca_cert(ca_path)
             .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
     }
-    let isolation: Arc<dyn Isolation> = match config.sandbox {
+    let isolation = build_isolation(config, repo_root)?;
+
+    Ok(
+        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
+            .with_turn_budget(turn_budget)
+            .with_analyzer_specs(analyzer_specs),
+    )
+}
+
+fn build_isolation(
+    config: &ReviewConfig,
+    repo_root: &Path,
+) -> Result<Arc<dyn Isolation>, CliError> {
+    Ok(match config.sandbox {
+        SandboxBackend::None => {
+            eprintln!(
+                "warning: --sandbox none runs analyzer commands without isolation using your file and network permissions"
+            );
+            Arc::new(DirectShell(repo_root.to_path_buf()))
+        }
         SandboxBackend::Seatbelt => {
             Arc::new(MacOsSeatbeltIsolation::new(repo_root).map_err(|err| {
                 CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
@@ -552,13 +577,7 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
                 ))
             })?,
         ),
-    };
-
-    Ok(
-        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
-            .with_turn_budget(turn_budget)
-            .with_analyzer_specs(analyzer_specs),
-    )
+    })
 }
 
 fn build_engine(
@@ -570,6 +589,10 @@ fn build_engine(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
         runtime.model.clone(),
+    )
+    .with_allow_network(
+        config.sandbox == SandboxBackend::None
+            && runtime.isolation.policy().network == NetworkPolicy::Unrestricted,
     )
     .with_agent_config(agent_config)
     .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
@@ -592,7 +615,7 @@ fn build_engine(
         ))?
         .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
     if config.gather_packs.dep_delta {
-        let probe_host = matches!(config.sandbox, SandboxBackend::Seatbelt);
+        let probe_host = config.sandbox != SandboxBackend::AppleContainer;
         engine =
             engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }
@@ -763,6 +786,55 @@ mod tests {
     use triage_llm::shell::MockIsolation;
 
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unavailable_sandboxes_never_fall_back_to_direct_execution() -> std::io::Result<()> {
+        let repo = env::current_dir()?;
+        for sandbox in [SandboxBackend::Seatbelt, SandboxBackend::AppleContainer] {
+            let config = ReviewConfig {
+                sandbox,
+                ..ReviewConfig::default()
+            };
+            assert!(build_isolation(&config, &repo).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_shell_uses_repo_and_scrubs_environment() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = fs::canonicalize(env::temp_dir())?;
+        let shell = build_isolation(&ReviewConfig::default(), &repo)?;
+        assert_eq!(shell.policy().network, NetworkPolicy::Unrestricted);
+        #[cfg(unix)]
+        let command = "pwd -P && env";
+        #[cfg(windows)]
+        let command = "cygpath -aw . && env";
+        let output = shell.exec(&IsolatedCommand::new(command))?;
+        assert_eq!(output.exit_code, 0);
+        let mut lines = output.stdout.lines();
+        assert_eq!(fs::canonicalize(lines.next().unwrap_or_default())?, repo);
+        assert!(lines.clone().any(|var| var == "LC_ALL=C.UTF-8"));
+        #[cfg(unix)]
+        assert!(lines.clone().any(|var| var == "HOME=/dev/null"));
+        assert!(!lines.any(|var| var.starts_with("CARGO_PKG_NAME=")));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_shell_bounds_output_and_times_out() -> Result<(), Box<dyn std::error::Error>> {
+        let shell = build_isolation(&ReviewConfig::default(), &fs::canonicalize(".")?)?;
+        let (noisy, slow) = ("printf abc; printf def >&2", "sleep 10");
+        let output = shell.exec(&IsolatedCommand::new(noisy).with_max_output_bytes(5))?;
+        assert!(output.truncated);
+        assert_eq!(output.stdout.len().saturating_add(output.stderr.len()), 5);
+
+        let started = Instant::now();
+        let output = shell.exec(&IsolatedCommand::new(slow).with_timeout_ms(100))?;
+        assert!(output.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        Ok(())
+    }
 
     fn turn_env<'a>(
         max_turns: Option<&'a str>,
@@ -953,7 +1025,7 @@ mod tests {
     fn counting_isolation_forwards_inner_policy() {
         let custom = IsolationPolicy {
             writable_scratch: true,
-            network: triage_proto::isolation::NetworkPolicy::PublicNoPrivateIps,
+            network: NetworkPolicy::PublicNoPrivateIps,
         };
         let counting = CountingIsolation {
             inner: Arc::new(MockIsolation::new(Vec::new()).with_policy(custom.clone())),

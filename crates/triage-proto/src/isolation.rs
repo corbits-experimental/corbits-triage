@@ -14,12 +14,14 @@ pub enum NetworkPolicy {
     Allowlist(Vec<String>),
     /// General public internet egress with RFC 1918, link-local, and cloud metadata IPs blocked by the [`Isolation`] backend or proxy.
     PublicNoPrivateIps,
+    /// No network restrictions imposed by the execution backend.
+    Unrestricted,
 }
 
-/// Read-only isolation policy granted and enforced by an [`Isolation`] backend.
+/// Scratch space and network policy reported by an [`Isolation`] backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationPolicy {
-    /// Whether ephemeral scratch space (such as `/tmp`) is writable while the repo stays read-only.
+    /// Whether ephemeral scratch space (such as `/tmp`) is writable.
     pub writable_scratch: bool,
     /// Network egress policy enforced by the [`Isolation`] backend or proxy.
     pub network: NetworkPolicy,
@@ -145,14 +147,14 @@ pub enum IsolationError {
     Io(String),
 }
 
-/// L0 port trait for executing untrusted agent commands inside an isolated boundary.
+/// L0 port trait for executing agent commands with the selected backend.
 pub trait Isolation: fmt::Debug + Send + Sync {
-    /// Returns the read-only isolation policy granted by this [`Isolation`] backend.
+    /// Returns the scratch space and network policy of this [`Isolation`] backend.
     fn policy(&self) -> IsolationPolicy {
         IsolationPolicy::read_only_offline()
     }
 
-    /// Executes `request` inside the configured isolation boundary.
+    /// Executes `request` using the configured backend.
     ///
     /// # Errors
     ///

@@ -19,6 +19,7 @@ plugin-docs = { path = "../plugin-docs" }
 plugin-git = { path = "../plugin-git" }
 plugin-github = { path = "../plugin-github" }
 plugin-isolation-apple-container = { path = "../plugin-isolation-apple-container" }
+plugin-isolation-none = { path = "../plugin-isolation-none" }
 plugin-isolation-seatbelt = { path = "../plugin-isolation-seatbelt" }
 plugin-review-pack = { path = "../plugin-review-pack" }
 serde = { workspace = true }

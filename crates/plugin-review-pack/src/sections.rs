@@ -104,7 +104,7 @@ pub fn render_lean_sections(
     }
 
     let resource_map = format!(
-        "- Repository checkout: full read-only git repository at `{}` compared against `{}` (inspect full files, callers, `git log`, `git show`, `rg`/`grep`, and read-only runtime checks via `shell`).\n\
+        "- Repository checkout: git repository at `{}` compared against `{}` (inspect full files, callers, `git log`, `git show`, `rg`/`grep`, and read-only runtime checks via `shell`).\n\
          - Changed files: {}\n\
          - Deterministic sections below: {}\n",
         diff.head_ref,

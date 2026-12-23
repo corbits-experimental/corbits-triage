@@ -584,5 +584,8 @@ fn boundary_validator_covers_dev_build_and_process_dependencies() {
         vec![workspace_dep("triage-process")],
         "only isolation plugins",
     );
-    assert!(validate_workspace_boundaries(&graph(vec![dev_dep("triage-process")])).is_empty());
+    assert_eq!(
+        validate_workspace_boundaries(&graph(vec![dev_dep("triage-process")])),
+        Vec::<String>::new()
+    );
 }

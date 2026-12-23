@@ -142,7 +142,7 @@ const fn verifier_closing(with_shell: bool) -> &'static str {
 
 fn build_pass_a_instructions(with_shell: bool) -> String {
     let sources = if with_shell {
-        "the pre-loaded source excerpts, shared diff, linked context documents, and the full read-only repository checkout in your workspace"
+        "the pre-loaded source excerpts, shared diff, linked context documents, and the full repository checkout for read-only inspection"
     } else {
         "the pre-loaded source excerpts, shared diff, and linked context documents"
     };
@@ -160,7 +160,7 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
          1. Concrete evidence disproves the claim or proves the code path is impossible to reach, or the buggy code is completely untouched and unrelated to the pull request's changes.\n\
          2. It reports the exact same root cause in the same file or symbol as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", never collapse distinct broken files into one coarse summary finding, and keep distinct root-cause mechanisms separate).\n\
          3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions (except security-critical TOCTOU races on single-use tokens, credentials, or auth state), an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
-         Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
+         Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the installed interpreter version matches the repo.\n\
          Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
          When a candidate makes a claim about a framework adapter, feature flag, or sibling file, read that file to verify the claim before keeping.\n\
          {shell_guidance}\
@@ -171,7 +171,7 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
 
 fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String {
     let sources = if with_shell {
-        "the pre-loaded source excerpts, shared diff, and the full read-only repository checkout in your workspace"
+        "the pre-loaded source excerpts, shared diff, and the full repository checkout for read-only inspection"
     } else {
         "the pre-loaded source excerpts and shared diff"
     };
