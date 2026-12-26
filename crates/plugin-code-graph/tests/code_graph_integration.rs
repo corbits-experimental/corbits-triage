@@ -391,7 +391,14 @@ fn assert_capped_code_graph(
     let capped_sec = capped_sections
         .first()
         .ok_or("missing capped code graph section")?;
-    assert!(capped_sec.body.len() <= 180);
+    // The budget is for the tables that come from a search by name. The production calls are
+    // resolved calls: they follow the tables in full.
+    let (tables, calls) = capped_sec
+        .body
+        .split_once("\n### Production Calls of Changed Functions\n")
+        .ok_or("missing production calls after the capped tables")?;
+    assert!(tables.len() <= 180);
+    assert!(calls.contains("  const tax = calculateTax(subtotal);"));
     Ok(())
 }
 
@@ -590,6 +597,7 @@ fn code_graph_artifact_codec_round_trip() -> TestResult {
             line: 1,
             signature: "export function roundCents(n: number): number".to_owned(),
         }],
+        ..CodeGraphArtifact::default()
     };
 
     let bytes = serde_json::to_vec(&artifact)?;
@@ -753,6 +761,7 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
             })
             .collect(),
         callees: Vec::new(),
+        ..CodeGraphArtifact::default()
     };
 
     let full = artifact.render_markdown();
@@ -781,7 +790,7 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
 
 #[cfg(feature = "lang-rust")]
 #[test]
-fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestResult {
+fn a_large_change_has_every_source_file_parsed() -> TestResult {
     let tmp = TempDir::new("plugin-code-graph-scale")?;
     let repo = tmp.path();
     init_repo(repo)?;
@@ -791,20 +800,12 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
     let base_sha = git_rev_parse(repo, "HEAD")?;
 
     fs::create_dir_all(repo.join("src"))?;
-    for idx in 0..70_usize {
+    for idx in 0..71_usize {
         fs::write(
             repo.join(format!("src/a_small_{idx:02}.rs")),
             format!("pub fn small_fn_{idx:02}() {{}}\n"),
         )?;
     }
-    // Alphabetically last, but highest churn — must be prioritized into the 64-file cap.
-    let mut big_body = String::from("pub fn z_hot_entrypoint() {\n");
-    for line in 0..40_usize {
-        use std::fmt::Write as _;
-        let _ = writeln!(big_body, "    let _v{line} = {line};");
-    }
-    big_body.push_str("}\n");
-    fs::write(repo.join("src/z_hot_file.rs"), big_body)?;
     run_git(repo, &["add", "-A"])?;
     run_git(repo, &["commit", "-q", "-m", "71 rust files"])?;
     let head_sha = git_rev_parse(repo, "HEAD")?;
@@ -824,11 +825,8 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
         .map_err(|_| "observed mutex poisoned")?
         .clone()
         .ok_or("missing CodeGraphArtifact")?;
-    assert_eq!(artifact.files.len(), 64);
-    assert!(
-        artifact.files.iter().any(|f| f.path == "src/z_hot_file.rs"),
-        "highest-churn file must be kept inside the 64-file cap"
-    );
+    // Every changed source file is parsed: a large change has no file that the graph leaves out.
+    assert_eq!(artifact.files.len(), 71);
     Ok(())
 }
 
@@ -1169,6 +1167,7 @@ fn budget_cap_preserves_callers_and_callees() {
                 signature: format!("class InvoiceRecord{idx:02}: email: Optional[str] = None"),
             })
             .collect(),
+        ..CodeGraphArtifact::default()
     };
 
     let full = artifact.render_markdown();
@@ -1397,5 +1396,511 @@ fn collects_same_directory_sibling_files_including_bracketed_dirs_and_renders_th
     let md = artifact.render_markdown();
     assert!(md.contains("  - Siblings: ClientPermissions.java, RealmPermissions.java"));
     assert!(md.contains("  - Siblings: schema.ts"));
+    Ok(())
+}
+
+fn commit_all(repo: &Path, message: &str) -> Result<String, Box<dyn std::error::Error>> {
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-q", "-m", message])?;
+    Ok(git_rev_parse(repo, "HEAD")?)
+}
+
+fn write_files(repo: &Path, files: &[(&str, &str)]) -> TestResult {
+    for (path, content) in files {
+        let full = repo.join(path);
+        if let Some(dir) = full.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(full, content)?;
+    }
+    Ok(())
+}
+
+/// Runs the gatherer on `base..head` and returns the artifact with its prompt section.
+fn gather_code_graph(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<(CodeGraphArtifact, String), Box<dyn std::error::Error>> {
+    let observed = Arc::new(Mutex::new(None));
+    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    engine.register_pack(CodeGraphPluginPack::new())?;
+    engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active);
+    engine.handle_trigger(
+        make_trigger("run-calls", repo, base_sha, head_sha)?,
+        &policy,
+    )?;
+    let (artifact, sections) = observed
+        .lock()
+        .map_err(|_| "observed mutex poisoned")?
+        .clone()
+        .ok_or("missing CodeGraphArtifact")?;
+    let section = sections.first().ok_or("missing code graph section")?;
+    Ok((artifact, section.body.clone()))
+}
+
+#[cfg(feature = "lang-ts")]
+const SANDBOX_BASE: &str = "export function createSandbox(options: SandboxOptions): Sandbox {\n  return { deny: options.denyRead };\n}\n\nexport function describeSandbox(sandbox: Sandbox): string {\n  return String(sandbox.deny);\n}\n";
+#[cfg(feature = "lang-ts")]
+const SANDBOX_HEAD: &str = "export function createSandbox(options: SandboxOptions): Sandbox {\n  return { deny: [...options.denyRead, '/tmp'] };\n}\n\nexport function describeSandbox(sandbox: Sandbox): string {\n  return String(sandbox.deny);\n}\n";
+#[cfg(feature = "lang-ts")]
+const SESSION_CALL: &str = "  return createSandbox({\n    paths,\n    denyRead: hiddenPaths(dataDirectory),\n    ports: defaultPorts,\n  });";
+
+/// A changed `createSandbox` with an unchanged `describeSandbox` below it, its one production
+/// caller with the given other files, and a test.
+#[cfg(feature = "lang-ts")]
+fn setup_sandbox_pr_repo(
+    repo: &Path,
+    other_files: &[(&str, &str)],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    let session = format!(
+        "import {{ createSandbox }} from './sandbox';\n\
+         import {{ defaultPorts }} from './ports';\n\n\
+         function hiddenPaths(dataDirectory: string): string[] {{\n  return [dataDirectory, '/home'];\n}}\n\n\
+         export function openSession(dataDirectory: string) {{\n  const paths = {{ home: '/work/home', state: '/work/state' }};\n{SESSION_CALL}\n}}\n"
+    );
+    write_files(
+        repo,
+        &[
+            ("src/sandbox.ts", SANDBOX_BASE),
+            ("src/session.ts", &session),
+            (
+                "src/ports.ts",
+                "export const defaultPorts = [3000, 3001];\n",
+            ),
+            (
+                "src/sandbox.test.ts",
+                "import { createSandbox } from './sandbox';\n\ncreateSandbox({ paths: {}, denyRead: ['/made-up'], ports: [] });\n",
+            ),
+        ],
+    )?;
+    write_files(repo, other_files)?;
+    let base_sha = commit_all(repo, "base")?;
+    write_files(repo, &[("src/sandbox.ts", SANDBOX_HEAD)])?;
+    let head_sha = commit_all(repo, "deny /tmp in every sandbox")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn prints_the_whole_production_call_of_a_changed_function() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(tmp.path(), &[])?;
+    let (artifact, section) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let call = artifact
+        .production_calls
+        .iter()
+        .find(|c| c.path == "src/session.ts")
+        .ok_or("missing the call in src/session.ts")?;
+    assert_eq!(call.symbol, "createSandbox");
+    assert_eq!(call.defined_in, "src/sandbox.ts");
+    assert_eq!((call.start_line, call.end_line), (10, 14));
+    assert_eq!(call.text, SESSION_CALL);
+    assert_eq!(call.route, None);
+    assert!(section.contains("### Production Calls of Changed Functions"));
+    assert!(section.contains(&format!(
+        "`createSandbox` (src/sandbox.ts) at src/session.ts:10-14\n```\n{SESSION_CALL}\n```\n"
+    )));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn leaves_out_a_call_from_a_test_file() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-test-file")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(tmp.path(), &[])?;
+    let (artifact, section) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    // The one-line caller table still lists the test. The full calls do not.
+    assert!(
+        artifact
+            .callers
+            .iter()
+            .any(|c| c.caller_path == "src/sandbox.test.ts")
+    );
+    let paths: Vec<&str> = artifact
+        .production_calls
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["src/session.ts"]);
+    let (_, calls) = section
+        .split_once("### Production Calls of Changed Functions")
+        .ok_or("missing production calls")?;
+    assert!(!calls.contains("/made-up"));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn prints_the_functions_and_constants_that_the_call_arguments_name() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-arguments")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(tmp.path(), &[])?;
+    let (artifact, section) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let defs: Vec<(&str, &str, u32, u32, &str)> = artifact
+        .argument_defs
+        .iter()
+        .map(|d| {
+            (
+                d.symbol.as_str(),
+                d.path.as_str(),
+                d.start_line,
+                d.end_line,
+                d.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        defs,
+        vec![
+            // Imported from a file of the repository.
+            (
+                "defaultPorts",
+                "src/ports.ts",
+                1,
+                1,
+                "export const defaultPorts = [3000, 3001];"
+            ),
+            // A function of the caller's file.
+            (
+                "hiddenPaths",
+                "src/session.ts",
+                4,
+                6,
+                "function hiddenPaths(dataDirectory: string): string[] {\n  return [dataDirectory, '/home'];\n}"
+            ),
+            // A constant of the calling function. `dataDirectory` is a parameter: it has no definition.
+            (
+                "paths",
+                "src/session.ts",
+                9,
+                9,
+                "  const paths = { home: '/work/home', state: '/work/state' };"
+            ),
+        ]
+    );
+    assert!(section.contains(
+        "Definitions that the arguments of these calls name:\n\n`defaultPorts` at src/ports.ts:1-1\n```\nexport const defaultPorts = [3000, 3001];\n```\n"
+    ));
+    assert!(section.contains("`hiddenPaths` at src/session.ts:4-6\n```\nfunction hiddenPaths("));
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn follows_a_changed_function_to_the_call_of_the_local_name_that_holds_it() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-holder")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(
+        tmp.path(),
+        &[
+            (
+                "src/factory.ts",
+                "import { createSandbox } from './sandbox';\nimport { createContainer } from './container';\n\n\
+                 export function resolveFactory(mode: string) {\n  if (mode === 'container') return createContainer;\n  return createSandbox;\n}\n",
+            ),
+            (
+                "src/agent.ts",
+                "import { resolveFactory } from './factory';\n\n\
+                 export function openAgent(mode: string) {\n  const create = resolveFactory(mode);\n  return create({ denyRead: ['/secrets'] });\n}\n",
+            ),
+            (
+                "src/preview.ts",
+                "import { createSandbox } from './sandbox';\n\n\
+                 export function openPreview(options: PreviewOptions) {\n  const make = options.create ?? createSandbox;\n  return make({ denyRead: [options.root] });\n}\n",
+            ),
+        ],
+    )?;
+    let (artifact, _) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let routed: Vec<(&str, &str, Option<&str>)> = artifact
+        .production_calls
+        .iter()
+        .filter(|c| c.path != "src/session.ts")
+        .map(|c| (c.path.as_str(), c.text.as_str(), c.route.as_deref()))
+        .collect();
+    assert_eq!(
+        routed,
+        vec![
+            (
+                "src/agent.ts",
+                "  return create({ denyRead: ['/secrets'] });",
+                Some(
+                    "called as `create`, set at line 4: `const create = resolveFactory(mode);`; \
+                     `resolveFactory` returns `createSandbox` at src/factory.ts:6"
+                )
+            ),
+            (
+                "src/preview.ts",
+                "  return make({ denyRead: [options.root] });",
+                Some(
+                    "called as `make`, set at line 4: `const make = options.create ?? createSandbox;`"
+                )
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn leaves_out_a_call_of_another_function_that_has_the_same_name() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-same-name")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(
+        tmp.path(),
+        &[
+            (
+                "src/story.ts",
+                "import { createSandbox } from 'sandbox-toolkit';\n\nexport const story = createSandbox({ story: true });\n",
+            ),
+            (
+                "src/local.ts",
+                "function createSandbox(name: string) {\n  return name;\n}\n\nexport const local = createSandbox('local');\n",
+            ),
+        ],
+    )?;
+    let (artifact, _) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let paths: Vec<&str> = artifact
+        .production_calls
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["src/session.ts"]);
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn leaves_out_the_calls_of_an_unchanged_function_next_to_the_change() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-neighbor")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(
+        tmp.path(),
+        &[(
+            "src/report.ts",
+            "import { describeSandbox } from './sandbox';\n\nexport const report = describeSandbox({ deny: [] });\n",
+        )],
+    )?;
+    let (artifact, _) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let calls: Vec<(&str, &str)> = artifact
+        .production_calls
+        .iter()
+        .map(|c| (c.symbol.as_str(), c.path.as_str()))
+        .collect();
+    assert_eq!(calls, vec![("createSandbox", "src/session.ts")]);
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn leaves_out_a_constant_that_a_parameter_of_the_same_name_hides() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-parameter")?;
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(
+        tmp.path(),
+        &[(
+            "src/inject.ts",
+            "import { createSandbox } from './sandbox';\n\nconst paths = { home: '/top' };\n\nexport function inject(paths: object, ports = [8080]) {\n  return createSandbox({ paths, denyRead: [], ports });\n}\n\nexport const top = paths;\n",
+        )],
+    )?;
+    let (artifact, _) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    assert!(
+        artifact
+            .production_calls
+            .iter()
+            .any(|c| c.path == "src/inject.ts")
+    );
+    let defs: Vec<&str> = artifact
+        .argument_defs
+        .iter()
+        .filter(|d| d.path == "src/inject.ts")
+        .map(|d| d.text.as_str())
+        .collect();
+    assert_eq!(defs, Vec::<&str>::new());
+    Ok(())
+}
+
+#[cfg(feature = "lang-ts")]
+#[test]
+fn names_a_call_larger_than_64_kb_and_leaves_its_text_out() -> TestResult {
+    let tmp = TempDir::new("plugin-code-graph-call-huge")?;
+    let folders = "    '/data/archive',\n".repeat(4_000);
+    let huge = format!(
+        "import {{ createSandbox }} from './sandbox';\n\nexport const everything = createSandbox({{\n  denyRead: [\n{folders}  ],\n}});\n"
+    );
+    assert!(huge.len() > 64 * 1024);
+    let (base_sha, head_sha) = setup_sandbox_pr_repo(tmp.path(), &[("src/huge.ts", &huge)])?;
+    let (artifact, section) = gather_code_graph(tmp.path(), &base_sha, &head_sha)?;
+
+    let call = artifact
+        .production_calls
+        .iter()
+        .find(|c| c.path == "src/huge.ts")
+        .ok_or("missing the call in src/huge.ts")?;
+    assert_eq!((call.start_line, call.end_line), (3, 4_006));
+    let notice = format!(
+        "(left out: {} bytes is over the 64 KB limit for one call or definition)",
+        huge.trim_end().len() - "import { createSandbox } from './sandbox';\n\n".len()
+    );
+    assert_eq!(call.text, notice);
+    assert!(section.contains(&format!(
+        "`createSandbox` (src/sandbox.ts) at src/huge.ts:3-4006\n```\n{notice}\n```\n"
+    )));
+    assert!(!section.contains("/data/archive"));
+    // The call beside it is still whole.
+    assert!(section.contains(SESSION_CALL));
+    Ok(())
+}
+
+/// One changed pricing function in Python, Rust, Go and Java, each with a caller that passes a
+/// constant. The Rust file has a unit test module. The Go command has its own `ApplyTax`.
+#[cfg(all(
+    feature = "lang-py",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java"
+))]
+fn setup_polyglot_pricing_repo(
+    repo: &Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    init_repo(repo)?;
+    write_files(
+        repo,
+        &[
+            (
+                "app/pricing.py",
+                "def apply_discount(total, rate):\n    return total * rate\n",
+            ),
+            (
+                "app/checkout.py",
+                "from app.pricing import apply_discount\nfrom app.rates import SEASON_RATE\n\n\ndef close_order(total):\n    return apply_discount(total, SEASON_RATE)\n",
+            ),
+            ("app/rates.py", "SEASON_RATE = 0.9\n"),
+            (
+                "src/pricing.rs",
+                "pub fn apply_markup(total: u32, rate: u32) -> u32 {\n    total * rate\n}\n\n#[cfg(test)]\nmod tests {\n    use super::apply_markup;\n\n    #[test]\n    fn multiplies() {\n        let total = apply_markup(2, 3);\n        assert_eq!(total, 6);\n    }\n}\n",
+            ),
+            (
+                "src/billing.rs",
+                "use crate::pricing::apply_markup;\n\nconst MARKUP_RATE: u32 = 3;\n\npub fn bill(total: u32) -> u32 {\n    apply_markup(total, MARKUP_RATE)\n}\n",
+            ),
+            (
+                "pkg/pricing/pricing.go",
+                "package pricing\n\nfunc ApplyTax(total int, rate int) int {\n\treturn total * rate\n}\n",
+            ),
+            (
+                "pkg/pricing/invoice.go",
+                "package pricing\n\nconst taxRate = 2\n\nfunc Invoice(total int) int {\n\treturn ApplyTax(total, taxRate)\n}\n",
+            ),
+            (
+                "cmd/shop/main.go",
+                "package main\n\nimport \"example.com/shop/pkg/pricing\"\n\nfunc main() {\n\tpricing.ApplyTax(100, 7)\n\tApplyTax(100)\n}\n",
+            ),
+            (
+                "cmd/shop/tax.go",
+                "package main\n\nfunc ApplyTax(total int) int {\n\treturn total\n}\n",
+            ),
+            (
+                "java/shop/Pricing.java",
+                "package shop;\n\npublic class Pricing {\n    public static int applyFee(int total, int fee) {\n        return total + fee;\n    }\n}\n",
+            ),
+            (
+                "java/shop/Checkout.java",
+                "package shop;\n\npublic class Checkout {\n    private static final int HANDLING_FEE = 4;\n\n    public int close(int total) {\n        return Pricing.applyFee(total, HANDLING_FEE);\n    }\n}\n",
+            ),
+        ],
+    )?;
+    let base_sha = commit_all(repo, "base")?;
+    write_files(
+        repo,
+        &[
+            (
+                "app/pricing.py",
+                "def apply_discount(total, rate):\n    return round(total * rate, 2)\n",
+            ),
+            (
+                "src/pricing.rs",
+                "pub fn apply_markup(total: u32, rate: u32) -> u32 {\n    total.saturating_mul(rate)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::apply_markup;\n\n    #[test]\n    fn multiplies() {\n        let total = apply_markup(2, 3);\n        assert_eq!(total, 6);\n    }\n}\n",
+            ),
+            (
+                "pkg/pricing/pricing.go",
+                "package pricing\n\nfunc ApplyTax(total int, rate int) int {\n\treturn total * rate / 100\n}\n",
+            ),
+            (
+                "java/shop/Pricing.java",
+                "package shop;\n\npublic class Pricing {\n    public static int applyFee(int total, int fee) {\n        return Math.addExact(total, fee);\n    }\n}\n",
+            ),
+        ],
+    )?;
+    let head_sha = commit_all(repo, "round every price")?;
+    Ok((base_sha, head_sha))
+}
+
+#[cfg(all(
+    feature = "lang-py",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java"
+))]
+#[test]
+fn finds_production_calls_and_their_argument_definitions_in_python_rust_go_and_java() -> TestResult
+{
+    let tmp = TempDir::new("plugin-code-graph-call-polyglot")?;
+    let repo = tmp.path();
+    let (base_sha, head_sha) = setup_polyglot_pricing_repo(repo)?;
+    let (artifact, _) = gather_code_graph(repo, &base_sha, &head_sha)?;
+
+    let calls: Vec<(&str, &str, &str)> = artifact
+        .production_calls
+        .iter()
+        .map(|c| (c.symbol.as_str(), c.path.as_str(), c.text.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "apply_discount",
+                "app/checkout.py",
+                "    return apply_discount(total, SEASON_RATE)"
+            ),
+            ("ApplyTax", "cmd/shop/main.go", "\tpricing.ApplyTax(100, 7)"),
+            (
+                "applyFee",
+                "java/shop/Checkout.java",
+                "        return Pricing.applyFee(total, HANDLING_FEE);"
+            ),
+            (
+                "ApplyTax",
+                "pkg/pricing/invoice.go",
+                "\treturn ApplyTax(total, taxRate)"
+            ),
+            (
+                "apply_markup",
+                "src/billing.rs",
+                "    apply_markup(total, MARKUP_RATE)"
+            ),
+        ]
+    );
+    let defs: Vec<(&str, &str)> = artifact
+        .argument_defs
+        .iter()
+        .map(|d| (d.path.as_str(), d.text.as_str()))
+        .collect();
+    assert_eq!(
+        defs,
+        vec![
+            ("app/rates.py", "SEASON_RATE = 0.9"),
+            (
+                "java/shop/Checkout.java",
+                "    private static final int HANDLING_FEE = 4;"
+            ),
+            ("pkg/pricing/invoice.go", "const taxRate = 2"),
+            ("src/billing.rs", "const MARKUP_RATE: u32 = 3;"),
+        ]
+    );
     Ok(())
 }

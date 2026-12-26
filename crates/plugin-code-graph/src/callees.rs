@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use triage_git::diff::is_test_path;
 use triage_git::git::{git_grep_bounded, git_show_bounded};
 use triage_proto::hooks::StageError;
 
@@ -31,7 +32,7 @@ const GENERIC_CALLER_SYMBOLS: &str = "__eq__ __hash__ __init__ __repr__ __str__ 
     len length load main map new none ok open parse pop println process push read render reset \
     run save send set setup size some start stop teardown test to_owned to_string tostring unwrap \
     update usecallback useeffect usememo useref usestate valid value valueof values warn write";
-const GREP_EXCLUDED_PATHSPECS: &[&str] = &[
+pub(crate) const GREP_EXCLUDED_PATHSPECS: &[&str] = &[
     ".",
     ":(exclude)*.lock",
     ":(exclude)*.min.css",
@@ -47,7 +48,7 @@ const MAX_CALLEE_GREP_INVOCATIONS: usize = 48;
 const MAX_CALLEE_MATCHES_PER_FILE: usize = 16;
 const MAX_CALLEE_SNIPPET_CHARS: usize = 240;
 const MAX_CALLEE_SNIPPET_LINES: usize = 4;
-const MAX_GREP_BYTES_PER_SYMBOL: usize = 256 * 1024;
+pub(crate) const MAX_GREP_BYTES_PER_SYMBOL: usize = 256 * 1024;
 const MAX_GREP_INVOCATIONS: usize = 48;
 const MAX_SNIPPET_CHARS: usize = 120;
 const MIN_CALLER_SYMBOL_LEN: usize = 4;
@@ -57,22 +58,6 @@ struct DefinitionCandidate {
     path: String,
     line: u32,
     fallback_line: String,
-}
-
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let lower_name = name.to_ascii_lowercase();
-    dir.split('/').any(|s| {
-        s.eq_ignore_ascii_case("test")
-            || s.eq_ignore_ascii_case("tests")
-            || s.eq_ignore_ascii_case("__tests__")
-            || s.eq_ignore_ascii_case("__snapshots__")
-            || s.eq_ignore_ascii_case("fixtures")
-            || s.eq_ignore_ascii_case("testdata")
-    }) || lower_name.starts_with("test_")
-        || lower_name.contains(".test.")
-        || lower_name.contains(".spec.")
-        || lower_name.contains("_test.")
 }
 
 pub(crate) fn is_eligible_callee_symbol(name: &str) -> bool {
@@ -453,7 +438,7 @@ fn resolve_python_relative_stem(source_path: &str, module_spec: &str) -> Option<
     Some(segs.join("/"))
 }
 
-fn path_matches_import(def_path: &str, origin_path: &str, import_str: &str) -> bool {
+pub(crate) fn path_matches_import(def_path: &str, origin_path: &str, import_str: &str) -> bool {
     let def_stem = strip_known_source_ext(def_path);
     if import_str.starts_with("./") || import_str.starts_with("../") {
         if let Some(resolved) = normalize_relative_path(origin_path, import_str) {

@@ -2,10 +2,14 @@
 
 use std::fmt::Write as _;
 
-use crate::{CalleeDef, CallerEdge, CodeGraphArtifact, FileSymbolSummary};
+use crate::{
+    ArgumentDef, CalleeDef, CallerEdge, CodeGraphArtifact, FileSymbolSummary, ProductionCall,
+};
 
+const ARGUMENT_DEFS_HEADING: &str = "\nDefinitions that the arguments of these calls name:\n";
 const CALLEES_HEADING: &str = "\n### Referenced Callee & Type Definitions\n\n| Symbol | Defined In | Line | Signature |\n| --- | --- | --- | --- |\n";
 const CALLERS_HEADING: &str = "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |\n";
+const CALLS_HEADING: &str = "\n### Production Calls of Changed Functions\n\nEach call is outside the test files and is shown in full.\n";
 const SYMBOLS_HEADING: &str = "\n### Changed Symbols\n";
 const TRUNCATION_NOTICE: &str = "\n... (code graph truncated to budget)\n";
 
@@ -27,8 +31,11 @@ impl CodeGraphArtifact {
         self.render_markdown_bounded(None)
     }
 
-    /// Renders this code graph as markdown, optionally truncating to at most `max_bytes`
-    /// UTF-8 bytes at a newline boundary (`None` = unlimited).
+    /// Renders this code graph as markdown.
+    ///
+    /// `max_bytes` bounds the symbol, caller and callee tables, which come from a search by name:
+    /// they are cut to at most that many UTF-8 bytes at a newline boundary (`None` = unlimited).
+    /// The production calls follow them in full.
     #[must_use]
     pub fn render_markdown_bounded(&self, max_bytes: Option<usize>) -> String {
         if self.is_empty() {
@@ -38,24 +45,39 @@ impl CodeGraphArtifact {
                 None => msg,
             };
         }
-        let mut out = String::from("## Code Graph\n\n");
-        self.write_markdown_body(&mut out, max_bytes);
-        match max_bytes {
-            Some(lim) => truncate_markdown_to_budget(out, lim),
-            None => out,
-        }
+        self.render_after(String::from("## Code Graph\n\n"), max_bytes)
     }
 
     pub(crate) fn render_markdown_body(&self, max_bytes: Option<usize>) -> String {
-        let mut out = String::new();
-        self.write_markdown_body(&mut out, max_bytes);
-        match max_bytes {
-            Some(lim) => truncate_markdown_to_budget(out, lim),
-            None => out,
+        self.render_after(String::new(), max_bytes)
+    }
+
+    fn render_after(&self, mut out: String, max_bytes: Option<usize>) -> String {
+        self.write_tables(&mut out, max_bytes);
+        if let Some(lim) = max_bytes {
+            out = truncate_markdown_to_budget(out, lim);
+        }
+        self.write_production_calls(&mut out);
+        out
+    }
+
+    fn write_production_calls(&self, out: &mut String) {
+        if self.production_calls.is_empty() {
+            return;
+        }
+        out.push_str(CALLS_HEADING);
+        for call in &self.production_calls {
+            write_production_call(out, call);
+        }
+        if !self.argument_defs.is_empty() {
+            out.push_str(ARGUMENT_DEFS_HEADING);
+        }
+        for def in &self.argument_defs {
+            write_argument_def(out, def);
         }
     }
 
-    fn write_markdown_body(&self, out: &mut String, max_bytes: Option<usize>) {
+    fn write_tables(&self, out: &mut String, max_bytes: Option<usize>) {
         let _ = writeln!(
             out,
             "Languages loaded: {}",
@@ -233,6 +255,39 @@ fn write_callee_row(out: &mut String, callee: &CalleeDef) {
         callee.line,
         sanitize_md(&callee.signature),
     );
+}
+
+fn write_production_call(out: &mut String, call: &ProductionCall) {
+    let _ = write!(
+        out,
+        "\n`{}` ({}) at {}:{}-{}",
+        call.symbol, call.defined_in, call.path, call.start_line, call.end_line
+    );
+    if let Some(route) = &call.route {
+        let _ = write!(out, ", {route}");
+    }
+    out.push('\n');
+    write_code_block(out, &call.text);
+}
+
+fn write_argument_def(out: &mut String, def: &ArgumentDef) {
+    let _ = writeln!(
+        out,
+        "\n`{}` at {}:{}-{}",
+        def.symbol, def.path, def.start_line, def.end_line
+    );
+    write_code_block(out, &def.text);
+}
+
+/// Writes `code` in a fence that is longer than any run of backticks inside it.
+fn write_code_block(out: &mut String, code: &str) {
+    let longest_run = code
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest_run.saturating_add(1).max(3));
+    let _ = writeln!(out, "{fence}\n{code}\n{fence}");
 }
 
 fn write_file_symbol_entry(out: &mut String, file: &FileSymbolSummary) {

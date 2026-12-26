@@ -1,9 +1,11 @@
 //! Optional native-Rust `tree-sitter` L2 Gather plugin extracting symbol
-//! definitions, imports, 1-hop callers, and 1-hop callees/referenced types
-//! for pull-request reviews.
+//! definitions, imports, 1-hop callers, 1-hop callees/referenced types, and
+//! the full production calls of changed functions for pull-request reviews.
 
 mod callees;
+mod calls;
 mod extract;
+pub mod format_delta;
 mod render;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +13,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use triage_git::CodePrDomain;
+use triage_git::diff::is_test_path;
 use triage_git::git::{
     git_diff_name_only, git_diff_numstat_churn, git_ls_tree_files, git_resolve_diff_base,
     git_rev_parse, git_show_bounded,
@@ -24,23 +27,22 @@ use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
-use crate::callees::{
-    collect_callees, collect_callers, is_test_path, rank_callee_symbols, rank_caller_symbols,
-};
+use crate::callees::{collect_callees, collect_callers, rank_callee_symbols, rank_caller_symbols};
+use crate::calls::collect_production_calls;
 use crate::extract::{
-    LanguageKind, analyze_file_source, collect_changed_hunk_ranges, compiled_language_mask,
+    ChangedLines, LanguageKind, analyze_file_source, collect_changed_lines, compiled_language_mask,
     ensure_parser,
 };
+pub use crate::format_delta::{FormatDeltaAnalyzer, FormatDeltaArtifact, FormatDeltaGatherer};
 
 /// Canonical plugin identifier owning [`CodeGraphArtifact`] (`"triage.code_graph"`).
 pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v9";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v10";
 const MAX_DIFF_NAMES_BYTES: usize = 1024 * 1024;
 const MAX_LS_TREE_BYTES: usize = 256 * 1024;
-const MAX_PARSED_SOURCE_FILES: usize = 64;
 const MAX_SIBLING_DIR_LOOKUPS: usize = 16;
 const MAX_SIBLING_FILES: usize = 6;
 pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -85,6 +87,32 @@ pub struct CalleeDef {
     pub signature: String,
 }
 
+/// Full call of a changed function outside the test files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductionCall {
+    pub symbol: String,
+    pub defined_in: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// The source lines of the whole call expression.
+    pub text: String,
+    /// How the function reaches this call, when the call does not use the function's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// Definition of a function or constant that the arguments of a [`ProductionCall`] name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgumentDef {
+    pub symbol: String,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// The source lines of the whole definition.
+    pub text: String,
+}
+
 /// Lean code-graph artifact (`triage.code_graph/git.code_graph`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeGraphArtifact {
@@ -93,6 +121,12 @@ pub struct CodeGraphArtifact {
     pub callers: Vec<CallerEdge>,
     #[serde(default)]
     pub callees: Vec<CalleeDef>,
+    /// Sorted by path, then line.
+    #[serde(default)]
+    pub production_calls: Vec<ProductionCall>,
+    /// Sorted by path, then line.
+    #[serde(default)]
+    pub argument_defs: Vec<ArgumentDef>,
 }
 
 impl ArtifactSpec for CodeGraphArtifact {
@@ -285,6 +319,8 @@ impl PluginPack<CodePrDomain> for CodeGraphPluginPack {
         gatherer.limits = self.limits;
         gatherer.max_markdown_bytes = self.max_markdown_bytes;
         engine.add_gather_plugin(gatherer);
+        engine.add_gather_plugin(FormatDeltaGatherer::new()?);
+        engine.add_analyzer(FormatDeltaAnalyzer::new()?);
         Ok(())
     }
 }
@@ -295,7 +331,7 @@ fn build_code_graph(
     changed_paths: &[String],
     limits: CallerLimits,
 ) -> Result<CodeGraphArtifact, StageError> {
-    let mut targets: Vec<(&str, LanguageKind)> = changed_paths
+    let targets: Vec<(&str, LanguageKind)> = changed_paths
         .iter()
         .filter_map(|p| LanguageKind::from_path(p).map(|k| (p.as_str(), k)))
         .collect();
@@ -306,27 +342,20 @@ fn build_code_graph(
         git_diff_numstat_churn(repo.root, diff_base, repo.head_sha, MAX_DIFF_NAMES_BYTES)
             .unwrap_or_default()
     };
-    if targets.len() > MAX_PARSED_SOURCE_FILES {
-        targets.sort_by(|(path_a, _), (path_b, _)| {
-            let test_a = is_test_path(path_a);
-            let test_b = is_test_path(path_b);
-            let churn_a = churn.get(*path_a).copied().unwrap_or(0);
-            let churn_b = churn.get(*path_b).copied().unwrap_or(0);
-            test_a
-                .cmp(&test_b)
-                .then_with(|| churn_b.cmp(&churn_a))
-                .then_with(|| path_a.cmp(path_b))
-        });
-        targets.truncate(MAX_PARSED_SOURCE_FILES);
-    }
     let target_paths: Vec<&str> = targets.iter().map(|(p, _)| *p).collect();
-    let hunk_ranges_by_file = collect_changed_hunk_ranges(repo, diff_base, &target_paths);
-    let fallback_full_file = [(1_u32, u32::MAX)];
+    let changed_by_file = collect_changed_lines(repo, diff_base, &target_paths);
+    // Without the diff, every line counts as near a change, and no function counts as changed.
+    let fallback_full_file = ChangedLines {
+        hunks: vec![(1, u32::MAX)],
+        edits: Vec::new(),
+    };
+    let untouched = ChangedLines::default();
 
     let mut parsers = BTreeMap::new();
     let mut loaded = BTreeSet::new();
     let mut files = Vec::new();
     let mut file_refs = Vec::new();
+    let mut changed_functions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (path, kind) in targets {
         ensure_parser(kind, &mut parsers, &mut loaded)?;
         let Some(parser) = parsers.get_mut(&kind) else {
@@ -336,13 +365,21 @@ fn build_code_graph(
         let Ok(source) = git_show_bounded(repo.root, repo.head_sha, path, MAX_SOURCE_BYTES) else {
             continue;
         };
-        let hunk_ranges = match &hunk_ranges_by_file {
-            Some(map) => map.get(path).map_or(&[][..], Vec::as_slice),
-            None => &fallback_full_file[..],
+        let changed = match &changed_by_file {
+            Some(map) => map.get(path).unwrap_or(&untouched),
+            None => &fallback_full_file,
         };
-        let parsed = analyze_file_source(parser, kind, &source, hunk_ranges);
+        let parsed = analyze_file_source(parser, kind, &source, changed);
         if !parsed.referenced_symbols.is_empty() {
             file_refs.push((path.to_owned(), parsed.referenced_symbols));
+        }
+        if !is_test_path(path) {
+            for name in parsed.changed_functions {
+                changed_functions
+                    .entry(name)
+                    .or_default()
+                    .insert(path.to_owned());
+            }
         }
         files.push(FileSymbolSummary {
             path: path.to_owned(),
@@ -357,11 +394,15 @@ fn build_code_graph(
     let callers = collect_callers(repo, &ranked_symbols, limits)?;
     let ranked_callees = rank_callee_symbols(&file_refs, &churn);
     let callee_defs = collect_callees(repo, &ranked_callees, &files)?;
+    let (production_calls, argument_defs) =
+        collect_production_calls(repo, &changed_functions, &mut parsers)?;
     Ok(CodeGraphArtifact {
         languages_loaded: loaded.into_iter().collect(),
         files,
         callers,
         callees: callee_defs,
+        production_calls,
+        argument_defs,
     })
 }
 
@@ -477,7 +518,7 @@ fn is_sibling_source_file(path: &str) -> bool {
     })
 }
 
-fn resolve_changed_paths(
+pub(crate) fn resolve_changed_paths(
     repo_root: &Path,
     base_sha: &str,
     head_sha: &str,

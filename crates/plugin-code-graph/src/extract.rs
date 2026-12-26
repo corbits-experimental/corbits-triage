@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tree_sitter::{Language, Node, Parser};
-use triage_git::diff::parse_unified_diff;
+use triage_git::diff::{DiffHunk, DiffLineKind, parse_unified_diff};
 use triage_git::git::git_diff_bounded_paths;
 use triage_proto::hooks::StageError;
 
@@ -68,6 +68,17 @@ pub(crate) struct ParsedFile {
     pub(crate) definitions: Vec<SymbolDef>,
     pub(crate) imports: Vec<String>,
     pub(crate) referenced_symbols: BTreeMap<String, CalleeTier>,
+    /// Names of the functions and methods whose own lines the diff changes.
+    pub(crate) changed_functions: BTreeSet<String>,
+}
+
+/// Where the diff touches one file, in lines of the new version.
+#[derive(Default)]
+pub(crate) struct ChangedLines {
+    /// Each hunk, with its context lines.
+    pub(crate) hunks: Vec<(u32, u32)>,
+    /// Each added line, and each place where lines were deleted.
+    pub(crate) edits: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,11 +138,11 @@ pub(crate) fn ensure_parser(
     Ok(())
 }
 
-pub(crate) fn collect_changed_hunk_ranges(
+pub(crate) fn collect_changed_lines(
     repo: RepoRef<'_>,
     diff_base: &str,
     target_paths: &[&str],
-) -> Option<BTreeMap<String, Vec<(u32, u32)>>> {
+) -> Option<BTreeMap<String, ChangedLines>> {
     if target_paths.is_empty() {
         return Some(BTreeMap::new());
     }
@@ -151,46 +162,68 @@ pub(crate) fn collect_changed_hunk_ranges(
     )
     .ok()?;
     let parsed = parse_unified_diff(&raw);
-    let mut map: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut map = BTreeMap::new();
     for file in parsed.files {
         let Some(path) = file.new_path else {
             continue;
         };
         let mut ranges = Vec::new();
+        let mut edits = Vec::new();
         for hunk in &file.hunks {
-            if let Some((start, end)) = hunk.new_line_range() {
-                ranges.push((
-                    start.saturating_sub(HUNK_LINE_PADDING).max(1),
-                    end.saturating_add(HUNK_LINE_PADDING),
-                ));
+            if let Some(range) = hunk.new_line_range() {
+                ranges.push(range);
             } else if hunk.new_start > 0 {
-                ranges.push((
-                    hunk.new_start.saturating_sub(HUNK_LINE_PADDING).max(1),
-                    hunk.new_start.saturating_add(HUNK_LINE_PADDING),
-                ));
+                ranges.push((hunk.new_start, hunk.new_start));
             }
+            collect_hunk_edits(hunk, &mut edits);
         }
         if !ranges.is_empty() {
-            map.insert(path, merge_line_ranges(ranges));
+            let hunks = merge_line_ranges(ranges);
+            map.insert(path, ChangedLines { hunks, edits });
         }
     }
     Some(map)
+}
+
+/// Adds each added line of `hunk`, and each place where it deletes lines.
+///
+/// A deletion is the empty range between the two lines around it, so that it overlaps only a
+/// node that holds both of them.
+fn collect_hunk_edits(hunk: &DiffHunk, edits: &mut Vec<(u32, u32)>) {
+    // A hunk that adds no line starts at the line before the deletion.
+    let mut next = hunk
+        .new_start
+        .saturating_add(u32::from(hunk.new_count == 0));
+    for line in &hunk.lines {
+        match line.new_line {
+            Some(number) => {
+                if line.kind == DiffLineKind::Added {
+                    edits.push((number, number));
+                }
+                next = number.saturating_add(1);
+            }
+            None => edits.push((next, next.saturating_sub(1))),
+        }
+    }
 }
 
 pub(crate) fn analyze_file_source(
     parser: &mut Parser,
     kind: LanguageKind,
     source: &str,
-    hunk_ranges: &[(u32, u32)],
+    changed: &ChangedLines,
 ) -> ParsedFile {
+    let hunk_ranges = changed.hunks.as_slice();
     let Some(tree) = parser.parse(source, None) else {
         return ParsedFile {
             definitions: Vec::new(),
             imports: Vec::new(),
             referenced_symbols: BTreeMap::new(),
+            changed_functions: BTreeSet::new(),
         };
     };
     let mut definitions = Vec::new();
+    let mut changed_functions = BTreeSet::new();
     let mut imports = BTreeSet::new();
     let mut imported_symbols = BTreeSet::new();
     let mut cursor = tree.walk();
@@ -201,6 +234,15 @@ pub(crate) fn analyze_file_source(
             && let Some(name) = node_text(name_node, source)
         {
             let signature = extract_def_signature(node, name_node, sym_kind, source);
+            if matches!(sym_kind, "function" | "method")
+                && ranges_overlap(
+                    &changed.edits,
+                    line_number(node.start_position().row),
+                    line_number(node.end_position().row),
+                )
+            {
+                changed_functions.insert(name.to_owned());
+            }
             definitions.push(SymbolDef {
                 name: name.to_owned(),
                 kind: sym_kind.to_owned(),
@@ -251,6 +293,7 @@ pub(crate) fn analyze_file_source(
                     definitions,
                     imports: imports.into_iter().collect(),
                     referenced_symbols,
+                    changed_functions,
                 };
             }
         }
@@ -279,11 +322,11 @@ fn ranges_overlap(ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
     ranges.iter().any(|&(lo, hi)| start <= hi && end >= lo)
 }
 
-fn line_number(row: usize) -> u32 {
+pub(crate) fn line_number(row: usize) -> u32 {
     u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1)
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+pub(crate) fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     node.utf8_text(source.as_bytes())
         .ok()
         .map(str::trim)
@@ -332,7 +375,7 @@ fn extract_def_signature(
     Some(truncate_def_signature(&sig, MAX_DEF_SIGNATURE_CHARS))
 }
 
-fn line_bounds_for_byte(source: &str, byte_offset: usize) -> (usize, usize) {
+pub(crate) fn line_bounds_for_byte(source: &str, byte_offset: usize) -> (usize, usize) {
     let start = source
         .get(..byte_offset)
         .and_then(|s| s.rfind('\n'))
@@ -469,8 +512,8 @@ fn collect_referenced_symbols(
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        let start = line_number(node.start_position().row);
-        let end = line_number(node.end_position().row);
+        let start = line_number(node.start_position().row).saturating_sub(HUNK_LINE_PADDING);
+        let end = line_number(node.end_position().row).saturating_add(HUNK_LINE_PADDING);
         if ranges_overlap(query.hunk_ranges, start, end) {
             extract_node_references(query.kind, node, query.source, out);
             if cursor.goto_first_child() {
@@ -549,35 +592,37 @@ fn extract_node_references(
 }
 
 fn extract_named_ref(
-    mut node: Node<'_>,
+    node: Node<'_>,
     source: &str,
     out: &mut BTreeMap<String, CalleeTier>,
     member_uses_case: bool,
 ) {
-    while node.kind() == "generic_function" {
-        let Some(inner) = node.child_by_field_name("function") else {
-            return;
-        };
-        node = inner;
-    }
-    let (target, use_case) = match node.kind() {
-        "identifier" => (Some(node), false),
-        "scoped_identifier" => (node.child_by_field_name("name"), false),
-        "member_expression" => (node.child_by_field_name("property"), member_uses_case),
-        "attribute" => (node.child_by_field_name("attribute"), member_uses_case),
-        "selector_expression" | "field_expression" => {
-            (node.child_by_field_name("field"), member_uses_case)
-        }
-        _ => (None, false),
-    };
-    if let Some(name) = target.and_then(|n| node_text(n, source)) {
-        let tier = if use_case {
+    if let Some((target, is_member)) = named_ref_target(node)
+        && let Some(name) = node_text(target, source)
+    {
+        let tier = if is_member && member_uses_case {
             member_call_tier(name)
         } else {
             CalleeTier::TypeOrFreeCall
         };
         record_ref(out, name, tier);
     }
+}
+
+/// The identifier that a callee or type expression ends with, and whether it is a member access.
+pub(crate) fn named_ref_target(mut node: Node<'_>) -> Option<(Node<'_>, bool)> {
+    while node.kind() == "generic_function" {
+        node = node.child_by_field_name("function")?;
+    }
+    let (field, is_member) = match node.kind() {
+        "identifier" => return Some((node, false)),
+        "scoped_identifier" => ("name", false),
+        "member_expression" => ("property", true),
+        "attribute" => ("attribute", true),
+        "selector_expression" | "field_expression" => ("field", true),
+        _ => return None,
+    };
+    Some((node.child_by_field_name(field)?, is_member))
 }
 
 fn collect_python_type_names(root: Node<'_>, source: &str, out: &mut BTreeMap<String, CalleeTier>) {
@@ -613,7 +658,7 @@ fn py_import_target_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str>
     node_text(n, source)
 }
 
-fn collect_imported_symbols(
+pub(crate) fn collect_imported_symbols(
     kind: LanguageKind,
     node: Node<'_>,
     source: &str,
@@ -714,7 +759,7 @@ fn collect_rust_imported_symbols(root: Node<'_>, source: &str, out: &mut BTreeSe
     }
 }
 
-fn symbol_kind(lang: LanguageKind, node: Node<'_>) -> Option<&'static str> {
+pub(crate) fn symbol_kind(lang: LanguageKind, node: Node<'_>) -> Option<&'static str> {
     use LanguageKind as L;
     match (lang, node.kind()) {
         (L::TypeScript | L::Tsx, "function_declaration" | "generator_function_declaration")
@@ -771,7 +816,7 @@ fn symbol_kind(lang: LanguageKind, node: Node<'_>) -> Option<&'static str> {
     }
 }
 
-fn collect_import(
+pub(crate) fn collect_import(
     lang: LanguageKind,
     node: Node<'_>,
     source: &str,
