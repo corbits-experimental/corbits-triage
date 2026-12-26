@@ -462,6 +462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-intent-context"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "triage-git",
+ "triage-proto",
+]
+
+[[package]]
 name = "plugin-isolation-apple-container"
 version = "0.1.0"
 dependencies = [

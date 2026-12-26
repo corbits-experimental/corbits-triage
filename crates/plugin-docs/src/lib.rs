@@ -27,7 +27,7 @@ use triage_proto::stages::{GatherPlugin, RunMeta};
 pub const PLUGIN_ID: &str = DocsBundleArtifact::PLUGIN;
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PR_DESCRIPTION_DOC_ID: &str = "pr-description";
-pub const PR_DESCRIPTION_SOURCE: &str = "pull-request";
+pub use triage_git::artifacts::PR_DESCRIPTION_SOURCE;
 
 const CACHE_INPUT_DOMAIN: &[u8] = b"triage.docs.input:v1";
 const TRUNCATION_MARKER: &str = "\n[truncated]";

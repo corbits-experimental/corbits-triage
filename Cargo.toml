@@ -9,6 +9,7 @@ members = [
     "crates/plugin-docs",
     "crates/plugin-git",
     "crates/plugin-github",
+    "crates/plugin-intent-context",
     "crates/plugin-isolation-apple-container",
     "crates/plugin-isolation-none",
     "crates/plugin-isolation-seatbelt",
