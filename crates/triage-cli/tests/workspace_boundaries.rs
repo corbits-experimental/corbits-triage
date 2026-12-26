@@ -86,6 +86,8 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
                 || (pkg_name == "plugin-dep-delta" && matches!(dep_name, "toml" | "semver"))
                 || (pkg_name == "plugin-code-graph"
                     && (dep_name == "tree-sitter" || dep_name.starts_with("tree-sitter-")))
+                || (pkg_name == "plugin-agent-acp"
+                    && matches!(dep_name, "agent-client-protocol" | "async-io" | "futures"))
         }
         Layer::L3 => matches!(dep_name, "clap" | "serde" | "serde_json" | "thiserror"),
     }
