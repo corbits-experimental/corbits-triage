@@ -15,6 +15,7 @@ mod cli;
 mod docs;
 mod report;
 pub mod runner;
+mod trace;
 
 pub use cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,

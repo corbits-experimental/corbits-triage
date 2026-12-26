@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::builder::{BoolValueParser, PossibleValuesParser, TypedValueParser};
+use clap::builder::{BoolValueParser, PathBufValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
 use plugin_isolation_apple_container::DEFAULT_CONTAINER_IMAGE;
@@ -23,6 +23,17 @@ pub enum OutputFormat {
     Markdown,
     /// Structured JSON summary report.
     Json,
+}
+
+/// Whether the verifier makes a final cut after its checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum FinalCut {
+    /// Every finding that the checks keep goes out with the severity that its check gave it.
+    #[default]
+    Off,
+    /// One conversation sees every kept finding of the change together and says which ones a
+    /// maintainer must see before the merge. Each other finding stays in the review as a note.
+    On,
 }
 
 /// Execution backend for analyzer shell commands.
@@ -46,6 +57,9 @@ pub struct GatherPacksConfig {
     /// Disable Stage 2 tree-sitter code graph gatherer.
     #[arg(long = "no-code-graph", action = ArgAction::SetFalse)]
     pub code_graph: bool,
+    /// Disable Stage 2 intent context report.
+    #[arg(long = "no-intent-context", action = ArgAction::SetFalse)]
+    pub intent_context: bool,
 }
 
 impl Default for GatherPacksConfig {
@@ -53,8 +67,15 @@ impl Default for GatherPacksConfig {
         Self {
             dep_delta: true,
             code_graph: true,
+            intent_context: true,
         }
     }
+}
+
+/// Reads a folder that a lens is told about. The shell of a lens starts in the repository, so a
+/// path relative to the person's folder would not be there.
+fn absolute_path() -> impl TypedValueParser<Value = PathBuf> {
+    PathBufValueParser::new().try_map(std::path::absolute)
 }
 
 /// Configuration for executing one local PR review via `triage-cli review`.
@@ -119,13 +140,68 @@ pub struct ReviewConfig {
     /// Disable Stage 3 Skeptic Verifier post-hook.
     #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
     pub enable_verifier: bool,
+    /// The verifier checks the candidates in groups of about N, each group in its own
+    /// conversation, all at the same time. The candidates of one file stay in one group.
+    /// With `0`, or when there are no more than N candidates, one conversation checks them all.
+    #[arg(long = "verifier-group", value_name = "N", default_value = "8")]
+    pub verifier_group: Option<usize>,
+    /// After its checks the verifier looks at every kept finding together and says which ones a
+    /// maintainer must see before the merge. Each other finding stays in the review as a note.
+    #[arg(long = "verifier-cut", value_enum, default_value = "off")]
+    pub verifier_cut: FinalCut,
+    /// Comma-separated lenses that get a diff that does not fit whole in one prompt in parts,
+    /// one conversation for each part (e.g. `bugs,regression`, or `all`). The parts of a lens run
+    /// at the same time. Each other lens has one conversation for the whole change.
+    #[arg(long = "lens-parts", value_name = "LIST", value_delimiter = ',')]
+    pub lens_parts: Vec<String>,
     /// Comma-separated review lenses to enable (e.g. `logic,contracts,security`).
     #[arg(long = "lenses", value_name = "LIST", value_delimiter = ',')]
     pub lenses: Option<Vec<String>>,
     /// Comma-separated review lenses to disable (e.g. `simplicity,busywork`).
     #[arg(long = "disable-lenses", value_name = "LIST", value_delimiter = ',')]
     pub disable_lenses: Option<Vec<String>>,
-    /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
+    /// A lens written in a Markdown file: `<name>.md` runs as the lens `<name>`. With the name of
+    /// a built-in lens, it runs in that lens's place (repeatable).
+    #[arg(long = "lens-file", value_name = "FILE")]
+    pub lens_files: Vec<PathBuf>,
+    /// A folder of prompts. A file there with the path of a built-in prompt (`system.md`,
+    /// `lenses/logic.md`, `verifier/skeptic.md`) is read in its place.
+    #[arg(long = "prompts-dir", value_name = "DIR")]
+    pub prompts_dir: Option<PathBuf>,
+    /// Let an agent that speaks the Agent Client Protocol serve each seat whose model is NAME, for
+    /// example `--agent claude="npx -y @agentclientprotocol/claude-agent-acp"`. The agent runs
+    /// its own commands in your repository, outside `--sandbox`, and Triage approves everything
+    /// that it asks to do, also a change to a file. Repeat for more agents.
+    #[arg(long = "agent", value_name = "NAME=COMMAND")]
+    pub agents: Vec<String>,
+    /// The model of the verifier, when not the model of the lenses.
+    #[arg(long = "verifier-model", value_name = "MODEL")]
+    pub verifier_model: Option<String>,
+    /// Give each lens, each verifier pass and the brief a seat in DIR: a command `triage`
+    /// through which it reads the gathered context, files each finding or verdict as it works,
+    /// and says when it is done. What a seat filed is kept when the conversation ends early.
+    /// DIR must be a folder that the shell of the review can write. Implies --context-dir
+    /// DIR/context.
+    #[arg(long = "seat-dir", value_name = "DIR", value_parser = absolute_path())]
+    pub seat_dir: Option<PathBuf>,
+    /// A checkout of the base revision in DIR, ready to run (packages installed). Each lens and
+    /// the verifier is told where it is, so a base-against-head check starts at once.
+    #[arg(long = "base-checkout", value_name = "DIR", value_parser = absolute_path())]
+    pub base_checkout: Option<PathBuf>,
+    /// Take each lens's findings from the seats of an earlier review in DIR (its --seat-dir),
+    /// with no lens conversation. Use it to try the verifier alone on the same candidates.
+    #[arg(long = "lenses-from", value_name = "DIR")]
+    pub lenses_from: Option<PathBuf>,
+    /// Write the gathered context to files in DIR, and give each lens a map of them in place of
+    /// their text. The lens reads what it needs with its shell, and the code graph has no size
+    /// limit. DIR must be a folder that the lens shell can read.
+    #[arg(long = "context-dir", value_name = "DIR", value_parser = absolute_path())]
+    pub context_dir: Option<PathBuf>,
+    /// Keep what each model call saw and answered in DIR: one folder for each lens and verifier
+    /// pass, one OpenTelemetry file for each call.
+    #[arg(long = "trace-dir", value_name = "DIR")]
+    pub trace_dir: Option<PathBuf>,
+    /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`, `intent-context`).
     #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
     /// Run analyzer commands directly on the host by default, or select a sandbox.
@@ -149,16 +225,16 @@ pub struct ReviewConfig {
     /// Maximum automatic review rounds before human handoff (`0` = unlimited).
     #[arg(long = "max-review-rounds", value_name = "N", default_value = "2")]
     pub max_review_rounds: Option<u32>,
-    /// Maximum shell tool turns per analyzer run (`0` = unlimited, default `50`).
+    /// Maximum shell tool turns per analyzer run (default and `0`: no limit; default with `--wrap-up-turn`: 50).
     #[arg(long = "max-turns", value_name = "N")]
     pub max_turns: Option<u32>,
-    /// Completed-turn milestone for the soft check-in prompt (`0` = disabled, default `25` on `50`).
+    /// Completed-turn milestone for the soft check-in prompt (`0` = disabled; default: half of `--max-turns` when that is set).
     #[arg(long = "steer-turn", value_name = "N")]
     pub steer_turn: Option<u32>,
-    /// Completed-turn milestone for the wrap-up warning prompt (`0` = disabled, default `45` on `50`).
+    /// Completed-turn milestone for the wrap-up warning prompt (`0` = disabled; default: five turns before `--max-turns` when that is set).
     #[arg(long = "wrap-up-turn", value_name = "N")]
     pub wrap_up_turn: Option<u32>,
-    /// Maximum shell tool turns for the skeptic verifier (`0` = unlimited, default `25`).
+    /// Maximum shell tool turns for the skeptic verifier (`0` = no limit; default: the `--max-turns` limit, when that is set).
     #[arg(long = "verifier-max-turns", value_name = "N")]
     pub verifier_max_turns: Option<u32>,
     /// Emit structured JSON report instead of Markdown.
@@ -190,8 +266,20 @@ impl Default for ReviewConfig {
             auto_merge_on_clean: false,
             visibility: ActionVisibility::VisibleOnly,
             enable_verifier: true,
+            verifier_group: Some(8),
+            verifier_cut: FinalCut::Off,
+            lens_parts: Vec::new(),
             lenses: None,
             disable_lenses: None,
+            lens_files: Vec::new(),
+            prompts_dir: None,
+            trace_dir: None,
+            context_dir: None,
+            seat_dir: None,
+            lenses_from: None,
+            base_checkout: None,
+            agents: Vec::new(),
+            verifier_model: None,
             gather_packs: GatherPacksConfig::default(),
             sandbox: SandboxBackend::default(),
             container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
@@ -212,6 +300,8 @@ impl Default for ReviewConfig {
 pub enum CliCommand {
     /// Display usage instructions.
     Help(String),
+    /// Run one command of a lens seat (see `--seat-dir`).
+    Seat(PathBuf, Vec<String>),
     /// Execute a local pull-request review.
     Review(Box<ReviewConfig>),
 }
@@ -234,6 +324,15 @@ struct Cli {
 enum CliSubcommand {
     /// Execute a local pull-request review
     Review(Box<ReviewConfig>),
+    /// Run one command of a lens seat; a lens calls this through the `triage` command of its seat
+    #[command(disable_help_flag = true)]
+    Seat {
+        /// The folder of the seat
+        folder: PathBuf,
+        /// The command and its arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
@@ -258,6 +357,9 @@ where
             }
             Ok(CliCommand::Review(config))
         }
+        Ok(Cli {
+            command: Some(CliSubcommand::Seat { folder, command }),
+        }) => Ok(CliCommand::Seat(folder, command)),
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
             if matches!(
@@ -367,11 +469,42 @@ pub(crate) fn resolve_analyzer_specs(
     env_lenses: Option<&str>,
     env_disable_lenses: Option<&str>,
 ) -> Result<Vec<AnalyzerSpec>, CliError> {
-    let include = resolve_lens_list(config.lenses.as_deref(), env_lenses);
+    let mut include = resolve_lens_list(config.lenses.as_deref(), env_lenses);
     let exclude =
         resolve_lens_list(config.disable_lenses.as_deref(), env_disable_lenses).unwrap_or_default();
-    let specs = default_analyzer_specs()?;
-    filter_analyzer_specs(specs, include.as_deref(), &exclude).map_err(CliError::Config)
+    let mut specs = default_analyzer_specs()?;
+    if include.is_some() {
+        specs.extend(plugin_review_pack::optional_analyzer_specs()?);
+    }
+    for file in &config.lens_files {
+        let lens = lens_from_file(file)?;
+        // A lens that a person names by file is on, also next to `--lenses`.
+        if let Some(names) = include.as_mut() {
+            names.push(lens.plugin_id.to_owned());
+        }
+        match specs
+            .iter_mut()
+            .find(|spec| spec.plugin_id == lens.plugin_id)
+        {
+            Some(built_in) => *built_in = lens,
+            None => specs.push(lens),
+        }
+    }
+    let mut specs =
+        filter_analyzer_specs(specs, include.as_deref(), &exclude).map_err(CliError::Config)?;
+    plugin_review_pack::lenses_in_parts(&mut specs, &config.lens_parts)
+        .map_err(|why| CliError::Config(format!("--lens-parts: {why}")))?;
+    Ok(specs)
+}
+
+fn lens_from_file(file: &std::path::Path) -> Result<AnalyzerSpec, CliError> {
+    let failed = |why: String| CliError::Config(format!("--lens-file '{}': {why}", file.display()));
+    let name = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let text = std::fs::read_to_string(file).map_err(|err| failed(err.to_string()))?;
+    plugin_review_pack::lens_from_text(name, &text).map_err(failed)
 }
 
 pub(crate) fn parse_turn_override(
@@ -530,6 +663,46 @@ mod tests {
             parse_args(["review", "--allow-partial"])?,
             CliCommand::Review(cfg) if cfg.allow_partial
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lens_file_adds_a_lens_or_takes_the_place_of_a_built_in_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("triage-lens-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (own, logic) = (dir.join("ours.md"), dir.join("logic.md"));
+        std::fs::write(
+            &own,
+            "### Ours: One Rule\nCheck the one rule of this team.\n",
+        )?;
+        std::fs::write(&logic, "### Logic, Our Way\nRead each changed line.\n")?;
+        let config = ReviewConfig {
+            lenses: Some(vec!["logic".to_owned()]),
+            lens_files: vec![own, logic],
+            ..ReviewConfig::default()
+        };
+        let lenses = resolve_analyzer_specs(&config, None, None)?;
+        std::fs::remove_dir_all(&dir)?;
+        let seen: Vec<_> = lenses
+            .iter()
+            .map(|lens| (lens.plugin_id, lens.name, lens.instructions))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    plugin_review_pack::PLUGIN_ID_LOGIC,
+                    "Logic, Our Way",
+                    "### Logic, Our Way\nRead each changed line."
+                ),
+                (
+                    "triage.review.ours",
+                    "Ours: One Rule",
+                    "### Ours: One Rule\nCheck the one rule of this team."
+                ),
+            ]
+        );
         Ok(())
     }
 

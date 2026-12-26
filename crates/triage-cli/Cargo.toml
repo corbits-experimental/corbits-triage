@@ -13,9 +13,11 @@ workspace = true
 
 [dependencies]
 clap = { workspace = true }
+plugin-agent-acp = { path = "../plugin-agent-acp" }
 plugin-code-graph = { path = "../plugin-code-graph" }
 plugin-dep-delta = { path = "../plugin-dep-delta" }
 plugin-docs = { path = "../plugin-docs" }
+plugin-intent-context = { path = "../plugin-intent-context" }
 plugin-git = { path = "../plugin-git" }
 plugin-github = { path = "../plugin-github" }
 plugin-isolation-apple-container = { path = "../plugin-isolation-apple-container" }

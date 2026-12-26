@@ -31,13 +31,15 @@ crates/
 ├── triage-git/                         L1: git diff parser and PR domain types
 ├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
 ├── triage-process/                     L1: bounded child-process runner for the isolation plugins
-├── plugin-git/                         L2: git diff and repo context gather plugin
+├── plugin-git/                         L2: git diff, lineage, and changed-file history gather plugin
 ├── plugin-docs/                        L2: PR description and linked docs gather plugin
 ├── plugin-dep-delta/                   L2: manifest dependency semver deltas, offline runtime/toolchain version pins, and host mismatch checks
+├── plugin-intent-context/              L2: intent context report: tickets a change names, which were provided, and the context gaps (no git)
 ├── plugin-code-graph/                  L2: tree-sitter 1-hop callers/callees, referenced types, unresolved local imports, changed-file symbol signatures, and directory siblings
 ├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
 ├── plugin-github/                      L2: GitHub router, review round cap, and action planner
 ├── plugin-isolation-none/              L2: direct host shell execution
+├── plugin-agent-acp/                   L2: model seats served by an Agent Client Protocol agent (Claude Code, Codex)
 ├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin
 ├── plugin-isolation-apple-container/   L2: Apple container Linux microVM plugin
 └── triage-cli/                         L3: CLI runner and report output
