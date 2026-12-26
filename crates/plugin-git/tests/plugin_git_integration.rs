@@ -6,6 +6,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use plugin_git::history::{gather_file_history, render_file_history_section};
+use plugin_git::regression::{gather_regression_surface, render_regression_section};
 use plugin_git::{
     GitContextGatherPlugin, GitGatherConfig, GitPluginPack, build_mermaid_flowchart,
     extract_changed_files,
@@ -332,6 +334,12 @@ fn engine_gather_emits_three_artifacts_and_enforces_audience() -> TestResult {
             "triage.git/change-clusters",
             "triage.git/flowchart",
             "triage.git/git.lineage",
+            "triage.git/file-history",
+            "triage.git/regression-surface",
+            "triage.git/blast-radius",
+            "triage.git/size-fit",
+            "triage.git/change-risk",
+            "triage.git/review-routing",
         ])
     );
 
@@ -726,7 +734,8 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
                 .iter()
                 .all(|s| s.heading != "Change Clusters" && s.heading != "Git & Stack Lineage")
         );
-        let sections = artifacts.context_sections_for(Audience::Full);
+        // Every section a full-context lens gets: the lean ones and the full ones.
+        let sections = artifacts.context_sections();
         *self
             .captured
             .lock()
@@ -997,5 +1006,267 @@ fn oversized_wide_diff_falls_back_to_three_line_context() -> TestResult {
             .iter()
             .all(|l| l.new_line != Some(11) && l.new_line != Some(19))
     );
+    Ok(())
+}
+
+#[test]
+fn file_history_names_the_merged_pull_requests_behind_changed_files() -> TestResult {
+    let repo_dir = TempDir::new("plugin-git-history")?;
+    let repo = repo_dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    fs::write(repo.join("select.ts"), "export const all = false;\n")?;
+    fs::write(repo.join("bun.lock"), "lock 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "init"])?;
+
+    run_git(repo, &["checkout", "-q", "-b", "feature"])?;
+    fs::write(repo.join("select.ts"), "export const all = true;\n")?;
+    fs::write(repo.join("bun.lock"), "lock 2\n")?;
+    run_git(repo, &["commit", "-q", "-am", "select every story"])?;
+    run_git(repo, &["checkout", "-q", "main"])?;
+    run_git(
+        repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "feature",
+            "-m",
+            "Merge pull request #12 from org/feature",
+            "-m",
+            "feat(search): rank results by date",
+        ],
+    )?;
+    let base = git_rev_parse(repo, "HEAD")?;
+    fs::write(repo.join("select.ts"), "export const all = 1;\n")?;
+    fs::write(repo.join("bun.lock"), "lock 3\n")?;
+    run_git(repo, &["commit", "-q", "-am", "head"])?;
+    let head = git_rev_parse(repo, "HEAD")?;
+
+    let history = gather_file_history(repo, &base, &head);
+    let section = render_file_history_section(&history).ok_or("expected a history section")?;
+    let titled = history
+        .entries
+        .iter()
+        .find(|e| e.pr_number == Some(12))
+        .ok_or("expected the merge of #12")?;
+    assert_eq!(titled.title, "feat(search): rank results by date");
+    assert_eq!(titled.files, vec!["select.ts".to_owned()]);
+    assert!(
+        section
+            .body
+            .contains("- #12 feat(search): rank results by date")
+    );
+    assert!(!section.body.contains("bun.lock"));
+    Ok(())
+}
+
+#[test]
+fn regression_surface_names_strict_schema_outside_importer_and_weakened_test() -> TestResult {
+    let repo_dir = TempDir::new("plugin-git-regression")?;
+    let repo = repo_dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("src/prefs.ts"),
+        "export const Prefs = type({\n  \"+\": \"reject\",\n  theme: \"string\",\n});\n",
+    )?;
+    fs::write(
+        repo.join("src/load.ts"),
+        "import { Prefs } from './prefs';\nexport const load = (v: unknown) => Prefs(v);\n",
+    )?;
+    fs::write(
+        repo.join("src/prefs.test.ts"),
+        "it('reads', () => {\n  expect(load({ theme: 'x' })).toEqual({ theme: 'x' });\n});\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+    let base = git_rev_parse(repo, "HEAD")?;
+    fs::write(
+        repo.join("src/prefs.ts"),
+        "export const Prefs = type({\n  \"+\": \"reject\",\n  theme: \"string\",\n  \"notifications?\": \"boolean\",\n});\n",
+    )?;
+    fs::write(repo.join("src/prefs.test.ts"), "it('reads', () => {});\n")?;
+    run_git(repo, &["commit", "-q", "-am", "add notifications"])?;
+    let head = git_rev_parse(repo, "HEAD")?;
+
+    let diff = git_diff_parsed(repo, &base, &head)?;
+    let surface = gather_regression_surface(repo, &base, &head, &diff);
+    let body = render_regression_section(&surface)
+        .ok_or("expected a regression section")?
+        .body;
+    assert!(
+        body.contains("- src/prefs.ts: strict objects at lines 2"),
+        "{body}"
+    );
+    assert!(body.contains("- src/prefs.ts <- src/load.ts"), "{body}");
+    assert!(
+        body.contains("- src/prefs.test.ts: 1 check lines removed, 0 added"),
+        "{body}"
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_surface_names_a_stale_copy_and_the_pull_request_it_undoes() -> TestResult {
+    let repo_dir = TempDir::new("plugin-git-stale-copy")?;
+    let repo = repo_dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "triage@example.com"])?;
+    run_git(repo, &["config", "user.name", "Triage Test"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    let old_gate = "export const minLength = 10;\n";
+    fs::write(repo.join("gate.ts"), old_gate)?;
+    fs::write(repo.join("notes.md"), "one\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "base"])?;
+
+    // PR #34 lowers the gate and merges with a merge commit.
+    run_git(repo, &["checkout", "-q", "-b", "fix/gate"])?;
+    fs::write(repo.join("gate.ts"), "export const minLength = 1;\n")?;
+    run_git(repo, &["commit", "-q", "-am", "accept a short name"])?;
+    run_git(repo, &["checkout", "-q", "main"])?;
+    run_git(
+        repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "fix/gate",
+            "-m",
+            "Merge pull request #34 from org/fix/gate\n\nAccept a short name",
+        ],
+    )?;
+    let base = git_rev_parse(repo, "HEAD")?;
+
+    // A later branch rewrites the file from a copy taken before #34, and edits another file.
+    run_git(repo, &["checkout", "-q", "-b", "feat/home"])?;
+    fs::write(repo.join("gate.ts"), old_gate)?;
+    fs::write(repo.join("notes.md"), "one\ntwo\n")?;
+    run_git(repo, &["commit", "-q", "-am", "home view"])?;
+    let head = git_rev_parse(repo, "HEAD")?;
+
+    let diff = git_diff_parsed(repo, &base, &head)?;
+    let surface = gather_regression_surface(repo, &base, &head, &diff);
+    let body = render_regression_section(&surface)
+        .ok_or("expected a regression section")?
+        .body;
+    assert!(
+        body.contains("- gate.ts: same as at ")
+            && body.contains("undoes #34 (Accept a short name)"),
+        "{body}"
+    );
+    assert!(!body.contains("notes.md"), "{body}");
+    Ok(())
+}
+
+fn commit_as(repo: &Path, name: &str, email: &str, message: &str) -> TestResult {
+    let (name, email) = (format!("user.name={name}"), format!("user.email={email}"));
+    run_git(
+        repo,
+        &["-c", &name, "-c", &email, "commit", "-q", "-am", message],
+    )
+}
+
+#[test]
+fn decision_sections_state_reach_size_risk_and_who_knows_the_files() -> TestResult {
+    let repo_dir = TempDir::new("plugin-git-decision")?;
+    let repo = repo_dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    fs::create_dir_all(repo.join("src"))?;
+    let target = |step: usize| {
+        format!("export const env = {{\n  CLAUDE_CODE_TMPDIR: home,\n  STEP: {step},\n}};\n")
+    };
+    let session = |step: usize| {
+        format!("import {{ env }} from './target';\nexport const s = [env, {step}];\n")
+    };
+    fs::write(repo.join("src/target.ts"), target(0))?;
+    fs::write(repo.join("src/session.ts"), session(0))?;
+    fs::write(
+        repo.join("src/target.test.ts"),
+        "expect(env).toBeDefined();\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    commit_as(
+        repo,
+        "Sam",
+        "sam@example.com",
+        "feat: add the sandbox target",
+    )?;
+    // Sam changes the target and the session together four more times; three are fixes.
+    for (step, title) in [
+        "feat: pass the step to the session",
+        "fix: restore the linux sandbox",
+        "fix: harden the sandbox tmpdir",
+        "fix: keep the session in step",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(repo.join("src/target.ts"), target(step + 1))?;
+        fs::write(repo.join("src/session.ts"), session(step + 1))?;
+        commit_as(repo, "Sam", "sam@example.com", title)?;
+    }
+    let base = git_rev_parse(repo, "HEAD")?;
+    // Dana edits the target alone: one name goes, one platform test comes.
+    fs::write(
+        repo.join("src/target.ts"),
+        "export const env = {\n  STEP: process.platform === \"linux\" ? 5 : 4,\n};\n",
+    )?;
+    commit_as(
+        repo,
+        "Dana",
+        "dana@example.com",
+        "fix: start the runner in its own folder",
+    )?;
+    let head = git_rev_parse(repo, "HEAD")?;
+
+    let (_, _, sections) = gather_snapshot_via_engine(repo, &base, &head)?;
+    let body = |heading: &str| {
+        sections
+            .iter()
+            .find(|s| s.heading == heading)
+            .map(|s| s.body.as_str())
+            .ok_or_else(|| format!("missing section {heading}"))
+    };
+
+    for (heading, facts) in [
+        (
+            "Blast Radius",
+            vec![
+                "- src/target.ts: `CLAUDE_CODE_TMPDIR`",
+                "- src/target.ts: linux",
+                "- src/session.ts changed with src/target.ts in 4 of its 4 commits",
+                "Imports: 1 unchanged file (src 1) import 1 of the 1 changed source file checked.",
+            ],
+        ),
+        (
+            "Size and Fit",
+            vec![
+                "Size: +1/-2 in 1 file, lock files left out.",
+                "Larger than 0 of the last 4 changes merged before it",
+            ],
+        ),
+        (
+            "Change Risk",
+            vec![
+                "- src/target.ts: 3 fixes in 4 commits",
+                "fix: keep the session in step",
+            ],
+        ),
+        ("Review Routing", vec!["- Sam: 4 commits, the latest on "]),
+    ] {
+        let text = body(heading)?;
+        for fact in facts {
+            assert!(text.contains(fact), "missing `{fact}` in:\n{text}");
+        }
+    }
     Ok(())
 }

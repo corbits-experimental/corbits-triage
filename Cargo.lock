@@ -447,6 +447,7 @@ dependencies = [
 name = "plugin-git"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "triage-git",
  "triage-proto",
 ]

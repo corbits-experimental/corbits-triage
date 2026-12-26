@@ -105,6 +105,86 @@ impl_artifact_spec!(
     Audience::Full
 );
 
+/// A merged change on the base that touched files this change also changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    pub short_sha: String,
+    pub pr_number: Option<u64>,
+    pub title: String,
+    pub files: Vec<String>,
+}
+
+/// Full-audience history of the changed files (`triage.git/file-history`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHistoryArtifact {
+    pub entries: Vec<FileHistoryEntry>,
+}
+impl_artifact_spec!(
+    FileHistoryArtifact,
+    "triage.git",
+    "file-history",
+    "triage.git.file-history.v1",
+    Audience::Full
+);
+
+/// A strict schema in a changed file: a reader that rejects fields it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrictSchemaHit {
+    pub path: String,
+    pub line: u32,
+}
+
+/// Unchanged files that import a changed file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFileDependents {
+    pub path: String,
+    pub importers: Vec<String>,
+}
+
+/// A test file whose checks this change removes or skips.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeakenedTest {
+    pub path: String,
+    pub deleted_file: bool,
+    pub removed_checks: u32,
+    pub added_checks: u32,
+    pub skips: Vec<String>,
+}
+
+/// A changed file whose content after the change is, byte for byte, an older version of itself on
+/// the base branch: the change undoes what later merges did to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleFile {
+    pub path: String,
+    /// Short sha of the base-branch commit whose version the change brings back.
+    pub same_as: String,
+    /// Merged pull requests whose changes to the file the change undoes, newest first.
+    pub undone: Vec<UndonePr>,
+}
+
+/// A merged pull request, by number and title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndonePr {
+    pub number: u64,
+    pub title: String,
+}
+
+/// Lean regression surface: existing behavior the change can break (`triage.git/regression-surface`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionSurfaceArtifact {
+    pub strict_schemas: Vec<StrictSchemaHit>,
+    pub dependents: Vec<ChangedFileDependents>,
+    pub weakened_tests: Vec<WeakenedTest>,
+    pub stale_files: Vec<StaleFile>,
+}
+impl_artifact_spec!(
+    RegressionSurfaceArtifact,
+    "triage.git",
+    "regression-surface",
+    "triage.git.regression-surface.v1",
+    Audience::Lean
+);
+
 /// Full-audience grouped change-clusters artifact (`triage.git/change-clusters`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeClustersArtifact {
@@ -118,6 +198,10 @@ impl_artifact_spec!(
     "triage.git.change-clusters.v1",
     Audience::Full
 );
+
+/// The `source` of the document in a [`DocsBundleArtifact`] that holds the pull request's own
+/// title and text. A reader can tell the author's words from a ticket or a decision by it.
+pub const PR_DESCRIPTION_SOURCE: &str = "pull-request";
 
 /// Full-audience linked-documents bundle artifact (`triage.docs/context`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
