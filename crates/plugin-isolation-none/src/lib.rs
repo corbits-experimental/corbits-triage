@@ -40,11 +40,21 @@ impl Isolation for DirectShell {
             let mut cmd = Command::new("/bin/sh");
             cmd.process_group(0)
                 .env_clear()
-                .env(
-                    "PATH",
-                    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                )
+                .env("PATH", shell_path())
                 .env("TMPDIR", "/tmp");
+            // HOME stays empty below, so say where the Rust toolchain is: its launcher on PATH
+            // cannot start `cargo` or `rustc` without it.
+            // The same holds for the browsers that a test driver installed: a lens that
+            // renders a screen cannot find them without their folder.
+            for (name, folder) in [
+                ("RUSTUP_HOME", ".rustup"),
+                ("CARGO_HOME", ".cargo"),
+                ("PLAYWRIGHT_BROWSERS_PATH", ".cache/ms-playwright"),
+            ] {
+                if let Some(home) = toolchain_home(name, folder) {
+                    cmd.env(name, home);
+                }
+            }
             cmd
         };
         #[cfg(windows)]
@@ -64,6 +74,30 @@ impl Isolation for DirectShell {
             .map_err(|err| IsolationError::Io(format!("failed to spawn host shell: {err}")))?;
         triage_process::run_child_bounded("host-shell", spawned, timeout, max_bytes)
     }
+}
+
+/// Where the shell looks for programs: the standard folders first, then the folders of the
+/// host's own `PATH`. Without them a review cannot run the repository's runtime when a version
+/// manager installed it (mise, nvm, asdf, `~/.bun/bin`), so no lens can reproduce a finding.
+#[cfg(unix)]
+fn shell_path() -> std::ffi::OsString {
+    const STANDARD: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let mut folders: Vec<PathBuf> = std::env::split_paths(STANDARD).collect();
+    for folder in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        if folder.is_absolute() && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    std::env::join_paths(folders).unwrap_or_else(|_| STANDARD.into())
+}
+
+/// The host's own setting for a toolchain folder, or that folder in the host's home when it exists.
+#[cfg(unix)]
+fn toolchain_home(name: &str, folder: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).or_else(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?).join(folder);
+        home.is_dir().then_some(home)
+    })
 }
 
 // Use the POSIX shell and tools bundled with Git for Windows. Keep the
@@ -99,4 +133,24 @@ fn git_for_windows_shell() -> Result<Command, IsolationError> {
     Err(IsolationError::Unavailable(
         "Git for Windows with sh.exe is required on PATH".to_owned(),
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn the_shell_runs_a_program_from_the_host_path() -> TestResult {
+        // `cargo` is on the host PATH of every test run. When rustup installed it, it is in none
+        // of the standard folders, and it starts only if it can find its toolchain folder.
+        let out = DirectShell(std::env::current_dir()?)
+            .exec(&IsolatedCommand::new("cargo --version && echo \"$HOME\""))?;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stdout.starts_with("cargo "), "{}", out.stdout);
+        // The rest of the host environment stays out.
+        assert!(out.stdout.contains("/dev/null"), "{}", out.stdout);
+        Ok(())
+    }
 }
