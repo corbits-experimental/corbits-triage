@@ -96,7 +96,7 @@ impl LlmClient for ScriptedTestClient {
         let system = request.messages.first().map_or("", |m| m.content.as_str());
         let user = request.messages.get(1).map_or("", |m| m.content.as_str());
 
-        if user.contains("### Skeptic Verifier Task") {
+        if user.contains("### Verifier") {
             let verdicts: Vec<_> = user
                 .lines()
                 .filter_map(|line| line.strip_prefix("- id: "))
@@ -254,6 +254,12 @@ fn run_with_scripted_clients(
     )
 }
 
+const GATHER_PACKS_OFF: GatherPacksConfig = GatherPacksConfig {
+    dep_delta: false,
+    code_graph: false,
+    intent_context: false,
+};
+
 #[test]
 fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestResult {
     let (repo, docs) = create_test_review_repo()?;
@@ -352,10 +358,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
 
     let disabled_output = run_with_scripted_clients(
         &ReviewConfig {
-            gather_packs: GatherPacksConfig {
-                dep_delta: false,
-                code_graph: false,
-            },
+            gather_packs: GATHER_PACKS_OFF,
             ..config.clone()
         },
         &diff,
@@ -368,6 +371,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
         .collect();
     assert!(!disabled_keys.contains(&"triage.dep_delta/git.dep_delta"));
     assert!(!disabled_keys.contains(&"triage.code_graph/git.code_graph"));
+    assert!(!disabled_keys.contains(&"triage.intent_context/report"));
 
     assert_capped_round_handoff(config, &diff)
 }
@@ -507,7 +511,7 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
         v.pointer("/per_analyzer")
             .and_then(Value::as_array)
             .map(Vec::len),
-        Some(7)
+        Some(9)
     );
     assert!(
         v.pointer("/per_analyzer")

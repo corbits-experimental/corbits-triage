@@ -841,9 +841,9 @@ fn skeptic_verifier_runs_shell_reproduction_via_isolation_before_verdicts() -> T
         .messages
         .get(1)
         .map_or("", |m| m.content.as_str());
-    assert!(user_prompt.contains("### Skeptic Verifier Task"));
+    assert!(user_prompt.contains("### Verifier"));
     assert!(user_prompt.contains("via `shell`"));
-    assert!(user_prompt.contains("/tmp"));
+    assert!(user_prompt.contains("$TMPDIR"));
 
     let verifier_turn2 = recorded.get(2).ok_or("missing verifier turn 2")?;
     assert!(verifier_turn2.enable_shell_tool);
@@ -1235,7 +1235,7 @@ fn adaptive_reasoning_sets_per_role_efforts_across_lenses_verifier_and_brief() -
     for req in &recorded {
         let sys = req.messages.first().map_or("", |m| m.content.as_str());
         let user = req.messages.get(1).map_or("", |m| m.content.as_str());
-        if user.contains("### Skeptic Verifier Task") {
+        if user.contains("### Verifier") {
             verifier_effort = Some(req.reasoning_effort);
         } else if sys.starts_with("You are the Triage Brief Synthesizer.") {
             brief_effort = Some(req.reasoning_effort);
@@ -1965,7 +1965,7 @@ fn verifier_shares_exact_full_system_prompt_and_reads_head_ref_blobs() -> TestRe
         .ok_or("missing verifier user prompt")?
         .content
         .as_str();
-    assert!(verifier_user.contains("### Skeptic Verifier Task"));
+    assert!(verifier_user.contains("### Verifier"));
     assert!(verifier_user.contains("38:     raw.parse().unwrap_or(0)"));
     assert!(!verifier_user.contains("STALE WORKING TREE CONTENT"));
 

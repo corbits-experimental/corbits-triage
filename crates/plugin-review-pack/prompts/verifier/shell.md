@@ -1,0 +1,1 @@
+When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c`, `node -e`, `bun -e`, `pytest`, or `cargo test`; direct any caches or build output to `$TMPDIR`) and cite the observed output.

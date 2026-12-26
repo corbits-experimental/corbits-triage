@@ -363,3 +363,38 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
     flush_file(&mut active_hunk, &mut current_file, &mut files);
     ParsedDiff { files }
 }
+
+/// True for a lock file, which a package manager writes at each dependency change.
+#[must_use]
+pub fn is_lockfile(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name == "go.sum"
+        || [
+            ".lock",
+            ".lockb",
+            "-lock.json",
+            ".lock.json",
+            "-lock.yaml",
+            ".lock.hcl",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+/// True for a path that holds tests, fixtures or snapshots, by its folders or its file name.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let lower_name = name.to_ascii_lowercase();
+    dir.split('/').any(|s| {
+        s.eq_ignore_ascii_case("test")
+            || s.eq_ignore_ascii_case("tests")
+            || s.eq_ignore_ascii_case("__tests__")
+            || s.eq_ignore_ascii_case("__snapshots__")
+            || s.eq_ignore_ascii_case("fixtures")
+            || s.eq_ignore_ascii_case("testdata")
+    }) || lower_name.starts_with("test_")
+        || lower_name.contains(".test.")
+        || lower_name.contains(".spec.")
+        || lower_name.contains("_test.")
+}

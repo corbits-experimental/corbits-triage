@@ -887,6 +887,97 @@ pub fn git_detect_default_branch(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+/// One version of a file on a first-parent history: the commit, its subject and body, and the
+/// file's blob id after that commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileVersion {
+    pub sha: String,
+    pub subject: String,
+    pub body: String,
+    pub blob: String,
+}
+
+/// Lists the versions of `rel_path` on the first-parent history of `rev`, newest first, at most
+/// `max_count`. The first entry is the version `rev` holds.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `rev` or `rel_path` fails validation or git fails.
+pub fn git_file_versions(
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+    max_count: usize,
+) -> Result<Vec<FileVersion>, GitError> {
+    validate_git_ref(rev)?;
+    validate_relative_path(rel_path)?;
+    if max_count == 0 {
+        return Ok(Vec::new());
+    }
+    let max_arg = format!("--max-count={max_count}");
+    let out = run_git_bounded(
+        repo_root,
+        &[
+            "log",
+            "--first-parent",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--format=%x1e%H%x1f%s%x1f%b%x1f",
+            &max_arg,
+            "--end-of-options",
+            rev,
+            "--",
+            rel_path,
+        ],
+        GitRunOptions {
+            lossy_utf8: true,
+            truncate_on_limit: true,
+            ..GitRunOptions::strict(512 * 1024)
+        },
+    )?;
+    Ok(out
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let mut fields = record.splitn(4, '\u{1f}');
+            let sha = fields.next()?.trim().to_owned();
+            let subject = fields.next()?.trim().to_owned();
+            let body = fields.next()?.trim().to_owned();
+            // `:<old mode> <new mode> <old blob> <new blob> <status>\t<path>`
+            let blob = fields
+                .next()?
+                .lines()
+                .find(|l| l.starts_with(':'))?
+                .split_whitespace()
+                .nth(3)?
+                .to_owned();
+            (!sha.is_empty()).then_some(FileVersion {
+                sha,
+                subject,
+                body,
+                blob,
+            })
+        })
+        .collect())
+}
+
+/// Resolves the blob id of `rel_path` at `rev`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] if `rev` or `rel_path` fails validation, or the path is not in `rev`.
+pub fn git_blob_id(repo_root: &Path, rev: &str, rel_path: &str) -> Result<String, GitError> {
+    validate_git_ref(rev)?;
+    validate_relative_path(rel_path)?;
+    let spec = format!("{rev}:{rel_path}");
+    let out = run_git_bounded(
+        repo_root,
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        GitRunOptions::strict(4096),
+    )?;
+    Ok(out.trim().to_owned())
+}
+
 /// Resolves `rev` to its canonical full branch ref (`refs/heads/...` or `refs/remotes/...`)
 /// if and only if `rev` names an actual local or remote-tracking branch.
 ///

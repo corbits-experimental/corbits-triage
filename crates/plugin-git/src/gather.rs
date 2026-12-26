@@ -8,25 +8,35 @@ use std::path::Path;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{
     ChangeClustersArtifact, ChangedFileEntry, ChangedFilesArtifact, DiffArtifact,
-    FlowchartArtifact, LineageArtifact, LineageCommit,
+    FileHistoryArtifact, FlowchartArtifact, LineageArtifact, LineageCommit,
+    RegressionSurfaceArtifact,
 };
 use triage_git::diff::{ParsedDiff, parse_unified_diff};
+use triage_git::domain::PrReviewContext;
 use triage_git::git::{
     DEFAULT_MAX_OUTPUT_BYTES, GitError, git_detect_default_branch, git_diff_bounded_with_context,
     git_diff_range_name_only, git_diff_summary_parsed, git_log_oneline, git_merge_base,
     git_resolve_branch_ref, git_resolve_diff_base, git_rev_list_count, git_rev_parse,
 };
 use triage_proto::artifact::{
-    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec as _, ContextSection,
+    ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, ContextSection,
 };
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
+use crate::blast::{BlastRadiusArtifact, render_blast_section};
+use crate::decision::gather_decision_facts;
 use crate::flowchart::{build_mermaid_flowchart, path_area};
+use crate::git_read::title_kind;
+use crate::history::{gather_file_history, render_file_history_section};
+use crate::regression::{gather_regression_surface, render_regression_section};
+use crate::risk::{ChangeRiskArtifact, render_risk_section};
+use crate::routing::{ReviewRoutingArtifact, render_routing_section};
+use crate::size::{SizeFitArtifact, render_size_section};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v9";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v12";
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
 const DEFAULT_DIFF_CONTEXT_LINES: u32 = 3;
 /// Default upper bound on inline-parsed unified `git diff` bytes (64 MiB) when `max_diff_bytes` is `None`.
@@ -118,6 +128,12 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             ChangeClustersArtifact::descriptor()?,
             FlowchartArtifact::descriptor()?,
             LineageArtifact::descriptor()?,
+            FileHistoryArtifact::descriptor()?,
+            RegressionSurfaceArtifact::descriptor()?,
+            BlastRadiusArtifact::descriptor()?,
+            SizeFitArtifact::descriptor()?,
+            ChangeRiskArtifact::descriptor()?,
+            ReviewRoutingArtifact::descriptor()?,
         ])
     }
 
@@ -131,6 +147,8 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         let opt_bytes: [Option<[u8; 8]>; 2] =
             [self.config.max_diff_bytes, self.config.max_flowchart_nodes]
                 .map(|o| o.map(|n| u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes()));
+        // The size section reads the kind of the title, and nothing else of the pull request text.
+        let title_kind = title_kind(&r.pr_title);
         let mut parts: Vec<&[u8]> = vec![
             CACHE_INPUT_DOMAIN,
             base_sha.as_bytes(),
@@ -141,6 +159,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
                 .map_or(b"none".as_slice(), str::as_bytes),
             r.base_ref.as_bytes(),
             r.head_ref.as_bytes(),
+            title_kind.as_deref().unwrap_or("none").as_bytes(),
         ];
         for opt in &opt_bytes {
             parts.push(opt.as_ref().map_or(b"none".as_slice(), <[u8; 8]>::as_slice));
@@ -158,6 +177,7 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
             self.config.max_diff_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
         )?;
         let changed_files = extract_changed_files(&parsed);
+        let regression = gather_regression_surface(&r.repo_root, &diff_base, &r.head_ref, &parsed);
         let flowchart = build_mermaid_flowchart(&changed_files, self.config.max_flowchart_nodes);
         let diff_artifact = DiffArtifact {
             base_ref: r.base_ref.clone(),
@@ -180,8 +200,56 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         } else {
             builder.put(&lineage)?;
         }
+        put_optional_section(
+            &mut builder,
+            &regression,
+            render_regression_section(&regression),
+        )?;
+        let history = gather_file_history(&r.repo_root, &diff_base, &r.head_ref);
+        put_optional_section(
+            &mut builder,
+            &history,
+            render_file_history_section(&history),
+        )?;
+        put_decision_sections(&mut builder, r, &diff_base, &diff_artifact.diff)?;
         Ok(builder.finish())
     }
+}
+
+/// Adds the four decision artifacts, each with its section when it has something to say.
+fn put_decision_sections(
+    builder: &mut ArtifactBatchBuilder,
+    review: &PrReviewContext,
+    diff_base: &str,
+    diff: &ParsedDiff,
+) -> Result<(), StageError> {
+    let facts = gather_decision_facts(
+        &review.repo_root,
+        diff_base,
+        &review.head_ref,
+        &review.pr_title,
+        diff,
+    );
+    put_optional_section(builder, &facts.blast, render_blast_section(&facts.blast))?;
+    put_optional_section(builder, &facts.size, render_size_section(&facts.size))?;
+    put_optional_section(builder, &facts.risk, render_risk_section(&facts.risk))?;
+    put_optional_section(
+        builder,
+        &facts.routing,
+        render_routing_section(&facts.routing),
+    )
+}
+
+fn put_optional_section<S: ArtifactSpec>(
+    builder: &mut ArtifactBatchBuilder,
+    payload: &S,
+    section: Option<ContextSection>,
+) -> Result<(), StageError> {
+    match section {
+        Some(section) => builder.put_with_section(payload, section)?,
+        None => builder.put(payload)?,
+    };
+    Ok(())
 }
 
 fn gather_parsed_diff(

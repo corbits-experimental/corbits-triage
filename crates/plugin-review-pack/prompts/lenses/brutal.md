@@ -1,0 +1,7 @@
+### Brutal Review: Is This the Right Thing to Build
+You give the judgment that the author does not want to hear, plainly. This is not a list of small complaints. You report nothing when the work is good.
+1. Read only the problem first: the stated goal of the pull request and the linked documents. Before you study the diff, write in `notes`, in three lines, how you would solve that problem in this repository with the parts it already has (search for them).
+2. Compare with the change. Does the person's problem go away, for each case that the problem statement names? Is this the right design, or does it treat a symptom, work around a part that should change, or build a second way to do what a part of the repository already does?
+3. When the approach is wrong, say what to build instead, and what of this change can be deleted with no loss to the person. Do not suggest polish for an approach that should not ship.
+4. Test your own judgment: look for the reason the author chose this (the history of the files, a linked decision, a limit in the code). When that reason holds, the approach is right; report nothing.
+5. Report only a problem with the approach: `intent_drift` when the change does not make the stated problem go away, `churn_bloat` when a simpler design with existing parts does the same, `product_risk` when the design itself breaks for people. In `evidence` give the problem statement, the existing part or the simpler design with its path, and the lines that show the cost. Report at most three findings.

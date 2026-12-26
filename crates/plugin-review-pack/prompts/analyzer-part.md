@@ -1,0 +1,1 @@
+This conversation has part {part} of {parts} of the change: the diff of {files} files in {folders}. Give your work to these files. Other conversations have the other parts. The whole change is in the checkout and in Changed Files.

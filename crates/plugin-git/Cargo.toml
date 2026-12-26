@@ -9,6 +9,7 @@ repository.workspace = true
 description = "L2 git diff, changed files, and flowchart gather plugin for Triage"
 
 [dependencies]
+serde = { workspace = true }
 triage-git = { path = "../triage-git" }
 triage-proto = { path = "../triage-proto" }
 

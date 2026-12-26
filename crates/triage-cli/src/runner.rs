@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,12 +12,13 @@ use std::time::{Duration, Instant};
 use plugin_code_graph::CodeGraphPluginPack;
 use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
-use plugin_git::{GitGatherConfig, GitPluginPack};
+use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
+use plugin_intent_context::IntentContextPluginPack;
 use plugin_isolation_apple_container::AppleContainerIsolation;
 use plugin_isolation_none::DirectShell;
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
-use plugin_review_pack::{AnalyzerSpec, ReasoningStrategy, ReviewPluginPack};
+use plugin_review_pack::{AnalyzerSpec, ReasoningStrategy, ReviewPluginPack, VerifierPlan};
 use triage_git::CodePrDomain;
 use triage_git::domain::{
     PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt, PrReviewContext, PrTrigger,
@@ -44,19 +46,19 @@ use crate::cli::{
 };
 use crate::docs::{format_local_repo_slug, load_docs_dir, read_bounded_utf8_file};
 use crate::report::{RunTelemetry, render_cli_report};
+use crate::trace::TracingLlmClient;
+use plugin_agent_acp::AgentSeats;
 
 pub use crate::cli::{
-    CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
+    CliCommand, FinalCut, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
 };
 
-const DEFAULT_MAX_TURNS: usize = 50;
-const DEFAULT_VERIFIER_MAX_TURNS: usize = 25;
+/// The limit on turns when a person sets only the turn of the wrap-up warning.
+const MAX_TURNS_WITH_WRAP_UP: usize = 50;
 const MAX_CODE_GRAPH_CALLERS: usize = 60;
 const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
 const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
 const MAX_CODE_GRAPH_MATCHES_PER_FILE: usize = 2;
-const MAX_FLOWCHART_NODES: usize = 40;
-const MAX_PROMPT_DOC_BYTES: usize = 128 * 1024;
 
 /// Aggregated LLM call and token usage counters collected across one review run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -196,7 +198,8 @@ impl Isolation for CountingIsolation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// No limit on turns, and so no check-in, until a flag or the environment sets one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TurnBudget {
     max_turns: Option<usize>,
     soft_steer_turn: Option<usize>,
@@ -211,18 +214,6 @@ impl TurnBudget {
         config.soft_steer_turn = self.soft_steer_turn;
         config.wrap_up_turn = self.wrap_up_turn;
         config
-    }
-}
-
-impl Default for TurnBudget {
-    fn default() -> Self {
-        let (soft_steer_turn, wrap_up_turn) = default_turn_milestones(DEFAULT_MAX_TURNS);
-        Self {
-            max_turns: Some(DEFAULT_MAX_TURNS),
-            soft_steer_turn,
-            wrap_up_turn,
-            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
-        }
     }
 }
 
@@ -285,6 +276,19 @@ pub fn run_from_env() -> ExitCode {
         Ok(CliCommand::Help(usage)) => {
             print!("{usage}");
             ExitCode::SUCCESS
+        }
+        Ok(CliCommand::Seat(folder, command)) => {
+            let input = || io::read_to_string(io::stdin()).unwrap_or_default();
+            match plugin_review_pack::seat::run(&folder, &command, input) {
+                Ok(said) => {
+                    println!("{}", said.trim_end());
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("not done: {why}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Ok(CliCommand::Review(config)) => match run_review(&config) {
             Ok(output) => {
@@ -526,6 +530,26 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
         config.reasoning_effort,
         env::var("TRIAGE_REASONING_EFFORT").ok().as_deref(),
     )?;
+    if let Some(folder) = &config.seat_dir {
+        let program = env::current_exe().map_err(|why| CliError::Config(why.to_string()))?;
+        plugin_review_pack::seat::seats_in(folder, &program)
+            .map_err(|why| CliError::Config(format!("--seat-dir: {why}")))?;
+    }
+    if let Some(folder) = &config.base_checkout {
+        plugin_review_pack::context::base_checkout_at(folder);
+    }
+    if let Some(folder) = &config.lenses_from {
+        plugin_review_pack::seat::lenses_from(folder)
+            .map_err(|why| CliError::Config(format!("--lenses-from: {why}")))?;
+    }
+    if let Some(folder) = &config.context_dir {
+        plugin_review_pack::context::write_to(folder)
+            .map_err(|why| CliError::Config(format!("--context-dir: {why}")))?;
+    }
+    if let Some(folder) = &config.prompts_dir {
+        plugin_review_pack::prompts::read_from(folder)
+            .map_err(|why| CliError::Config(format!("--prompts-dir: {why}")))?;
+    }
     let analyzer_specs = resolve_analyzer_specs(
         config,
         env::var("TRIAGE_LENSES").ok().as_deref(),
@@ -541,12 +565,26 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
     }
     let isolation = build_isolation(config, repo_root)?;
+    let mut client: Arc<dyn LlmClient> = Arc::new(client);
+    if !config.agents.is_empty() {
+        let mut seats = AgentSeats::new(client, repo_root.to_path_buf());
+        for agent in &config.agents {
+            let (name, command) = agent.split_once('=').ok_or_else(|| {
+                CliError::Config(format!("--agent '{agent}': expected NAME=COMMAND"))
+            })?;
+            seats = seats
+                .with_agent(name, command)
+                .map_err(|why| CliError::Config(format!("--agent '{agent}': {why}")))?;
+        }
+        client = Arc::new(seats);
+    }
+    if let Some(folder) = &config.trace_dir {
+        client = Arc::new(TracingLlmClient::new(client, folder.clone()));
+    }
 
-    Ok(
-        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
-            .with_turn_budget(turn_budget)
-            .with_analyzer_specs(analyzer_specs),
-    )
+    Ok(RuntimeWiring::new(client, isolation, model, reasoning)
+        .with_turn_budget(turn_budget)
+        .with_analyzer_specs(analyzer_specs))
 }
 
 fn build_isolation(
@@ -596,9 +634,16 @@ fn build_engine(
     )
     .with_agent_config(agent_config)
     .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
+    .with_verifier_plan(VerifierPlan {
+        group_size: config.verifier_group.filter(|&size| size > 0),
+        final_cut: config.verifier_cut == FinalCut::On,
+    })
     .with_reasoning_strategy(runtime.reasoning);
     if let Some(specs) = &runtime.analyzer_specs {
         review_pack = review_pack.with_specs(specs.clone());
+    }
+    if let Some(model) = &config.verifier_model {
+        review_pack = review_pack.with_verifier_model(model);
     }
     if !config.enable_verifier {
         review_pack = review_pack.without_verifier();
@@ -610,22 +655,31 @@ fn build_engine(
     }
 
     let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
-        .with_pack(GitPluginPack::new().with_config(
-            GitGatherConfig::new().with_max_flowchart_nodes(Some(MAX_FLOWCHART_NODES)),
-        ))?
-        .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
+        .with_pack(GitPluginPack::new())?
+        .with_pack(DocsPluginPack::new())?;
+    if config.gather_packs.intent_context {
+        engine = engine.with_pack(IntentContextPluginPack::new())?;
+    }
     if config.gather_packs.dep_delta {
         let probe_host = config.sandbox != SandboxBackend::AppleContainer;
         engine =
             engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }
     if config.gather_packs.code_graph {
+        // The caller list is a search by name, so it also holds lines that only say the word.
+        // In a prompt it needs these bounds: without them it was 265 KB of a 420 KB prompt on
+        // one pull request. In a file (`--context-dir`) it is whole.
+        let graph = CodeGraphPluginPack::new();
         engine = engine.with_pack(
-            CodeGraphPluginPack::new()
-                .with_max_callers(Some(MAX_CODE_GRAPH_CALLERS))
-                .with_max_callers_per_symbol(Some(MAX_CODE_GRAPH_CALLERS_PER_SYMBOL))
-                .with_max_matches_per_file(Some(MAX_CODE_GRAPH_MATCHES_PER_FILE))
-                .with_max_markdown_bytes(Some(MAX_CODE_GRAPH_MARKDOWN_BYTES)),
+            if config.context_dir.is_some() || config.seat_dir.is_some() {
+                graph
+            } else {
+                graph
+                    .with_max_callers(Some(MAX_CODE_GRAPH_CALLERS))
+                    .with_max_callers_per_symbol(Some(MAX_CODE_GRAPH_CALLERS_PER_SYMBOL))
+                    .with_max_matches_per_file(Some(MAX_CODE_GRAPH_MATCHES_PER_FILE))
+                    .with_max_markdown_bytes(Some(MAX_CODE_GRAPH_MARKDOWN_BYTES))
+            },
         )?;
     }
     Ok(engine.with_pack(review_pack)?.with_pack(github_pack)?)
@@ -726,10 +780,14 @@ fn resolve_turn_budget(
     config: &ReviewConfig,
     env: TurnBudgetEnv<'_>,
 ) -> Result<TurnBudget, CliError> {
+    let wrap_up =
+        parse_turn_override(config.wrap_up_turn, env.wrap_up_turn, "TRIAGE_WRAP_UP_TURN")?;
     let max_turns = match parse_turn_override(config.max_turns, env.max_turns, "TRIAGE_MAX_TURNS")?
     {
-        TurnOverride::Unset => Some(DEFAULT_MAX_TURNS),
-        TurnOverride::Disabled => None,
+        TurnOverride::Unset if matches!(wrap_up, TurnOverride::Value(_)) => {
+            Some(MAX_TURNS_WITH_WRAP_UP)
+        }
+        TurnOverride::Unset | TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
     let (default_steer, default_wrap_up) = max_turns.map_or((None, None), default_turn_milestones);
@@ -739,12 +797,11 @@ fn resolve_turn_budget(
             TurnOverride::Disabled => None,
             TurnOverride::Value(turn) => Some(turn),
         };
-    let wrap_up_turn =
-        match parse_turn_override(config.wrap_up_turn, env.wrap_up_turn, "TRIAGE_WRAP_UP_TURN")? {
-            TurnOverride::Unset => default_wrap_up,
-            TurnOverride::Disabled => None,
-            TurnOverride::Value(turn) => Some(turn),
-        };
+    let wrap_up_turn = match wrap_up {
+        TurnOverride::Unset => default_wrap_up,
+        TurnOverride::Disabled => None,
+        TurnOverride::Value(turn) => Some(turn),
+    };
     if max_turns.is_none() && wrap_up_turn.is_some() {
         return Err(CliError::Config(
             "cannot set --wrap-up-turn or TRIAGE_WRAP_UP_TURN when --max-turns is unbounded (0)"
@@ -756,7 +813,8 @@ fn resolve_turn_budget(
         env.verifier_max_turns,
         "TRIAGE_VERIFIER_MAX_TURNS",
     )? {
-        TurnOverride::Unset => max_turns.map(|limit| limit.min(DEFAULT_VERIFIER_MAX_TURNS)),
+        // A cap on the lenses is a cap on the verifier too, unless it has its own.
+        TurnOverride::Unset => max_turns,
         TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
@@ -789,7 +847,7 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn unavailable_sandboxes_never_fall_back_to_direct_execution() -> std::io::Result<()> {
+    fn unavailable_sandboxes_never_fall_back_to_direct_execution() -> io::Result<()> {
         let repo = env::current_dir()?;
         for sandbox in [SandboxBackend::Seatbelt, SandboxBackend::AppleContainer] {
             let config = ReviewConfig {
@@ -851,17 +909,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_turn_budget_defaults_to_25_45_50_and_25_honors_cli_env_zero_and_rejects_garbage() {
-        assert_eq!(DEFAULT_MAX_TURNS, 50);
-        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 25);
+    fn turns_have_no_limit_until_one_is_set_and_a_set_limit_brings_its_check_ins() {
         let cfg = ReviewConfig::default();
         assert_eq!(
             resolve_turn_budget(&cfg, TurnBudgetEnv::default()),
             Ok(TurnBudget {
-                max_turns: Some(50),
-                soft_steer_turn: Some(25),
-                wrap_up_turn: Some(45),
-                verifier_max_turns: Some(25),
+                max_turns: None,
+                soft_steer_turn: None,
+                wrap_up_turn: None,
+                verifier_max_turns: None,
             })
         );
         assert_eq!(
@@ -870,12 +926,7 @@ mod tests {
         );
         assert_eq!(
             resolve_turn_budget(&cfg, turn_env(Some("0"), None, None, None)),
-            Ok(TurnBudget {
-                max_turns: None,
-                soft_steer_turn: None,
-                wrap_up_turn: None,
-                verifier_max_turns: None,
-            })
+            Ok(TurnBudget::default())
         );
         assert_eq!(
             resolve_turn_budget(&cfg, turn_env(Some("100"), None, None, Some("40"))),
@@ -905,7 +956,7 @@ mod tests {
                 verifier_max_turns: Some(30),
             })
         );
-        // Small --max-turns caps unset verifier_max_turns instead of giving the verifier 25 turns.
+        // A --max-turns cap also caps a verifier that has no cap of its own.
         assert_eq!(
             resolve_turn_budget(&cfg, turn_env(Some("5"), None, None, None)),
             Ok(TurnBudget {
@@ -913,6 +964,16 @@ mod tests {
                 soft_steer_turn: None,
                 wrap_up_turn: Some(3),
                 verifier_max_turns: Some(5),
+            })
+        );
+        // A wrap-up turn counts down to a limit, so on its own it brings one.
+        assert_eq!(
+            resolve_turn_budget(&cfg, turn_env(None, None, Some("40"), None)),
+            Ok(TurnBudget {
+                max_turns: Some(50),
+                soft_steer_turn: Some(25),
+                wrap_up_turn: Some(40),
+                verifier_max_turns: Some(50),
             })
         );
         // Reject wrap-up-turn > 0 symmetrically whenever max-turns is unbounded (0),
@@ -939,12 +1000,7 @@ mod tests {
                 &cli_unbounded_wrap_off,
                 turn_env(None, None, Some("45"), None),
             ),
-            Ok(TurnBudget {
-                max_turns: None,
-                soft_steer_turn: None,
-                wrap_up_turn: None,
-                verifier_max_turns: None,
-            })
+            Ok(TurnBudget::default())
         );
         for invalid in [
             turn_env(Some("abc"), None, None, None),
@@ -967,13 +1023,7 @@ mod tests {
             "test-model".to_owned(),
             ReasoningStrategy::Adaptive,
         );
-        assert_eq!(wiring.turn_budget.max_turns, Some(DEFAULT_MAX_TURNS));
-        assert_eq!(wiring.turn_budget.soft_steer_turn, Some(25));
-        assert_eq!(wiring.turn_budget.wrap_up_turn, Some(45));
-        assert_eq!(
-            wiring.turn_budget.verifier_max_turns,
-            Some(DEFAULT_VERIFIER_MAX_TURNS)
-        );
+        assert_eq!(wiring.turn_budget, TurnBudget::default());
         assert_eq!(wiring.reasoning, ReasoningStrategy::Adaptive);
     }
 

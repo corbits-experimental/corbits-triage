@@ -7,28 +7,23 @@ use serde::Deserialize;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{ChangedFilesArtifact, DocsBundleArtifact};
 use triage_git::domain::{PrOutcome, PrSignalKind};
-use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json};
+use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
 use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
 use triage_llm::json::is_empty_sse_stream_error;
 use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
+use triage_proto::isolation::Isolation;
 use triage_proto::stages::{
     AnalyzerFailure, AnchorPlacement, Brief, BriefFinding, BriefStageInput, BriefSynthesizer,
     ReadOnlyContext, VerificationStatus,
 };
 
 use crate::response::OneOrMany;
+use crate::seat;
+use crate::verifier::verifier_notes;
 
-const BRIEF_SCHEMA_HINT: &str = "{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[],\"route_to_person\":null|{\"owner\":\"...\",\"reason\":\"...\"}}";
-const BRIEF_SYSTEM_PROMPT: &str = "\
-You are the Triage Brief Synthesizer.
-Write a concise executive review summary in American English using ASD-STE100: active voice, short plain sentences of at most 25 words, and full words without contractions.
-Write `summary` and `open_questions` strictly in plain reviewer-facing language focused on the code changes and verified signals.
-Prioritize Verified Defects FIRST, then Intent & Drift and Product & Migration Risk, then Open Questions, and Churn & Bloat Flags LAST.
-Set `route_to_person` strictly when the pull request requires an unresolved external human decision or approval (such as legal, compliance, partner notice, or an open stakeholder question with no binding answer in linked docs); set `route_to_person` to `null` for code fixes governed by existing specs or clean reviews.
-Return strict JSON with this schema:
-{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[\"<optional concise reviewer question>\"],\"route_to_person\":null|{\"owner\":\"<team or role>\",\"reason\":\"<why human approval is required>\"}}";
+const BRIEF_SCHEMA_HINT: &str = "{\"summary\":\"<the brief as markdown>\",\"open_questions\":[],\"route_to_person\":null|{\"owner\":\"...\",\"reason\":\"...\"}}";
 const LARGE_PR_CHANGED_FILES_THRESHOLD: usize = 15;
 const MAX_BRIEF_CHANGED_FILES: usize = 40;
 const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
@@ -38,7 +33,8 @@ const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
     PrSignalKind::ChurnBloat,
 ];
 
-/// Single-turn no-tools Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
+/// Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`]: one conversation. It gives the brief as
+/// JSON, or through the commands of a seat when it has a shell and the host gives seats.
 #[derive(Debug, Clone)]
 pub struct LlmBriefSynthesizer {
     client: Arc<dyn LlmClient>,
@@ -46,6 +42,7 @@ pub struct LlmBriefSynthesizer {
     temperature_milli: u16,
     max_output_tokens: Option<u32>,
     reasoning_effort: Option<ReasoningEffort>,
+    shell: Option<(Arc<dyn Isolation>, AgentLoopConfig)>,
 }
 
 struct BriefPromptContext<'a> {
@@ -87,7 +84,78 @@ impl LlmBriefSynthesizer {
             temperature_milli: 0,
             max_output_tokens: None,
             reasoning_effort: None,
+            shell: None,
         }
+    }
+
+    /// Gives the brief a shell, with the settings of its conversation there.
+    #[must_use]
+    pub fn with_shell(mut self, isolation: Arc<dyn Isolation>, config: AgentLoopConfig) -> Self {
+        self.shell = Some((isolation, config));
+        self
+    }
+
+    /// Asks one conversation for the brief as JSON; a bad answer gets one repair turn.
+    fn ask_for_json(&self, findings: String) -> Result<DecodedBrief, StageError> {
+        let messages = vec![
+            ChatMessage::system(format!(
+                "{}\n{}",
+                prompt!("brief/system.md"),
+                prompt!("brief/output.md")
+            )),
+            ChatMessage::user(findings),
+        ];
+        let raw_content = match self.client.complete(&ChatRequest {
+            model: self.model.clone(),
+            messages: messages.clone(),
+            temperature_milli: self.temperature_milli,
+            max_output_tokens: self.max_output_tokens,
+            json_mode: true,
+            enable_shell_tool: false,
+            reasoning_effort: self.reasoning_effort,
+        }) {
+            Ok(resp) => resp.content,
+            Err(err) if is_empty_sse_stream_error(&err) => String::new(),
+            Err(err) => {
+                return Err(StageError::execution(
+                    "brief",
+                    format!("brief LLM failed: {err}"),
+                ));
+            }
+        };
+
+        let mut repair_cfg = AgentLoopConfig::new(self.model.clone());
+        repair_cfg.temperature_milli = self.temperature_milli;
+        repair_cfg.max_output_tokens = self.max_output_tokens;
+        repair_cfg.reasoning_effort = self.reasoning_effort;
+
+        decode_or_repair_json(
+            self.client.as_ref(),
+            &messages,
+            &raw_content,
+            &repair_cfg,
+            BRIEF_SCHEMA_HINT,
+            decode_brief_response,
+        )
+        .map(|(decoded, _)| decoded)
+        .map_err(|err| StageError::execution("brief", format!("brief JSON failed: {err}")))
+    }
+
+    /// Writes the brief at a seat: the brief, each open question and the route come through
+    /// the seat's command. `None` when there is no seat or no brief was written; the caller
+    /// then asks for JSON.
+    fn write_at_seat(&self, findings: &str) -> Option<DecodedBrief> {
+        let (isolation, config) = self.shell.as_ref()?;
+        let seat = seat::open_brief()?;
+        // A conversation that stops early keeps the brief that it wrote.
+        let _ = run_shell_agent_loop(
+            self.client.as_ref(),
+            isolation.as_ref(),
+            prompt!("brief/system.md"),
+            &format!("{findings}\n{}", seat.words()),
+            config,
+        );
+        decode_brief_response(&seat.read()?).ok()
     }
 
     #[must_use]
@@ -167,43 +235,11 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             blocking: verdict_flags.blocking,
             outcome: &default_outcome,
         };
-        let messages = vec![
-            ChatMessage::system(BRIEF_SYSTEM_PROMPT),
-            ChatMessage::user(build_brief_prompt(&prompt_ctx)),
-        ];
-        let raw_content = match self.client.complete(&ChatRequest {
-            model: self.model.clone(),
-            messages: messages.clone(),
-            temperature_milli: self.temperature_milli,
-            max_output_tokens: self.max_output_tokens,
-            json_mode: true,
-            enable_shell_tool: false,
-            reasoning_effort: self.reasoning_effort,
-        }) {
-            Ok(resp) => resp.content,
-            Err(err) if is_empty_sse_stream_error(&err) => String::new(),
-            Err(err) => {
-                return Err(StageError::execution(
-                    "brief",
-                    format!("brief LLM failed: {err}"),
-                ));
-            }
+        let findings = build_brief_prompt(&prompt_ctx);
+        let decoded = match self.write_at_seat(&findings) {
+            Some(decoded) => decoded,
+            None => self.ask_for_json(findings)?,
         };
-
-        let mut repair_cfg = AgentLoopConfig::new(self.model.clone());
-        repair_cfg.temperature_milli = self.temperature_milli;
-        repair_cfg.max_output_tokens = self.max_output_tokens;
-        repair_cfg.reasoning_effort = self.reasoning_effort;
-
-        let (decoded, _) = decode_or_repair_json(
-            self.client.as_ref(),
-            &messages,
-            &raw_content,
-            &repair_cfg,
-            BRIEF_SCHEMA_HINT,
-            decode_brief_response,
-        )
-        .map_err(|err| StageError::execution("brief", format!("brief JSON failed: {err}")))?;
 
         let outcome = match decoded.route_to_person {
             Some((owner, reason)) => PrOutcome::RouteToPerson { owner, reason },
@@ -339,6 +375,12 @@ fn append_visible_findings_section(out: &mut String, findings: &[BriefFinding<Co
                 bf.finding.title,
                 bf.finding.summary
             );
+            for note in verifier_notes(&bf.finding.ext.evidence)
+                .into_iter()
+                .flat_map(str::lines)
+            {
+                let _ = writeln!(out, "  {note}");
+            }
         }
     }
 }

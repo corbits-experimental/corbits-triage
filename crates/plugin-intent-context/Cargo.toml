@@ -1,0 +1,17 @@
+[package]
+name = "plugin-intent-context"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "L2 gather plugin that reports which tickets a change names and which of them the review was given"
+
+[dependencies]
+serde = { workspace = true }
+triage-git = { path = "../triage-git", default-features = false }
+triage-proto = { path = "../triage-proto" }
+
+[lints]
+workspace = true
