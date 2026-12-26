@@ -1,22 +1,29 @@
 //! Git PR Gather-artifact-to-markdown section renderers feeding [`triage_llm::prefix`].
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use triage_git::artifacts::{ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact};
-use triage_git::diff::{DiffFile, DiffHunk, DiffLineKind, FileStatus};
+use triage_git::artifacts::{
+    ChangedFileEntry, ChangedFilesArtifact, DiffArtifact, DocsBundleArtifact, PR_DESCRIPTION_SOURCE,
+};
+use triage_git::diff::{DiffFile, DiffHunk, DiffLineKind, FileStatus, ParsedDiff, is_lockfile};
 use triage_llm::prefix::{build_shared_prefix, extend_prefix};
 use triage_proto::artifact::{ArtifactReader, Audience};
 use triage_proto::hooks::StageError;
+
+use crate::context;
+use crate::prompts::fill;
 
 /// Maximum byte size of the inlined unified diff before lower-priority files
 /// are deferred to on-demand `git diff` inspection.
 pub const MAX_INLINED_DIFF_BYTES: usize = 256 * 1024;
 const MAX_OMITTED_SUMMARY_FILES: usize = 200;
 const MAX_OVERFLOW_FILE_BYTES: usize = 40 * 1024;
-const MAX_RENDERED_CHANGED_FILES: usize = 120;
+/// The most changed files that the list shows flat, in the order of the diff.
+const MAX_FLAT_CHANGED_FILES: usize = 120;
 const MIN_OVERFLOW_FILE_BYTES: usize = 12 * 1024;
 
 struct RankedDiffFile<'a> {
@@ -42,7 +49,10 @@ pub fn build_lean_system_prompt(
         .into_iter()
         .map(|s| (s.heading, s.body))
         .collect();
-    let lean_sections = render_lean_sections(diff, &changed_files.payload, &extra_lean);
+    let lean_sections = context::place(
+        render_lean_sections(diff, &changed_files.payload, &extra_lean),
+        "Context Files",
+    );
     Ok(build_shared_prefix(system_base, &lean_sections))
 }
 
@@ -69,6 +79,10 @@ pub fn build_full_system_prompt(
     if full_sections.is_empty() {
         return Ok(lean_prefix);
     }
+    let full_sections = context::place(
+        full_sections,
+        "Context Files: Tickets, Decisions and History",
+    );
     Ok(extend_prefix(&lean_prefix, &full_sections))
 }
 
@@ -105,10 +119,11 @@ pub fn render_lean_sections(
 
     let resource_map = format!(
         "- Repository checkout: git repository at `{}` compared against `{}` (inspect full files, callers, `git log`, `git show`, `rg`/`grep`, and read-only runtime checks via `shell`).\n\
-         - Changed files: {}\n\
+         {}- Changed files: {}\n\
          - Deterministic sections below: {}\n",
         diff.head_ref,
         diff.base_ref,
+        context::base_checkout_line(),
         changed_files.files.len(),
         map_headings.join(", ")
     );
@@ -118,26 +133,40 @@ pub fn render_lean_sections(
     sections
 }
 
-/// Renders `Audience::Full` linked context documents into `(heading, body)` sections
-/// suitable for [`triage_llm::prefix::extend_prefix`].
+/// Renders `Audience::Full` documents into `(heading, body)` sections suitable for
+/// [`triage_llm::prefix::extend_prefix`].
+///
+/// The pull request text has its own section. It says what the author did; a ticket or a
+/// decision says what was asked. Under one heading a lens took the author's words as a decision,
+/// and let them clear work that a ticket rules out.
 #[must_use]
 pub fn render_full_sections(docs_bundle: &DocsBundleArtifact) -> Vec<(String, String)> {
-    if docs_bundle.docs.is_empty() {
-        return Vec::new();
-    }
-    let mut body = String::new();
-    for (idx, doc) in docs_bundle.docs.iter().enumerate() {
-        if idx > 0 {
-            body.push('\n');
+    let (authors, linked): (Vec<_>, Vec<_>) = docs_bundle
+        .docs
+        .iter()
+        .partition(|doc| doc.source == PR_DESCRIPTION_SOURCE);
+    [
+        ("Pull Request Text (the author's claim)", authors),
+        ("Linked Context Documents", linked),
+    ]
+    .into_iter()
+    .filter(|(_, docs)| !docs.is_empty())
+    .map(|(heading, docs)| {
+        let mut body = String::new();
+        for (idx, doc) in docs.iter().enumerate() {
+            if idx > 0 {
+                body.push('\n');
+            }
+            let content = doc.content.trim_end_matches('\n');
+            let _ = writeln!(
+                body,
+                "### {}: {} (source: {})\n{content}",
+                doc.id, doc.title, doc.source
+            );
         }
-        let content = doc.content.trim_end_matches('\n');
-        let _ = writeln!(
-            body,
-            "### {}: {} (source: {})\n{content}",
-            doc.id, doc.title, doc.source
-        );
-    }
-    vec![("Linked Context Documents".to_owned(), body)]
+        (heading.to_owned(), body)
+    })
+    .collect()
 }
 
 fn render_changed_files_body(changed_files: &ChangedFilesArtifact, diff: &DiffArtifact) -> String {
@@ -153,57 +182,161 @@ fn render_changed_files_body(changed_files: &ChangedFilesArtifact, diff: &DiffAr
             by_path.entry(o).or_insert(file);
         }
     }
-    let mut out = String::new();
-    for entry in changed_files.files.iter().take(MAX_RENDERED_CHANGED_FILES) {
-        let diff_file = by_path.get(entry.path.as_str()).copied();
-        let display_path: Cow<'_, str> = if entry.status == FileStatus::Renamed
-            && let Some(file) = diff_file
-            && let (Some(old), Some(new)) = (file.old_path.as_deref(), file.new_path.as_deref())
-            && old != new
-        {
-            Cow::Owned(format!("{old} -> {new}"))
-        } else {
-            Cow::Borrowed(entry.path.as_str())
-        };
-        let _ = write!(
-            out,
-            "- [{}] {} (+{}/-{})",
-            file_status_label(entry.status),
-            display_path,
-            entry.additions,
-            entry.deletions
-        );
-        if let Some(file) = diff_file {
-            let ranges: Vec<String> = file
-                .hunks
-                .iter()
-                .filter_map(|h| {
-                    let (s, e) = h.new_line_range()?;
-                    Some(if s == e {
-                        format!("L{s}")
-                    } else {
-                        format!("L{s}-{e}")
-                    })
-                })
-                .collect();
-            if !ranges.is_empty() {
-                let _ = write!(out, " [hunks: {}]", ranges.join(", "));
-            }
+    // A list that a reader takes in at once keeps the order of the diff.
+    if changed_files.files.len() <= MAX_FLAT_CHANGED_FILES {
+        let mut out = String::new();
+        for entry in &changed_files.files {
+            write_changed_file(&mut out, entry, by_path.get(entry.path.as_str()).copied());
         }
-        out.push('\n');
+        return out;
     }
-    let extra = changed_files
-        .files
-        .len()
-        .saturating_sub(MAX_RENDERED_CHANGED_FILES);
-    if extra > 0 {
-        let range = shell_quote(&format!("{}...{}", diff.base_ref, diff.head_ref));
+    // A longer list is a map: each area with its size, the area and the file with the most
+    // changed lines first, so the weight of the change shows before its small edits.
+    let weight = |e: &ChangedFileEntry| e.additions.saturating_add(e.deletions);
+    let mut areas: Vec<(&str, Vec<&ChangedFileEntry>)> = Vec::new();
+    for entry in &changed_files.files {
+        let area = area_of(&entry.path);
+        match areas.iter_mut().find(|(name, _)| *name == area) {
+            Some((_, files)) => files.push(entry),
+            None => areas.push((area, vec![entry])),
+        }
+    }
+    let total = |files: &[&ChangedFileEntry]| -> u32 {
+        files.iter().fold(0, |sum, e| sum.saturating_add(weight(e)))
+    };
+    areas.sort_by_key(|(_, files)| Reverse(total(files)));
+    let mut out = format!(
+        "{} files in {} areas. The area and the file with the most changed lines come first.\n",
+        changed_files.files.len(),
+        areas.len()
+    );
+    for (area, mut files) in areas {
+        files.sort_by_key(|e| Reverse(weight(e)));
+        let added = files
+            .iter()
+            .fold(0_u32, |sum, e| sum.saturating_add(e.additions));
+        let deleted = files
+            .iter()
+            .fold(0_u32, |sum, e| sum.saturating_add(e.deletions));
         let _ = writeln!(
             out,
-            "- ... and {extra} more changed file(s); run git diff --stat {range}"
+            "### {area} ({} files, +{added}/-{deleted})",
+            files.len()
         );
+        for entry in files {
+            write_changed_file(&mut out, entry, by_path.get(entry.path.as_str()).copied());
+        }
     }
     out
+}
+
+/// The first two folders of a path, or its first folder, or `.` for a file at the top.
+fn area_of(path: &str) -> &str {
+    let mut ends = path.match_indices('/').map(|(at, _)| at);
+    match (ends.next(), ends.next()) {
+        (_, Some(second)) => path.get(..second).unwrap_or(path),
+        (Some(first), None) => path.get(..first).unwrap_or(path),
+        (None, _) => ".",
+    }
+}
+
+/// One line of the changed files list: status, path, size, and the changed line ranges.
+fn write_changed_file(out: &mut String, entry: &ChangedFileEntry, diff_file: Option<&DiffFile>) {
+    let display_path: Cow<'_, str> = if entry.status == FileStatus::Renamed
+        && let Some(file) = diff_file
+        && let (Some(old), Some(new)) = (file.old_path.as_deref(), file.new_path.as_deref())
+        && old != new
+    {
+        Cow::Owned(format!("{old} -> {new}"))
+    } else {
+        Cow::Borrowed(entry.path.as_str())
+    };
+    let _ = write!(
+        out,
+        "- [{}] {} (+{}/-{})",
+        file_status_label(entry.status),
+        display_path,
+        entry.additions,
+        entry.deletions
+    );
+    if let Some(file) = diff_file {
+        let ranges: Vec<String> = file
+            .hunks
+            .iter()
+            .filter_map(|h| {
+                let (s, e) = h.new_line_range()?;
+                Some(if s == e {
+                    format!("L{s}")
+                } else {
+                    format!("L{s}-{e}")
+                })
+            })
+            .collect();
+        if !ranges.is_empty() {
+            let _ = write!(out, " [hunks: {}]", ranges.join(", "));
+        }
+    }
+    out.push('\n');
+}
+
+/// The diff as a lens gets it: whole, or for a lens that reads in parts (see
+/// [`crate::specs::AnalyzerSpec::in_parts`]) in parts that each fit whole in a prompt. A part
+/// holds files that follow each other in the diff, so files of one folder stay together.
+/// Generated files are in no part; the checkout holds them.
+pub(crate) fn parts_of(diff: &DiffArtifact, in_parts: bool) -> Vec<DiffArtifact> {
+    let size = |file: &DiffFile| estimated_diff_file_bytes(file).saturating_add(1);
+    let whole: usize = diff.diff.files.iter().map(size).sum();
+    if !in_parts || whole <= MAX_INLINED_DIFF_BYTES {
+        return vec![diff.clone()];
+    }
+    let mut parts: Vec<Vec<DiffFile>> = Vec::new();
+    let mut room = 0_usize;
+    for file in diff.diff.files.iter().filter(|f| diff_file_tier(f) < 3) {
+        let bytes = size(file);
+        match parts.last_mut() {
+            Some(part) if bytes <= room => {
+                part.push(file.clone());
+                room = room.saturating_sub(bytes);
+            }
+            _ => {
+                parts.push(vec![file.clone()]);
+                room = MAX_INLINED_DIFF_BYTES.saturating_sub(bytes);
+            }
+        }
+    }
+    parts
+        .into_iter()
+        .map(|files| DiffArtifact {
+            base_ref: diff.base_ref.clone(),
+            head_ref: diff.head_ref.clone(),
+            diff: ParsedDiff { files },
+        })
+        .collect()
+}
+
+/// The folders that hold the files of a diff.
+pub(crate) fn folders_of(diff: &DiffArtifact) -> String {
+    let mut folders: Vec<String> = Vec::new();
+    for path in diff.diff.files.iter().filter_map(DiffFile::display_path) {
+        let folder = format!("`{}`", area_of(path));
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders.join(", ")
+}
+
+/// The words that tell a lens which part of the change its conversation has.
+pub(crate) fn part_words(part: usize, parts: usize, diff: &DiffArtifact) -> String {
+    fill(
+        prompt!("analyzer-part.md"),
+        &[
+            ("part", &part.to_string()),
+            ("parts", &parts.to_string()),
+            ("files", &diff.diff.files.len().to_string()),
+            ("folders", &folders_of(diff)),
+        ],
+    )
 }
 
 fn render_diff_body(diff: &DiffArtifact) -> String {
@@ -557,8 +690,7 @@ fn diff_file_tier(file: &DiffFile) -> u8 {
             || s.eq_ignore_ascii_case(".next")
     }) || matches!(
         ext_str,
-        "lock"
-            | "svg"
+        "svg"
             | "png"
             | "jpg"
             | "jpeg"
@@ -579,10 +711,8 @@ fn diff_file_tier(file: &DiffFile) -> u8 {
             | "gz"
             | "wasm"
             | "csv"
-    ) || matches!(
-        lower_name.as_str(),
-        "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "go.sum"
-    ) || lower_name.contains(".min.")
+    ) || is_lockfile(path)
+        || lower_name.contains(".min.")
         || lower_name.ends_with(".pb.go")
         || lower_name.ends_with(".gen.go")
         || lower_name.ends_with(".generated.ts");
@@ -746,10 +876,10 @@ diff --git a/src/removed.py b/src/removed.py
         assert!(full.starts_with(&lean_a));
         assert_eq!(full.as_bytes().get(..lean_a.len()), Some(lean_a.as_bytes()));
         assert!(full.contains(
-            "## Linked Context Documents\n### pr-description: Update timeout (source: pull-request)\n# Update timeout\n"
+            "## Pull Request Text (the author's claim)\n### pr-description: Update timeout (source: pull-request)\n# Update timeout\n"
         ));
         assert!(full.contains(
-            "### ADR-014: Service timeouts (source: linear)\nTimeouts must remain bounded."
+            "## Linked Context Documents\n### ADR-014: Service timeouts (source: linear)\nTimeouts must remain bounded."
         ));
 
         let empty_full = extend_prefix(
@@ -968,6 +1098,9 @@ diff --git a/src/app.rs b/src/app.rs
         assert_eq!(tier("Cargo.lock", FileStatus::Modified), 3);
         assert_eq!(tier("package-lock.json", FileStatus::Modified), 3);
         assert_eq!(tier("bun.lock", FileStatus::Modified), 3);
+        assert_eq!(tier("web/pnpm-lock.yaml", FileStatus::Modified), 3);
+        assert_eq!(tier("go.sum", FileStatus::Modified), 3);
+        assert_ne!(tier("wp/block.json", FileStatus::Modified), 3);
         assert_eq!(tier("dist/bundle.js", FileStatus::Added), 3);
         assert_eq!(tier("target/debug/app.rs", FileStatus::Added), 3);
         assert_eq!(tier(".next/server/app.js", FileStatus::Added), 3);
@@ -1055,10 +1188,10 @@ diff --git a/src/service.rs b/src/service.rs
         };
 
         let files_body = render_changed_files_body(&changed, &diff);
-        assert_eq!(files_body.lines().count(), MAX_RENDERED_CHANGED_FILES + 1);
-        assert!(files_body.contains("- [renamed] src/old_name.rs -> src/new_name.rs (+5/-2)"));
-        assert!(files_body.ends_with(
-            "- ... and 5 more changed file(s); run git diff --stat 'origin/main...feat/huge'\n"
+        // Every file is in the map, and the file with the most changed lines leads its area.
+        assert_eq!(files_body.lines().count(), 125 + 2);
+        assert!(files_body.contains(
+            "### src (125 files, +129/-2)\n- [renamed] src/old_name.rs -> src/new_name.rs (+5/-2)"
         ));
 
         let diff_body = render_diff_body(&diff);

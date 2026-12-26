@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
-use triage_git::domain::{CodeAnchor, PrSignalKind};
+use triage_git::domain::{CodeAnchor, PrSeverity, PrSignalKind};
 #[cfg(feature = "native")]
 use triage_git::extract_line_window;
 #[cfg(feature = "native")]
@@ -24,14 +24,18 @@ use triage_proto::builtin::verifier::{
     FindingVerdict, VerifierBackend, VerifierDecision, VerifierError,
 };
 use triage_proto::domain::Finding;
+use triage_proto::hooks::{HookError, HookMeta, PostHook};
 use triage_proto::isolation::Isolation;
 use triage_proto::keys::Fingerprint;
-use triage_proto::stages::ReadOnlyContext;
+use triage_proto::stages::{AnalyzeStageOutput, ReadOnlyContext, VerificationStatus};
 
-use crate::SYSTEM_BASE_PROMPT;
+use crate::prompts::fill;
 #[cfg(feature = "native")]
 use crate::response::normalize_anchor_path;
+use crate::response::severity_named;
+use crate::seat::{self, Ask};
 use crate::sections::build_full_system_prompt;
+use crate::{at_the_same_time, system_base_prompt};
 
 #[cfg(not(feature = "native"))]
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -39,7 +43,48 @@ const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
 pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
 
-const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
+/// The JSON object of one verdict.
+macro_rules! verdict_shape {
+    () => {
+        "{\"id\":1,\"decision\":\"pass\"|\"filter\"|\"elevate\",\"severity\":\"critical\"|\"high\"|\"medium\"|\"low\"|\"info\",\"why\":\"<pass: what you checked, and what a person loses. filter: why no person needs to see it. elevate: the decision that the person must make>\",\"to\":\"<elevate only: who must decide>\"}"
+    };
+}
+const VERIFIER_OUTPUT_SCHEMA: &str = concat!("{\"verdicts\":[", verdict_shape!(), "]}");
+const CUT_OUTPUT_SCHEMA: &str =
+    "{\"cuts\":[{\"id\":1,\"cut\":\"send\"|\"note\",\"why\":\"<one short sentence>\"}]}";
+const MERGE_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
+
+/// How the verifier goes through its candidates.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifierPlan {
+    /// Check the candidates in groups of about this size, each group in its own conversation,
+    /// all at the same time. The candidates of one file stay in one group. `None`, or a set no
+    /// larger than this, goes to one conversation.
+    pub group_size: Option<usize>,
+    /// After the checks, one conversation sees every kept finding of the change together and
+    /// says which ones a maintainer must see before the merge. Each other finding stays in the
+    /// review as a note, with the severity `info`.
+    pub final_cut: bool,
+}
+
+/// What the verifier adds to a finding that it keeps: the risk it graded, and its checks.
+#[derive(Debug, Clone, Default)]
+struct Grade {
+    risk: Option<PrSeverity>,
+    notes: String,
+}
+
+/// The line that starts the verifier's part of a finding's evidence.
+const VERIFIER_NOTES: &str = "\nVerifier:\n";
+
+/// The verifier's part of a finding's evidence: what it checked, and who must decide when it
+/// elevated the finding.
+pub(crate) fn verifier_notes(evidence: &str) -> Option<&str> {
+    let at = evidence.rfind(VERIFIER_NOTES)?;
+    evidence.get(at.saturating_add(VERIFIER_NOTES.len())..)
+}
+
+type Grades = Arc<Mutex<BTreeMap<Fingerprint, Grade>>>;
 
 /// LLM-backed [`VerifierBackend`] paired with L0's [`triage_proto::builtin::verifier::SkepticVerifierPostHook`].
 #[derive(Debug, Clone)]
@@ -50,6 +95,8 @@ pub struct LlmSkepticVerifierBackend {
     system_base: String,
     excerpt_radius: u32,
     max_file_bytes: usize,
+    plan: VerifierPlan,
+    grades: Grades,
 }
 
 #[cfg_attr(
@@ -81,8 +128,92 @@ enum CandidateIdField {
 struct RawVerdict {
     id: Option<CandidateIdField>,
     fingerprint: Option<String>,
+    /// `pass`, `filter` or `elevate`; `keep` and `dismiss` say the same as `pass` and `filter`.
     decision: String,
+    severity: Option<String>,
+    why: Option<String>,
+    /// Only with `elevate`: who must decide.
+    to: Option<String>,
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawCuts {
+    cuts: Vec<RawCut>,
+}
+
+#[derive(Deserialize)]
+struct RawCut {
+    id: Option<CandidateIdField>,
+    // A seat records the cut as the decision of its command.
+    #[serde(alias = "decision")]
+    cut: String,
+    why: Option<String>,
+}
+
+impl RawVerdict {
+    fn grade(&self) -> Grade {
+        let mut notes = String::new();
+        for (label, value) in [("Checked", &self.why), ("Goes to", &self.to)] {
+            if let Some(text) = value.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                let _ = writeln!(notes, "- {label}: {text}");
+            }
+        }
+        Grade {
+            risk: self.severity.as_deref().and_then(severity_named),
+            notes,
+        }
+    }
+}
+
+/// Puts the verifier's risk grade and its checks on each finding that it kept.
+///
+/// Register it after the verifier hook. A kept finding gets the severity that the verifier
+/// gave it, what the verifier checked, and the person who must decide when it was elevated.
+#[derive(Debug, Clone)]
+pub struct VerifierGradeHook {
+    grades: Grades,
+}
+
+impl HookMeta for VerifierGradeHook {
+    fn name(&self) -> &'static str {
+        "triage.review/verifier-grade"
+    }
+}
+
+impl PostHook<(), AnalyzeStageOutput<CodePrDomain>, ReadOnlyContext<CodePrDomain>>
+    for VerifierGradeHook
+{
+    fn after(
+        &self,
+        _input: &(),
+        mut output: AnalyzeStageOutput<CodePrDomain>,
+        _ctx: &ReadOnlyContext<CodePrDomain>,
+    ) -> Result<AnalyzeStageOutput<CodePrDomain>, HookError> {
+        // After a pass that failed, the engine keeps every finding as the lenses wrote it.
+        if !matches!(output.verification, VerificationStatus::Verified { .. }) {
+            return Ok(output);
+        }
+        let Ok(grades) = self.grades.lock() else {
+            return Ok(output);
+        };
+        for finding in &mut output.findings {
+            let Some(grade) = grades.get(&finding.fingerprint) else {
+                continue;
+            };
+            if let Some(risk) = grade.risk {
+                finding.ext.severity = risk;
+            }
+            if !grade.notes.is_empty() {
+                finding.ext.evidence = format!(
+                    "{}{VERIFIER_NOTES}{}",
+                    finding.ext.evidence.trim_end(),
+                    grade.notes.trim_end()
+                );
+            }
+        }
+        Ok(output)
+    }
 }
 
 impl LlmSkepticVerifierBackend {
@@ -99,9 +230,170 @@ impl LlmSkepticVerifierBackend {
             client,
             isolation: None,
             agent_config,
-            system_base: SYSTEM_BASE_PROMPT.to_owned(),
+            system_base: system_base_prompt().to_owned(),
             excerpt_radius: VERIFIER_EXCERPT_RADIUS,
             max_file_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            plan: VerifierPlan::default(),
+            grades: Grades::default(),
+        }
+    }
+
+    /// How this verifier goes through its candidates.
+    #[must_use]
+    pub const fn with_plan(mut self, plan: VerifierPlan) -> Self {
+        self.plan = plan;
+        self
+    }
+
+    /// The hook that puts this verifier's grades on the findings it kept.
+    #[must_use]
+    pub fn grade_hook(&self) -> VerifierGradeHook {
+        VerifierGradeHook {
+            grades: Arc::clone(&self.grades),
+        }
+    }
+
+    fn note_grades(&self, raw: &str, candidates: &[(usize, &Finding<CodePrDomain>)]) {
+        let Ok(wire) = serde_json::from_str::<RawVerdicts>(raw) else {
+            return;
+        };
+        let Ok(mut grades) = self.grades.lock() else {
+            return;
+        };
+        for item in wire.verdicts {
+            let grade = item.grade();
+            if grade.risk.is_none() && grade.notes.is_empty() {
+                continue;
+            }
+            if let Ok(fingerprint) =
+                resolve_fingerprint(item.id, item.fingerprint.as_deref(), candidates)
+            {
+                grades.insert(fingerprint, grade);
+            }
+        }
+    }
+
+    /// Asks about `items` at a seat: the verifier reads them and records each decision through
+    /// the seat's command. Gives the decisions as the usual JSON answer. `None` when the host
+    /// gives no seats or the verifier has no shell; the caller then asks for JSON.
+    fn at_seat(
+        &self,
+        ask: Ask,
+        system_prompt: &str,
+        task: &str,
+        items: &[(usize, &str, String)],
+    ) -> Option<Result<String, VerifierError>> {
+        let isolation = self.isolation.as_ref()?;
+        let seat = seat::open_check(ask, items)?;
+        let prompt = format!("{}\n{}", task.trim_end(), seat.words());
+        let run = run_shell_agent_loop(
+            self.client.as_ref(),
+            isolation.as_ref(),
+            system_prompt,
+            &prompt,
+            &self.agent_config,
+        );
+        // A conversation that stops early keeps the decisions that it recorded.
+        if let Err(err) = run
+            && seat.recorded() == 0
+        {
+            return Some(Err(VerifierError::new(format!(
+                "verifier agent loop failed: {err}"
+            ))));
+        }
+        Some(Ok(seat.read()))
+    }
+
+    /// Checks `group` at a seat: the verifier reads one candidate, checks it and records that
+    /// verdict, then takes the next.
+    fn check_at_seat(
+        &self,
+        system_prompt: &str,
+        source: &ExcerptSource<'_>,
+        group: &CandidateList<'_>,
+    ) -> Option<Result<Vec<FindingVerdict>, VerifierError>> {
+        let texts: Vec<(usize, &str, String)> = group
+            .iter()
+            .map(|&(id, finding)| {
+                let text = render_verifier_evidence_pack(source, &[(id, finding)]);
+                (id, finding.title.as_str(), text)
+            })
+            .collect();
+        let task = build_pass_a_instructions(true, true);
+        let raw = self.at_seat(Ask::Check, system_prompt, &task, &texts)?;
+        Some(raw.and_then(|raw| {
+            decode_and_validate_verdicts(&raw, group)
+                .inspect(|_| self.note_grades(&raw, group))
+                .map_err(VerifierError::new)
+        }))
+    }
+
+    /// Asks one conversation for the copies among the findings that separate groups kept.
+    ///
+    /// Groups hold the candidates of one file, so copies of one problem that the lenses anchored
+    /// in different files do not meet there. A merge that fails keeps every finding.
+    fn merge_copies(&self, candidates: &CandidateList<'_>, verdicts: &mut [FindingVerdict]) {
+        let kept = kept_of(candidates.iter().map(|(_, finding)| *finding), verdicts);
+        if kept.len() < 2 {
+            return;
+        }
+        let texts: Vec<(usize, &str, String)> = kept
+            .iter()
+            .map(|&(id, finding)| {
+                let text = format!(
+                    "## Candidate #{id}\n- title: {}\n- kind: {}\n- anchor: {}\n- summary: {}\n",
+                    finding.title,
+                    finding.ext.kind.as_str(),
+                    anchor_of(finding),
+                    finding.summary
+                );
+                (id, finding.title.as_str(), text)
+            })
+            .collect();
+        let task = prompt!("verifier/merge.md");
+        let merged = self
+            .at_seat(Ask::Merge, &self.system_base, task, &texts)
+            .map_or_else(
+                || {
+                    let list = listed(&texts);
+                    let output = fill(
+                        prompt!("verifier/merge-output.md"),
+                        &[("schema", MERGE_OUTPUT_SCHEMA), ("candidates", &list)],
+                    );
+                    self.run_pass(&self.system_base, &format!("{task}\n{output}"), &kept)
+                },
+                |raw| decode_and_validate_verdicts(&raw?, &kept).map_err(VerifierError::new),
+            );
+        let Ok(merged) = merged else {
+            return;
+        };
+        let copies: BTreeMap<Fingerprint, VerifierDecision> = merged
+            .into_iter()
+            .filter(|verdict| match &verdict.decision {
+                VerifierDecision::Dismiss { reason } => reason.starts_with("Duplicate"),
+                VerifierDecision::Keep => false,
+            })
+            .map(|verdict| (verdict.fingerprint, verdict.decision))
+            .collect();
+        // Copies are one problem: the copy that stays takes the highest severity that was passed.
+        if let Ok(mut grades) = self.grades.lock() {
+            for (_, copy) in &kept {
+                let stays = copies
+                    .get(&copy.fingerprint)
+                    .and_then(original_of)
+                    .and_then(|id| kept.iter().find(|(kept_id, _)| *kept_id == id));
+                if let Some((_, stays)) = stays {
+                    let severity = graded(&grades, copy);
+                    if severity > graded(&grades, stays) {
+                        grades.entry(stays.fingerprint.clone()).or_default().risk = Some(severity);
+                    }
+                }
+            }
+        }
+        for verdict in verdicts {
+            if let Some(copy) = copies.get(&verdict.fingerprint) {
+                verdict.decision = copy.clone();
+            }
         }
     }
 
@@ -124,11 +416,11 @@ impl LlmSkepticVerifierBackend {
     }
 }
 
-const fn verifier_shell_guidance(with_shell: bool) -> &'static str {
+fn verifier_shell_guidance(with_shell: bool) -> String {
     if with_shell {
-        "When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c`, `node -e`, `bun -e`, `pytest`, or `cargo test`; direct any caches or build output to `/tmp`) and cite the observed output.\n"
+        format!("{}\n", prompt!("verifier/shell.md"))
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -140,32 +432,28 @@ const fn verifier_closing(with_shell: bool) -> &'static str {
     }
 }
 
-fn build_pass_a_instructions(with_shell: bool) -> String {
+fn build_pass_a_instructions(with_shell: bool, seat: bool) -> String {
     let sources = if with_shell {
         "the pre-loaded source excerpts, shared diff, linked context documents, and the full repository checkout for read-only inspection"
     } else {
         "the pre-loaded source excerpts, shared diff, and linked context documents"
     };
-    let shell_guidance = verifier_shell_guidance(with_shell);
-    let closing = verifier_closing(with_shell);
-
-    format!(
-        "### Skeptic Verifier Task\n\
-         You are acting as the Triage Skeptic Verifier.\n\
-         Verify every candidate finding below against {sources}.\n\
-         Keep a finding when concrete code, diff, spec, or runtime evidence proves a realistic defect, intent drift, or product risk whose real-world impact justifies the fix complexity (`intent_drift` and `product_risk` findings do not require a runtime crash when verified against code, diff, or specs).\n\
-         Keep verified defects on lines the pull request adds, rewrites, refactors, moves, or newly relies on, even if a similar bug also existed before; dismiss as pre-existing only when the buggy code is completely untouched and unrelated to the pull request's changes.\n\
-         Never dismiss concrete SSRF, XSS, reachable nil or null dereferences, auth or permission gaps, or leaked or orphaned state solely because an admin configures the input, a background job might eventually clean it up, or current callers happen not to pass nil yet when the function signature or contract permits nullable input.\n\
-         Dismiss a finding ONLY when:\n\
-         1. Concrete evidence disproves the claim or proves the code path is impossible to reach, or the buggy code is completely untouched and unrelated to the pull request's changes.\n\
-         2. It reports the exact same root cause in the same file or symbol as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", never collapse distinct broken files into one coarse summary finding, and keep distinct root-cause mechanisms separate).\n\
-         3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions (except security-critical TOCTOU races on single-use tokens, credentials, or auth state), an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
-         Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the installed interpreter version matches the repo.\n\
-         Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
-         When a candidate makes a claim about a framework adapter, feature flag, or sibling file, read that file to verify the claim before keeping.\n\
-         {shell_guidance}\
-         {closing}\n\
-         {VERIFIER_OUTPUT_SCHEMA}"
+    fill(
+        prompt!("verifier/skeptic.md"),
+        &[
+            ("sources", sources),
+            ("shell_guidance", &verifier_shell_guidance(with_shell)),
+            // A verifier with a seat records each verdict through its command.
+            (
+                "closing",
+                if seat {
+                    ""
+                } else {
+                    verifier_closing(with_shell)
+                },
+            ),
+            ("schema", if seat { "" } else { VERIFIER_OUTPUT_SCHEMA }),
+        ],
     )
 }
 
@@ -175,33 +463,39 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
     } else {
         "the pre-loaded source excerpts and shared diff"
     };
-    let shell_guidance = verifier_shell_guidance(with_shell);
-    let closing = verifier_closing(with_shell);
     let kept_block = if kept_pass_a.is_empty() {
         String::new()
     } else {
-        let mut s = String::from(
-            "Already kept Pass A findings (read-only; dismiss a `churn_bloat` candidate only when it duplicates the exact same defect already kept below, using reason \"Overlaps kept core finding: <title>\", and keep distinct high-risk churn or maintenance drag even when it touches the same file):\n",
-        );
+        let mut s = String::from("Kept findings of the first pass:\n");
         for item in kept_pass_a {
             let _ = writeln!(s, "- {item}");
         }
         s
     };
 
-    format!(
-        "### Skeptic Verifier Task (Churn & Bloat Pass)\n\
-         You are acting as the Triage Skeptic Verifier reviewing `churn_bloat` candidates.\n\
-         Verify each candidate on disk against {sources} and keep material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding), including distinct high-risk churn or maintenance drag that touches the same file as a kept Pass A defect.\n\
-         {kept_block}\
-         Dismiss a candidate when it is disproved on disk, duplicates the exact same defect already kept in Pass A (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
-         {shell_guidance}\
-         {closing}\n\
-         {VERIFIER_OUTPUT_SCHEMA}"
+    // The kept list goes in last: it holds finding titles, which other people wrote.
+    fill(
+        prompt!("verifier/churn.md"),
+        &[
+            ("sources", sources),
+            ("shell_guidance", &verifier_shell_guidance(with_shell)),
+            ("closing", verifier_closing(with_shell)),
+            ("schema", VERIFIER_OUTPUT_SCHEMA),
+            ("kept_block", &kept_block),
+        ],
     )
 }
 
 type CandidateList<'a> = Vec<(usize, &'a Finding<CodePrDomain>)>;
+
+/// The texts of `items` as one list for a prompt.
+fn listed(items: &[(usize, &str, String)]) -> String {
+    items.iter().fold(String::new(), |mut list, (_, _, text)| {
+        list.push('\n');
+        list.push_str(text);
+        list
+    })
+}
 
 fn partition_candidates(
     findings: &[Finding<CodePrDomain>],
@@ -222,26 +516,84 @@ fn partition_candidates(
     (core, churn)
 }
 
+/// Splits `candidates` into groups of about `size`, numbered from 1 in each group. The
+/// candidates of one file stay together.
+fn groups_by_file<'a>(
+    candidates: &[(usize, &'a Finding<CodePrDomain>)],
+    size: usize,
+) -> Vec<CandidateList<'a>> {
+    let path = |finding: &Finding<CodePrDomain>| finding.anchor.as_ref().map(|a| a.path.clone());
+    let mut by_file: Vec<&Finding<CodePrDomain>> = candidates.iter().map(|(_, f)| *f).collect();
+    by_file.sort_by_key(|finding| path(finding));
+    let mut groups: Vec<CandidateList<'a>> = Vec::new();
+    let mut last = None;
+    for finding in by_file {
+        let here = path(finding);
+        let fits = groups
+            .last()
+            .is_some_and(|group| group.len() < size || here == last);
+        if !fits {
+            groups.push(Vec::new());
+        }
+        if let Some(group) = groups.last_mut() {
+            group.push((group.len().saturating_add(1), finding));
+        }
+        last = here;
+    }
+    groups
+}
+
 fn format_kept_core_findings(
     core_candidates: &[(usize, &Finding<CodePrDomain>)],
     verdicts: &[FindingVerdict],
 ) -> Vec<String> {
-    let kept_fps: BTreeSet<&Fingerprint> = verdicts
+    kept_of(core_candidates.iter().map(|(_, f)| *f), verdicts)
         .iter()
-        .filter(|v| matches!(v.decision, VerifierDecision::Keep))
-        .map(|v| &v.fingerprint)
-        .collect();
-    core_candidates
-        .iter()
-        .filter(|(_, f)| kept_fps.contains(&f.fingerprint))
-        .map(|(_, f)| {
-            let loc = f.anchor.as_ref().map_or_else(
-                || "unanchored".to_owned(),
-                |a| format!("{}:{}", a.path, a.start_line),
-            );
-            format!("[{}] {loc} {}", f.ext.severity.as_str(), f.title)
-        })
+        .map(|(_, f)| format!("[{}] {} {}", f.ext.severity.as_str(), anchor_of(f), f.title))
         .collect()
+}
+
+/// The findings that the verdicts keep, numbered from 1.
+fn kept_of<'a>(
+    findings: impl Iterator<Item = &'a Finding<CodePrDomain>>,
+    verdicts: &[FindingVerdict],
+) -> CandidateList<'a> {
+    findings
+        .filter(|finding| {
+            verdicts.iter().any(|verdict| {
+                verdict.fingerprint == finding.fingerprint
+                    && matches!(verdict.decision, VerifierDecision::Keep)
+            })
+        })
+        .zip(1..)
+        .map(|(finding, id)| (id, finding))
+        .collect()
+}
+
+/// The id that a "Duplicate of #N" verdict names.
+fn original_of(copy: &VerifierDecision) -> Option<usize> {
+    let VerifierDecision::Dismiss { reason } = copy else {
+        return None;
+    };
+    let id = reason.strip_prefix("Duplicate of #")?;
+    let digits = id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len());
+    id.get(..digits)?.parse().ok()
+}
+
+/// The severity of a finding: the verifier's grade, or the lens's when the verifier gave none.
+fn graded(grades: &BTreeMap<Fingerprint, Grade>, finding: &Finding<CodePrDomain>) -> PrSeverity {
+    grades
+        .get(&finding.fingerprint)
+        .and_then(|grade| grade.risk)
+        .unwrap_or(finding.ext.severity)
+}
+
+/// Where a finding points: `path:line`, or `(unanchored)`.
+fn anchor_of(finding: &Finding<CodePrDomain>) -> String {
+    finding.anchor.as_ref().map_or_else(
+        || "(unanchored)".to_owned(),
+        |a| format!("{}:{}", a.path, a.start_line),
+    )
 }
 
 #[cfg(feature = "native")]
@@ -365,7 +717,28 @@ impl LlmSkepticVerifierBackend {
         user_prompt: &str,
         candidates: &[(usize, &Finding<CodePrDomain>)],
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
-        let (messages, raw_content) = if let Some(isolation) = &self.isolation {
+        let schema_hint = format!(
+            "{VERIFIER_OUTPUT_SCHEMA} (every candidate id 1..={} must appear exactly once)",
+            candidates.len()
+        );
+        self.ask(system_prompt, user_prompt, true, &schema_hint, |raw| {
+            let verdicts = decode_and_validate_verdicts(raw, candidates)?;
+            self.note_grades(raw, candidates);
+            Ok(verdicts)
+        })
+    }
+
+    /// Asks one conversation and decodes its JSON answer; a bad answer gets one repair turn.
+    /// `tools` lets it use the shell, when this verifier has one.
+    fn ask<T>(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        tools: bool,
+        schema_hint: &str,
+        decode: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<T, VerifierError> {
+        let (messages, raw_content) = if let (true, Some(isolation)) = (tools, &self.isolation) {
             let run = run_shell_agent_loop(
                 self.client.as_ref(),
                 isolation.as_ref(),
@@ -399,21 +772,80 @@ impl LlmSkepticVerifierBackend {
             };
             (messages, content)
         };
-
-        let schema_hint = format!(
-            "{VERIFIER_OUTPUT_SCHEMA} (every candidate id 1..={} must appear exactly once)",
-            candidates.len()
-        );
-        let (verdicts, _) = decode_or_repair_json(
+        let (answer, _) = decode_or_repair_json(
             self.client.as_ref(),
             &messages,
             &raw_content,
             &self.agent_config,
-            &schema_hint,
-            |raw| decode_and_validate_verdicts(raw, candidates),
+            schema_hint,
+            decode,
         )
         .map_err(|err| VerifierError::new(err.to_string()))?;
-        Ok(verdicts)
+        Ok(answer)
+    }
+
+    /// The last look at the findings that the checks kept, all in one conversation: which ones a
+    /// maintainer must see before the merge.
+    ///
+    /// A finding that it cuts stays in the review as a note with the severity `info`; each other
+    /// finding keeps the severity that its check gave it. A cut that fails changes nothing.
+    fn cut(&self, findings: &[Finding<CodePrDomain>], verdicts: &[FindingVerdict]) {
+        let kept = kept_of(findings.iter(), verdicts);
+        if kept.len() < 2 {
+            return;
+        }
+        let mut texts: Vec<(usize, &str, String)> = Vec::new();
+        if let Ok(grades) = self.grades.lock() {
+            for &(id, finding) in &kept {
+                let text = format!(
+                    "## Finding #{id}\n- title: {}\n- kind: {}\n- severity: {}\n- anchor: {}\n- summary: {}\n- the verifier:\n{}\n",
+                    finding.title,
+                    finding.ext.kind.as_str(),
+                    graded(&grades, finding).as_str(),
+                    anchor_of(finding),
+                    finding.summary,
+                    grades
+                        .get(&finding.fingerprint)
+                        .map_or("", |grade| grade.notes.as_str()),
+                );
+                texts.push((id, finding.title.as_str(), text));
+            }
+        }
+        let task = prompt!("verifier/cut.md");
+        let decode = |raw: &str| {
+            serde_json::from_str::<RawCuts>(raw).map_err(|e| format!("invalid JSON: {e}"))
+        };
+        let answer = self
+            .at_seat(Ask::Cut, &self.system_base, task, &texts)
+            .map_or_else(
+                || {
+                    let list = listed(&texts);
+                    let output = fill(
+                        prompt!("verifier/cut-output.md"),
+                        &[("schema", CUT_OUTPUT_SCHEMA), ("findings", &list)],
+                    );
+                    let prompt = format!("{task}\n{output}");
+                    self.ask(&self.system_base, &prompt, false, CUT_OUTPUT_SCHEMA, decode)
+                },
+                |raw| decode(&raw?).map_err(VerifierError::new),
+            );
+        let Ok(answer) = answer else {
+            return;
+        };
+        let Ok(mut grades) = self.grades.lock() else {
+            return;
+        };
+        for row in answer.cuts {
+            let Ok(fingerprint) = resolve_fingerprint(row.id, None, &kept) else {
+                continue;
+            };
+            if row.cut.eq_ignore_ascii_case("note") {
+                let grade = grades.entry(fingerprint).or_default();
+                grade.risk = Some(PrSeverity::Info);
+                let why = row.why.as_deref().map_or("", str::trim);
+                let _ = writeln!(grade.notes, "- A note, not needed before the merge: {why}");
+            }
+        }
     }
 }
 
@@ -456,9 +888,33 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         let mut kept_pass_a = Vec::new();
 
         if !core_candidates.is_empty() {
-            let evidence = render_verifier_evidence_pack(&source, &core_candidates);
-            let prompt = format!("{}\n\n{evidence}", build_pass_a_instructions(with_shell));
-            let pass_a = self.run_pass(&system_prompt, &prompt, &core_candidates)?;
+            let check = |group: &CandidateList<'_>| {
+                if let Some(checked) = self.check_at_seat(&system_prompt, &source, group) {
+                    return checked;
+                }
+                let instructions = build_pass_a_instructions(with_shell, false);
+                let evidence = render_verifier_evidence_pack(&source, group);
+                self.run_pass(
+                    &system_prompt,
+                    &format!("{instructions}\n\n{evidence}"),
+                    group,
+                )
+            };
+            let pass_a = match self.plan.group_size {
+                Some(size) if core_candidates.len() > size => {
+                    let groups = groups_by_file(&core_candidates, size);
+                    let mut verdicts = Vec::with_capacity(core_candidates.len());
+                    for group in at_the_same_time(&groups, check) {
+                        let group = group.ok_or_else(|| {
+                            VerifierError::new("a verifier group stopped".to_owned())
+                        })?;
+                        verdicts.extend(group?);
+                    }
+                    self.merge_copies(&core_candidates, &mut verdicts);
+                    verdicts
+                }
+                _ => check(&core_candidates)?,
+            };
             kept_pass_a = format_kept_core_findings(&core_candidates, &pass_a);
             all_verdicts.extend(pass_a);
         }
@@ -471,6 +927,9 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
             );
             let pass_b = self.run_pass(&system_prompt, &prompt, &churn_candidates)?;
             all_verdicts.extend(pass_b);
+        }
+        if self.plan.final_cut {
+            self.cut(findings, &all_verdicts);
         }
 
         Ok(all_verdicts)
@@ -485,15 +944,17 @@ fn decode_and_validate_verdicts(
     let mut verdicts = Vec::with_capacity(wire.verdicts.len());
     for item in wire.verdicts {
         let fingerprint = resolve_fingerprint(item.id, item.fingerprint.as_deref(), candidates)?;
-        let decision = if item.decision.eq_ignore_ascii_case("keep") {
+        let said = |words: &[&str]| words.iter().any(|w| item.decision.eq_ignore_ascii_case(w));
+        let keeps = said(&["pass", "elevate", "keep"]);
+        let decision = if keeps {
             VerifierDecision::Keep
-        } else if item.decision.eq_ignore_ascii_case("dismiss") {
+        } else if said(&["filter", "dismiss"]) {
             VerifierDecision::Dismiss {
-                reason: item.reason.unwrap_or_default(),
+                reason: item.reason.or(item.why).unwrap_or_default(),
             }
         } else {
             return Err(format!(
-                "unknown verdict decision '{}'; expected 'keep' or 'dismiss'",
+                "unknown verdict decision '{}'; expected 'pass', 'filter' or 'elevate'",
                 item.decision
             ));
         };
@@ -708,7 +1169,7 @@ mod tests {
     fn make_verifier_finding(
         rule: &str,
         kind: PrSignalKind,
-        severity: triage_git::domain::PrSeverity,
+        severity: PrSeverity,
         anchor: Option<CodeAnchor>,
         title: &str,
     ) -> Result<Finding<CodePrDomain>, Box<dyn std::error::Error>> {

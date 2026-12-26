@@ -225,23 +225,28 @@ fn parse_signal_kind(raw: Option<&str>) -> Option<PrSignalKind> {
     }
 }
 
+/// The severity that a model named, or `None` for a word that is no severity.
+pub(crate) fn severity_named(word: &str) -> Option<PrSeverity> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "info" => Some(PrSeverity::Info),
+        "low" => Some(PrSeverity::Low),
+        "medium" | "warn" | "warning" => Some(PrSeverity::Medium),
+        "high" | "error" => Some(PrSeverity::High),
+        "critical" => Some(PrSeverity::Critical),
+        _ => None,
+    }
+}
+
 fn convert_finding(raw: RawFinding) -> Result<StructuredFinding, LlmError> {
     let kind = parse_signal_kind(raw.kind.as_deref());
-    let severity = match raw.severity.trim().to_ascii_lowercase().as_str() {
-        "info" => PrSeverity::Info,
-        "low" => PrSeverity::Low,
-        "medium" | "warn" | "warning" => PrSeverity::Medium,
-        "high" | "error" => PrSeverity::High,
-        "critical" => PrSeverity::Critical,
-        _ => {
-            return Err(LlmError::json_parse(
-                0,
-                format!(
-                    "invalid severity '{}'; expected info, low, medium, high, or critical",
-                    raw.severity
-                ),
-            ));
-        }
+    let Some(severity) = severity_named(&raw.severity) else {
+        return Err(LlmError::json_parse(
+            0,
+            format!(
+                "invalid severity '{}'; expected info, low, medium, high, or critical",
+                raw.severity
+            ),
+        ));
     };
     let confidence_bps = match raw.confidence_bps {
         Some(num) => parse_confidence_bps(&num)?,

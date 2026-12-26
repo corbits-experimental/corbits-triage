@@ -1,13 +1,26 @@
 //! L2 agentic code-review plugin pack for [`triage_git::CodePrDomain`].
+//!
+//! The words that a model reads are files in `prompts/`; see [`prompts`].
+
+/// The text of a prompt file in `prompts/`, without the newline that ends the file.
+macro_rules! prompt {
+    ($path:literal) => {
+        $crate::prompts::text($path, include_str!(concat!("../prompts/", $path)))
+    };
+}
 
 pub mod analyzer;
 pub mod brief;
+pub mod context;
+pub mod prompts;
 pub mod response;
+pub mod seat;
 pub mod sections;
 pub mod specs;
 pub mod verifier;
 
 use std::sync::Arc;
+use std::thread;
 
 use triage_git::CodePrDomain;
 use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
@@ -30,22 +43,39 @@ pub use sections::{
 pub use specs::{
     AnalyzerSpec, PLUGIN_ID_ARCHITECTURE, PLUGIN_ID_BUSYWORK, PLUGIN_ID_CONTRACTS,
     PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, PLUGIN_ID_SIMPLICITY,
-    default_analyzer_specs, default_signal_kind_for_plugin, filter_analyzer_specs,
-    has_security_sensitive_paths, is_security_sensitive_path,
+    PLUGIN_ID_STAKEHOLDERS, default_analyzer_specs, default_signal_kind_for_plugin,
+    filter_analyzer_specs, has_security_sensitive_paths, is_security_sensitive_path,
+    lens_from_text, lenses_in_parts, optional_analyzer_specs,
 };
-pub use verifier::{LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS};
+pub use verifier::{LlmSkepticVerifierBackend, VERIFIER_EXCERPT_RADIUS, VerifierPlan};
+
+/// Does `work` on all `items` at the same time, each on its own thread. `None` stands for work
+/// that panicked. One item needs no thread, and WebAssembly has none.
+pub(crate) fn at_the_same_time<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    if items.len() < 2 || cfg!(target_arch = "wasm32") {
+        return items.iter().map(|item| Some(work(item))).collect();
+    }
+    thread::scope(|scope| {
+        // Start all the work before the first join, so that it runs together.
+        let mut runs = Vec::with_capacity(items.len());
+        for item in items {
+            runs.push(scope.spawn(|| work(item)));
+        }
+        runs.into_iter().map(|run| run.join().ok()).collect()
+    })
+}
 
 /// Semantic version reported by all analyzers in this review pack.
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default shared role-neutral base system prompt placed at the start of every KV-cache prefix.
-pub const SYSTEM_BASE_PROMPT: &str = "\
-You are Triage, a precision pull-request engineering triage reviewer.
-Triage classifies findings into four signal kinds: code defects (`defect`), intent and spec drift (`intent_drift`), product, UX, and migration risk (`product_risk`), and churn, duplication, and agent busywork (`churn_bloat`).
-Treat the repository and git history as read-only. Commands may run directly on the host. Do not modify files or access the network.
-Use `shell` to read full changed files beyond diff hunks, inspect callers and sibling modules, check `git log` history, and run concise read-only reproductions (`python3 -c` or the repository's native runtime) to confirm findings.
-Batch independent read-only checks into parallel shell calls.
-Cite concrete code, diff, spec, or runtime evidence for every finding. Reserve findings for realistic defects or concrete drift and risk whose real-world impact justifies the fix complexity. Do not report vanishingly narrow millisecond timing races between rare user actions (except security-critical TOCTOU races on single-use tokens, credentials, or auth state), unavoidable cross-service transaction boundaries, or defensive boilerplate whose fix adds more complexity than real-world risk.";
+#[must_use]
+pub fn system_base_prompt() -> &'static str {
+    prompt!("system.md")
+}
 
 /// Strategy controlling per-role [`ReasoningEffort`] across analyzers, verifier, and brief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -80,6 +110,7 @@ pub struct ReviewPluginPack {
     system_base: String,
     enable_verifier: bool,
     enable_verifier_shell: bool,
+    verifier_plan: VerifierPlan,
     specs: Option<Vec<AnalyzerSpec>>,
     reasoning: ReasoningStrategy,
     allow_network: bool,
@@ -100,9 +131,10 @@ impl ReviewPluginPack {
             verifier_model: None,
             verifier_max_turns: VerifierMaxTurns::Inherit,
             brief_model: None,
-            system_base: SYSTEM_BASE_PROMPT.to_owned(),
+            system_base: system_base_prompt().to_owned(),
             enable_verifier: true,
             enable_verifier_shell: true,
+            verifier_plan: VerifierPlan::default(),
             specs: None,
             reasoning: ReasoningStrategy::Explicit,
             allow_network: false,
@@ -151,6 +183,13 @@ impl ReviewPluginPack {
     #[must_use]
     pub const fn without_verifier(mut self) -> Self {
         self.enable_verifier = false;
+        self
+    }
+
+    /// How the verifier goes through its candidates: in groups, and with a final cut or not.
+    #[must_use]
+    pub const fn with_verifier_plan(mut self, plan: VerifierPlan) -> Self {
+        self.verifier_plan = plan;
         self
     }
 
@@ -254,13 +293,16 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
             vcfg.routine_reasoning_effort = routine;
             let mut backend =
                 LlmSkepticVerifierBackend::from_agent_config(Arc::clone(&self.client), vcfg)
-                    .with_system_base(self.system_base.clone());
+                    .with_system_base(self.system_base.clone())
+                    .with_plan(self.verifier_plan);
             if self.enable_verifier_shell {
                 backend = backend.with_isolation(Arc::clone(&self.isolation));
             }
+            let grades = backend.grade_hook();
             engine
                 .analyze_hooks
                 .add_post(SkepticVerifierPostHook::new(backend));
+            engine.analyze_hooks.add_post(grades);
         }
 
         let (brief_effort, _) = self
@@ -269,8 +311,13 @@ impl PluginPack<CodePrDomain> for ReviewPluginPack {
         let brief_model = self
             .brief_model
             .unwrap_or_else(|| self.agent_config.model.clone());
+        let mut brief_config = self.agent_config;
+        brief_config.model.clone_from(&brief_model);
+        brief_config.reasoning_effort = brief_effort;
         engine.set_brief_synthesizer(
-            LlmBriefSynthesizer::new(self.client, brief_model).with_reasoning_effort(brief_effort),
+            LlmBriefSynthesizer::new(self.client, brief_model)
+                .with_reasoning_effort(brief_effort)
+                .with_shell(self.isolation, brief_config),
         );
         Ok(())
     }

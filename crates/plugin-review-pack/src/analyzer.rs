@@ -5,7 +5,9 @@ use std::sync::Arc;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::{CodeAnchor, PrFindingExt};
-use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
+use triage_llm::agent::{
+    AgentLoopConfig, AgentRunResult, decode_or_repair_json, run_shell_agent_loop,
+};
 use triage_llm::client::LlmClient;
 use triage_llm::error::LlmError;
 use triage_proto::artifact::{ArtifactReader, ContextScope};
@@ -15,16 +17,12 @@ use triage_proto::isolation::Isolation;
 use triage_proto::keys::{ArtifactKey, Fingerprint, KeyError, PluginId, PluginVersion, RuleId};
 use triage_proto::stages::{Analyzer, RunMeta};
 
-use crate::response::{StructuredFinding, decode_analyzer_response};
-use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
+use crate::response::{StructuredAnalyzerResponse, StructuredFinding, decode_analyzer_response};
+use crate::seat::{self, Seat};
+use crate::sections::{self, build_full_system_prompt, build_lean_system_prompt};
 use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
-use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
+use crate::{PLUGIN_VERSION, at_the_same_time, system_base_prompt};
 
-const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "\
-Stop exploring once your evidence converges to confirm or rule out findings, and return your final JSON immediately.
-Return one valid JSON object matching this exact schema:
-{\"findings\":[{\"kind\":\"defect|intent_drift|product_risk|churn_bloat\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[],\"notes\":[]}
-Return an empty `findings` array when every checked path is sound.";
 const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
@@ -57,7 +55,7 @@ impl ShellAgentAnalyzer {
             plugin_id: PluginId::parse(spec.plugin_id)?,
             version: PluginVersion::parse(PLUGIN_VERSION)?,
             spec,
-            system_base: SYSTEM_BASE_PROMPT.to_owned(),
+            system_base: system_base_prompt().to_owned(),
             client,
             isolation,
             config,
@@ -89,6 +87,127 @@ impl ShellAgentAnalyzer {
             return build_full_system_prompt(&self.system_base, diff, artifacts);
         }
         build_lean_system_prompt(&self.system_base, diff, artifacts)
+    }
+}
+
+impl ShellAgentAnalyzer {
+    /// Has the conversation of this lens, and gives its findings and its work in words.
+    fn converse(
+        &self,
+        meta: &RunMeta<CodePrDomain>,
+        diff: &DiffArtifact,
+        artifacts: ArtifactReader<'_>,
+    ) -> Result<(StructuredAnalyzerResponse, String), StageError> {
+        let base_prompt = if self.spec.instructions.trim().is_empty() {
+            FALLBACK_USER_PROMPT
+        } else {
+            self.spec.instructions
+        };
+        let round = meta.review.review_round;
+        let follow_up = if round > 1 {
+            format!(
+                "\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Do not report speculative edge cases on newly added defensive code."
+            )
+        } else {
+            String::new()
+        };
+        // A diff that does not fit whole in one prompt comes in parts, one conversation each.
+        let parts = sections::parts_of(diff, self.spec.in_parts);
+        let mut talks = Vec::with_capacity(parts.len());
+        for (part, number) in parts.iter().zip(1_usize..) {
+            let seat = seat::open(&self.plugin_id, number);
+            let output = seat
+                .as_ref()
+                .map_or_else(|| prompt!("analyzer-output.md").to_owned(), Seat::words);
+            let mut user_prompt = format!("{base_prompt}\n\n{output}{follow_up}");
+            if parts.len() > 1 {
+                user_prompt.push_str("\n\n");
+                user_prompt.push_str(&sections::part_words(number, parts.len(), part));
+            }
+            talks.push((
+                self.build_system_prompt(part, artifacts)?,
+                user_prompt,
+                seat,
+            ));
+        }
+        let runs = at_the_same_time(&talks, |(system_prompt, user_prompt, seat)| {
+            let run = run_shell_agent_loop(
+                self.client.as_ref(),
+                self.isolation.as_ref(),
+                system_prompt,
+                user_prompt,
+                &self.config,
+            );
+            self.decode(seat.as_ref(), run)
+        });
+        let mut all = StructuredAnalyzerResponse::default();
+        let mut works = Vec::with_capacity(parts.len());
+        for (run, part) in runs.into_iter().zip(&parts) {
+            // The files of a part that failed had no review, so the lens has failed.
+            let (decoded, work) = run
+                .unwrap_or_else(|| {
+                    Err(StageError::execution("analyze", "the conversation stopped"))
+                })
+                .map_err(|why| {
+                    if parts.len() > 1 {
+                        not_reviewed(part, why)
+                    } else {
+                        why
+                    }
+                })?;
+            all.findings.extend(decoded.findings);
+            all.ruled_out.extend(decoded.ruled_out);
+            all.notes.extend(decoded.notes);
+            works.push(work);
+        }
+        Ok((all, works.join("; ")))
+    }
+
+    /// The findings of one conversation, and its work in words.
+    fn decode(
+        &self,
+        seat: Option<&Seat>,
+        run: Result<AgentRunResult, LlmError>,
+    ) -> Result<(StructuredAnalyzerResponse, String), StageError> {
+        let run = match run {
+            Ok(run) => run,
+            Err(err) => {
+                // A lens that said it was done has covered the change, also when its agent then
+                // ended badly. One that stopped before that has failed; its seat keeps what it filed.
+                return seat
+                    .filter(|seat| seat.is_done())
+                    .map(|seat| (seat.read(""), format!("ended badly after its work ({err})")))
+                    .ok_or_else(|| map_analyzer_llm_error(&self.plugin_id, "loop failed", &err));
+            }
+        };
+        let work = format!(
+            "{} turn(s), {} shell command(s)",
+            run.turns,
+            run.commands.len()
+        );
+        if let Some(seat) = seat {
+            let filed = seat.read(&run.content);
+            if filed.findings.is_empty() && !seat.is_done() {
+                return Err(StageError::execution(
+                    "analyze",
+                    format!(
+                        "lens '{}' ended with nothing filed and without `triage done`, so it did not use its seat",
+                        self.spec.name
+                    ),
+                ));
+            }
+            return Ok((filed, work));
+        }
+        let (decoded, _) = decode_or_repair_json(
+            self.client.as_ref(),
+            &run.messages,
+            &run.content,
+            &self.config,
+            ANALYZER_SCHEMA_HINT,
+            |raw| decode_analyzer_response(raw).map_err(|e| e.to_string()),
+        )
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "returned invalid JSON", &err))?;
+        Ok((decoded, work))
     }
 }
 
@@ -129,39 +248,15 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
                 skipped: true,
             });
         }
-        let system_prompt = self.build_system_prompt(&diff.payload, artifacts)?;
-
-        let base_prompt = if self.spec.instructions.trim().is_empty() {
-            FALLBACK_USER_PROMPT
-        } else {
-            self.spec.instructions
+        let (decoded, work) = match seat::earlier(&self.plugin_id)? {
+            Some(filed) => {
+                // No conversation builds the prompt, and the gathered context reaches its files
+                // (`--context-dir`, `--seat-dir`) when the prompt is built.
+                self.build_system_prompt(&diff.payload, artifacts)?;
+                (filed, "read from an earlier review".to_owned())
+            }
+            None => self.converse(meta, &diff.payload, artifacts)?,
         };
-        let round = meta.review.review_round;
-        let user_prompt = if round > 1 {
-            format!(
-                "{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}\n\nFollow-up review round {round}: verify fixes for prior findings and report only concrete regressions introduced in this revision. Do not report speculative edge cases on newly added defensive code."
-            )
-        } else {
-            format!("{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}")
-        };
-        let agent_result = run_shell_agent_loop(
-            self.client.as_ref(),
-            self.isolation.as_ref(),
-            &system_prompt,
-            &user_prompt,
-            &self.config,
-        )
-        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "loop failed", &err))?;
-
-        let (decoded, _) = decode_or_repair_json(
-            self.client.as_ref(),
-            &agent_result.messages,
-            &agent_result.content,
-            &self.config,
-            ANALYZER_SCHEMA_HINT,
-            |raw| decode_analyzer_response(raw).map_err(|e| e.to_string()),
-        )
-        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "returned invalid JSON", &err))?;
 
         let findings = decoded
             .findings
@@ -181,10 +276,8 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut notes = vec![format!(
-            "{}: {} turn(s), {} shell command(s), {} finding(s)",
+            "{}: {work}, {} finding(s)",
             self.spec.name,
-            agent_result.turns,
-            agent_result.commands.len(),
             findings.len()
         )];
         notes.extend(decoded.notes);
@@ -197,6 +290,21 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             notes,
             skipped: false,
         })
+    }
+}
+
+/// The error of a part that failed, with the folders whose files had no review.
+fn not_reviewed(part: &DiffArtifact, why: StageError) -> StageError {
+    let words = |message| {
+        format!(
+            "the changed files in {} had no review: {message}",
+            sections::folders_of(part)
+        )
+    };
+    match why {
+        StageError::Fatal { stage, message } => StageError::fatal(stage, words(message)),
+        StageError::Execution { stage, message } => StageError::execution(stage, words(message)),
+        other => other,
     }
 }
 

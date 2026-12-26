@@ -1,4 +1,5 @@
-//! Declarative analyzer specifications, security path matching, and the 7 default review lenses.
+//! Declarative analyzer specifications, security path matching, and the review lenses.
+//! The words of each lens are a file in `prompts/lenses/`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,69 +13,30 @@ use triage_proto::keys::{ArtifactKey, KeyError};
 const PLUGIN_ID_PREFIX: &str = "triage.review.";
 
 pub const PLUGIN_ID_ARCHITECTURE: &str = "triage.review.architecture";
+pub const PLUGIN_ID_ATTACKER: &str = "triage.review.attacker";
+pub const PLUGIN_ID_BRUTAL: &str = "triage.review.brutal";
+pub const PLUGIN_ID_BUGS: &str = "triage.review.bugs";
 pub const PLUGIN_ID_BUSYWORK: &str = "triage.review.busywork";
 pub const PLUGIN_ID_CONTRACTS: &str = "triage.review.contracts";
+pub const PLUGIN_ID_DESIGN: &str = "triage.review.design";
+pub const PLUGIN_ID_VISUAL: &str = "triage.review.visual";
+pub const PLUGIN_ID_DIFFERENTIAL: &str = "triage.review.differential";
+pub const PLUGIN_ID_ENGINEER: &str = "triage.review.engineer";
 pub const PLUGIN_ID_INTENT: &str = "triage.review.intent";
 pub const PLUGIN_ID_LOGIC: &str = "triage.review.logic";
+pub const PLUGIN_ID_PRESSURE: &str = "triage.review.pressure";
+pub const PLUGIN_ID_PRODUCT: &str = "triage.review.product";
+pub const PLUGIN_ID_QA: &str = "triage.review.qa";
+pub const PLUGIN_ID_REGRESSION: &str = "triage.review.regression";
+pub const PLUGIN_ID_RESEARCH: &str = "triage.review.research";
 pub const PLUGIN_ID_SECURITY: &str = "triage.review.security";
 pub const PLUGIN_ID_SIMPLICITY: &str = "triage.review.simplicity";
+pub const PLUGIN_ID_STAKEHOLDERS: &str = "triage.review.stakeholders";
 
 const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors credential \
     credentials crypt crypto csp csrf env iam jwt migration migrations oauth oauth2 oidc perm \
     permission permissions perms pii privacy rbac redact redaction sandbox sandboxing sanitize \
     sanitizer secret secrets security session sessions sql ssl tls token tokens webhook webhooks";
-
-const INTENT_INSTRUCTIONS: &str = "\
-### Intent, Necessity & Scope
-Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Verify that the implementation satisfies every stated requirement, explicit constraint, and invariance claim in the pull request and linked specs.
-2. Inspect full changed files, callers, and `git log` history in the workspace when needed to confirm concrete functional defects where code fails to meet stated requirements (`defect`), intent or spec drift (`intent_drift`), or user-facing behavioral regressions (`product_risk`).
-3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral, requirement, or intent issues.";
-
-const ARCHITECTURE_INSTRUCTIONS: &str = "\
-### Architecture, Patterns & Ownership Boundaries
-Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Inspect full changed modules, migrations, schemas, and sibling implementations in the workspace to verify layer boundaries, repository conventions, data migrations, and single sources of truth for state or policy.
-2. Report concrete defects or risks (`defect` or `product_risk`) such as logic placed in the wrong layer, duplicated control paths, breaking migrations, broken public exports, leaky abstractions, or resource teardown bugs.
-3. Report code changes that leave documented invariants, schemas, or module contracts stale (`intent_drift`).";
-
-const LOGIC_INSTRUCTIONS: &str = "\
-### Line-by-Line Logic & Edge-Case Audit
-Review changed production code line by line for concrete correctness defects (`kind: \"defect\"`):
-1. Read full changed functions and callers in the workspace to verify null, empty, zero, and boundary handling on realistic inputs, including falsy-zero guards (truthiness checks where `0` or `0.0` is a valid value).
-2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, parsing or validation coercions, asymmetric case normalization or duplicate handling on allowlist, blacklist, or token lookups, and reachability.
-3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior.
-4. Focus strictly on concrete correctness defects in `findings`.";
-
-const CONTRACTS_INSTRUCTIONS: &str = "\
-### Cross-File Contracts, State & Concurrency
-Review changed code for concrete cross-file contract, state-transition, and concurrency defects (`kind: \"defect\"`):
-1. Inspect callers, callees, sibling modules, and tests in the workspace to verify signatures, types, serialization formats, and shared invariants across modules.
-2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
-3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.";
-
-const SECURITY_INSTRUCTIONS: &str = "\
-### Systems & Security Audit
-Review changed code and surrounding handlers, controllers, views, and callers in the workspace for concrete exploitable security vulnerabilities (`kind: \"defect\"`):
-1. Verify authentication, authorization, tenant isolation, session management, OAuth/JWT, CORS, and permission checks along the full request path.
-2. Verify protections against SQL, command, template, and header injection, XSS (including unescaped template or HTML interpolation inside `<script>` tags), unsafe `postMessage` target origins, CSRF, SSRF, path traversal, and unsafe deserialization.
-3. Verify secret handling, cryptography, constant-time secret comparisons, atomic consumption of single-use tokens or credentials (preventing read-modify-write TOCTOU races), sandbox boundaries, and CI or deployment workflow safety.";
-
-const SIMPLICITY_INSTRUCTIONS: &str = "\
-### Simplicity & Deletion Discipline
-Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Inspect sibling modules and existing helpers to identify duplicate mechanisms or parallel wrappers reimplementing existing repository primitives or upstream library APIs.
-2. Flag speculative single-caller abstractions, unnecessary indirection layers, and compatibility shims that add complexity without a real second caller or contract requirement.
-3. Flag dead exports, dead code, obsolete helpers, or superseded paths left behind instead of being deleted when a replacement path is introduced.
-4. Emit `kind: \"churn_bloat\"` for concrete duplication or deletion burdens backed by exact code evidence.";
-
-const BUSYWORK_INSTRUCTIONS: &str = "\
-### Busywork & Maintenance Drag
-Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Flag unrequested helper scripts, speculative configuration knobs, test-only production hooks, or feature flags that no requirement or caller asks for.
-2. Flag defensive boilerplate around impossible states already prevented by types, schemas, or upstream invariants.
-3. Flag ceremonial documentation, internal memos, redundant comments restating obvious code, and non-load-bearing test scaffolding that does not protect real behavior.
-4. Emit `kind: \"churn_bloat\"` for concrete agent busywork or maintenance drag backed by exact code evidence.";
 
 /// Declarative specification parameterizing a [`crate::ShellAgentAnalyzer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,9 +47,32 @@ pub struct AnalyzerSpec {
     pub instructions: &'static str,
     pub requires: Vec<ArtifactKey>,
     pub only_when_security_paths: bool,
+    /// The lens gets a diff that does not fit whole in one prompt in parts, one conversation for
+    /// each part. Without it the lens has one conversation, and its prompt holds the smallest
+    /// files of such a diff whole and the others cut or by name only.
+    pub in_parts: bool,
 }
 
 impl AnalyzerSpec {
+    /// A lens with the full context that runs on each change, in one conversation.
+    #[must_use]
+    pub const fn new(
+        plugin_id: &'static str,
+        name: &'static str,
+        instructions: &'static str,
+        requires: Vec<ArtifactKey>,
+    ) -> Self {
+        Self {
+            plugin_id,
+            name,
+            scope: ContextScope::Full,
+            instructions,
+            requires,
+            only_when_security_paths: false,
+            in_parts: false,
+        }
+    }
+
     /// Returns the adaptive `(primary, routine)` [`ReasoningEffort`] pair for this lens.
     #[must_use]
     pub fn adaptive_reasoning_effort(&self) -> (ReasoningEffort, Option<ReasoningEffort>) {
@@ -103,8 +88,15 @@ impl AnalyzerSpec {
 #[must_use]
 pub fn default_signal_kind_for_plugin(plugin_id: &str) -> PrSignalKind {
     match plugin_id {
-        PLUGIN_ID_INTENT => PrSignalKind::IntentDrift,
-        PLUGIN_ID_ARCHITECTURE => PrSignalKind::ProductRisk,
+        PLUGIN_ID_INTENT | PLUGIN_ID_STAKEHOLDERS | PLUGIN_ID_BRUTAL => PrSignalKind::IntentDrift,
+        PLUGIN_ID_ARCHITECTURE
+        | PLUGIN_ID_QA
+        | PLUGIN_ID_PRODUCT
+        | PLUGIN_ID_ENGINEER
+        | PLUGIN_ID_DESIGN
+        | PLUGIN_ID_VISUAL
+        | PLUGIN_ID_DIFFERENTIAL
+        | PLUGIN_ID_REGRESSION => PrSignalKind::ProductRisk,
         PLUGIN_ID_SIMPLICITY | PLUGIN_ID_BUSYWORK => PrSignalKind::ChurnBloat,
         _ => PrSignalKind::Defect,
     }
@@ -139,6 +131,69 @@ pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
     })
 }
 
+/// Makes the lens `name` from words that a person wrote in a file.
+///
+/// The first heading of the text is the lens title. A name that a built-in lens has is that lens
+/// with other words, so a prompt can be tried without a build.
+///
+/// # Errors
+/// Returns a message if the name is not lower-case letters and digits, the text is empty, or an
+/// artifact key cannot be built.
+pub fn lens_from_text(name: &str, text: &str) -> Result<AnalyzerSpec, String> {
+    let named = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if name.is_empty() || !named {
+        return Err(format!(
+            "lens file name '{name}' must be lower-case letters and digits"
+        ));
+    }
+    let text = text.trim();
+    let title = title_of(text);
+    if title.is_empty() {
+        return Err(format!("lens file '{name}' is empty"));
+    }
+    let key = |key: Result<ArtifactKey, KeyError>| key.map_err(|err| err.to_string());
+    // A lens lives as long as the process, like the built-in ones.
+    let forever = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    Ok(AnalyzerSpec::new(
+        forever(format!("{PLUGIN_ID_PREFIX}{name}")),
+        forever(title.to_owned()),
+        forever(text.to_owned()),
+        vec![key(DiffArtifact::key())?, key(ChangedFilesArtifact::key())?],
+    ))
+}
+
+/// The title of a lens: the first heading of its words.
+fn title_of(words: &str) -> &str {
+    let heading = words.lines().next().unwrap_or_default();
+    heading.trim_start_matches('#').trim()
+}
+
+/// Returns review lenses that run only when requested by name, never by default.
+///
+/// # Errors
+/// Returns an error if an artifact key cannot be built.
+pub fn optional_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
+    let requires = vec![DiffArtifact::key()?, ChangedFilesArtifact::key()?];
+    let lens = |id, words| AnalyzerSpec::new(id, title_of(words), words, requires.clone());
+    Ok(vec![
+        lens(PLUGIN_ID_STAKEHOLDERS, prompt!("lenses/stakeholders.md")),
+        lens(PLUGIN_ID_QA, prompt!("lenses/qa.md")),
+        lens(PLUGIN_ID_PRODUCT, prompt!("lenses/product.md")),
+        lens(PLUGIN_ID_ENGINEER, prompt!("lenses/engineer.md")),
+        lens(PLUGIN_ID_DIFFERENTIAL, prompt!("lenses/differential.md")),
+        lens(PLUGIN_ID_PRESSURE, prompt!("lenses/pressure.md")),
+        lens(PLUGIN_ID_RESEARCH, prompt!("lenses/research.md")),
+        lens(PLUGIN_ID_BRUTAL, prompt!("lenses/brutal.md")),
+        lens(PLUGIN_ID_DESIGN, prompt!("lenses/design.md")),
+        lens(PLUGIN_ID_VISUAL, prompt!("lenses/visual.md")),
+        lens(PLUGIN_ID_ATTACKER, prompt!("lenses/attacker.md")),
+        lens(PLUGIN_ID_REGRESSION, prompt!("lenses/regression.md")),
+        lens(PLUGIN_ID_BUGS, prompt!("lenses/bugs.md")),
+    ])
+}
+
 /// Returns the 7 default review analyzer specifications.
 ///
 /// # Errors
@@ -146,62 +201,57 @@ pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
 pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
     let (diff, files) = (DiffArtifact::key()?, ChangedFilesArtifact::key()?);
     Ok(vec![
-        AnalyzerSpec {
-            plugin_id: PLUGIN_ID_INTENT,
-            name: "Intent, Necessity & Scope",
-            scope: ContextScope::Full,
-            instructions: INTENT_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone()],
-            only_when_security_paths: false,
-        },
-        AnalyzerSpec {
-            plugin_id: PLUGIN_ID_ARCHITECTURE,
-            name: "Architecture, Patterns & Ownership",
-            scope: ContextScope::Full,
-            instructions: ARCHITECTURE_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone()],
-            only_when_security_paths: false,
-        },
+        AnalyzerSpec::new(
+            PLUGIN_ID_INTENT,
+            "Intent, Necessity & Scope",
+            prompt!("lenses/intent.md"),
+            vec![diff.clone(), files.clone()],
+        ),
+        AnalyzerSpec::new(
+            PLUGIN_ID_ARCHITECTURE,
+            "Architecture, Patterns & Ownership",
+            prompt!("lenses/architecture.md"),
+            vec![diff.clone(), files.clone()],
+        ),
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_LOGIC,
             name: "Line-by-Line Logic & Edge Cases",
             scope: ContextScope::LeanOnly,
-            instructions: LOGIC_INSTRUCTIONS,
+            instructions: prompt!("lenses/logic.md"),
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            in_parts: false,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_CONTRACTS,
             name: "Cross-File Contracts, State & Concurrency",
             scope: ContextScope::LeanOnly,
-            instructions: CONTRACTS_INSTRUCTIONS,
+            instructions: prompt!("lenses/contracts.md"),
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            in_parts: false,
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_SECURITY,
             name: "Systems & Security Audit",
             scope: ContextScope::LeanOnly,
-            instructions: SECURITY_INSTRUCTIONS,
+            instructions: prompt!("lenses/security.md"),
             requires: vec![diff.clone(), files.clone()],
             only_when_security_paths: false,
+            in_parts: false,
         },
-        AnalyzerSpec {
-            plugin_id: PLUGIN_ID_SIMPLICITY,
-            name: "Simplicity & Deletion Discipline",
-            scope: ContextScope::Full,
-            instructions: SIMPLICITY_INSTRUCTIONS,
-            requires: vec![diff.clone(), files.clone()],
-            only_when_security_paths: false,
-        },
-        AnalyzerSpec {
-            plugin_id: PLUGIN_ID_BUSYWORK,
-            name: "Busywork & Maintenance Drag",
-            scope: ContextScope::Full,
-            instructions: BUSYWORK_INSTRUCTIONS,
-            requires: vec![diff, files],
-            only_when_security_paths: false,
-        },
+        AnalyzerSpec::new(
+            PLUGIN_ID_SIMPLICITY,
+            "Simplicity & Deletion Discipline",
+            prompt!("lenses/simplicity.md"),
+            vec![diff.clone(), files.clone()],
+        ),
+        AnalyzerSpec::new(
+            PLUGIN_ID_BUSYWORK,
+            "Busywork & Maintenance Drag",
+            prompt!("lenses/busywork.md"),
+            vec![diff, files],
+        ),
     ])
 }
 
@@ -227,6 +277,27 @@ fn resolve_lens_plugin_id(specs: &[AnalyzerSpec], raw: &str) -> Result<&'static 
     Err(format!(
         "unknown review lens '{token}'; valid lenses: {valid}"
     ))
+}
+
+/// Marks the lenses that get a large diff in parts (see [`AnalyzerSpec::in_parts`]). A name is
+/// a lens name as in [`filter_analyzer_specs`], and `all` names every lens.
+///
+/// # Errors
+/// Returns an error if a name is not one of `specs`.
+pub fn lenses_in_parts(specs: &mut [AnalyzerSpec], names: &[String]) -> Result<(), String> {
+    for name in names {
+        if name.trim().eq_ignore_ascii_case("all") {
+            for spec in specs.iter_mut() {
+                spec.in_parts = true;
+            }
+            continue;
+        }
+        let id = resolve_lens_plugin_id(specs, name)?;
+        for spec in specs.iter_mut().filter(|spec| spec.plugin_id == id) {
+            spec.in_parts = true;
+        }
+    }
+    Ok(())
 }
 
 /// Filters analyzer specifications by optional allowlist (`include`) and denylist (`exclude`).
