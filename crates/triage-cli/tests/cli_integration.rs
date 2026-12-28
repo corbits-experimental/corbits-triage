@@ -712,3 +712,52 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn human_feedback_proposes_a_change_without_counting_the_same_result_twice() -> TestResult {
+    let (repo, docs) = create_test_review_repo()?;
+    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
+    let output = run_with_scripted_clients(
+        &ReviewConfig {
+            repo_root: repo.path().to_owned(),
+            output_format: OutputFormat::Json,
+            ..ReviewConfig::default()
+        },
+        &diff,
+    )?;
+    let mut review: serde_json::Value = serde_json::from_str(&output.rendered)?;
+    review
+        .pointer_mut("/findings/0")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("no finding")?
+        .insert("feedback".into(), "false_positive".into());
+    docs.write_file("review.json", &review.to_string())?;
+    let file = docs.path().join("review.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_triage-cli"));
+    command
+        .args([
+            "improve",
+            "--min-samples",
+            "1",
+            "--false-positive-bps",
+            "10000",
+        ])
+        .arg(&file);
+    let report = command.output()?;
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(
+        result
+            .pointer("/proposals/0/proposed_mode")
+            .and_then(serde_json::Value::as_str),
+        Some("shadow")
+    );
+    let repeated = command.arg(file).output()?;
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("Repeated feedback"));
+    Ok(())
+}

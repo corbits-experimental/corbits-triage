@@ -217,6 +217,8 @@ pub enum CliCommand {
     Help(String),
     /// Execute a local pull-request review.
     Review(Box<ReviewConfig>),
+    /// Propose rule changes from human feedback without changing policy.
+    Improve(crate::ImproveConfig),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +239,8 @@ struct Cli {
 enum CliSubcommand {
     /// Execute a local pull-request review
     Review(Box<ReviewConfig>),
+    /// Propose rule changes from human feedback without changing policy.
+    Improve(crate::ImproveConfig),
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
@@ -261,6 +265,9 @@ where
             }
             Ok(CliCommand::Review(config))
         }
+        Ok(Cli {
+            command: Some(CliSubcommand::Improve(config)),
+        }) => Ok(CliCommand::Improve(config)),
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
             if matches!(

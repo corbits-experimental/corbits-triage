@@ -21,6 +21,16 @@ cargo run --release -p triage-cli -- review \
 
 Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), lens selection (`--lenses`, `--disable-lenses`), turn budgets (`--max-turns`, `--steer-turn`, `--wrap-up-turn`, `--verifier-max-turns`), review round caps, and test/Wasm verification commands.
 
+## Improve rules from human feedback
+
+Save the output of `triage-cli review --json`. In the saved file, add a `feedback` field to each finding you checked. Use `accepted`, `fixed` or `false_positive`. Leave unchecked findings unlabelled.
+
+```sh
+triage-cli improve review-1.json review-2.json --min-samples 5 --false-positive-bps 8000
+```
+
+This example proposes moving a rule to shadow mode if at least five findings have labels and at least 80 percent are false positives. Choose both settings for your team. Only combine reports that use the same rule definitions. The command rejects repeated labels for the same finding, subject and revision. It never changes your policy.
+
 ## Workspace
 
 ```text

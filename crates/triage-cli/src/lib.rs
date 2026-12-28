@@ -16,6 +16,9 @@ mod docs;
 mod report;
 pub mod runner;
 
+mod improve;
+pub use improve::ImproveConfig;
+
 pub use cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
 };

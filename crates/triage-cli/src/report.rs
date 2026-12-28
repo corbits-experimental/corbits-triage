@@ -265,6 +265,7 @@ fn render_json_findings(findings_slice: &[BriefFinding<CodePrDomain>]) -> Vec<se
             json!({
                 "kind": bf.finding.ext.kind.as_str(),
                 "rule": bf.finding.rule_id.as_str(),
+                "fingerprint":bf.finding.fingerprint.as_str(),
                 "plugin": bf.finding.rule_id.plugin_prefix(),
                 "severity": bf.finding.ext.severity.as_str(),
                 "confidence_bps": bf.finding.confidence_bps,
@@ -346,6 +347,8 @@ fn render_json_report(
         .collect();
     let hit_tenths = u32::try_from(telemetry.metrics.cache_hit_tenths_pct()).unwrap_or(1_000);
     let payload = json!({
+        "subject":report.subject.as_str(),
+        "revision":report.revision.as_str(),
         "outcome": outcome_label(brief),
         "blocking": brief.is_some_and(|b| b.blocking),
         "verification": verification,

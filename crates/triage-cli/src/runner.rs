@@ -285,6 +285,16 @@ pub fn run_from_env() -> ExitCode {
             print!("{usage}");
             ExitCode::SUCCESS
         }
+        Ok(CliCommand::Improve(config)) => match crate::improve::propose(&config) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliCommand::Review(config)) => match run_review(&config) {
             Ok(output) => {
                 println!("{}", output.rendered);
@@ -384,7 +394,7 @@ pub fn run_review_with_clients(
     execute_review(config, &trigger, &policy, &runtime, started)
 }
 
-fn build_policy(config: &ReviewConfig) -> Policy<CodePrDomain> {
+pub(crate) fn build_policy(config: &ReviewConfig) -> Policy<CodePrDomain> {
     Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
         delivery_mode: config.delivery,
         blocking_policy: config.blocking_policy,
