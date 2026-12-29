@@ -1142,6 +1142,7 @@ version = "0.1.0"
 dependencies = [
  "corbits-core",
  "corbits-core-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

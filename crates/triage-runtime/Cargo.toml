@@ -19,4 +19,5 @@ tokio.workspace = true
 workspace = true
 
 [dev-dependencies]
+rusqlite = "0.37"
 corbits-core-sqlite = { path = "../corbits-core-sqlite" }
