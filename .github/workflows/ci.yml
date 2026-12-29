@@ -17,8 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The sandbox plugins only compile their real code on macOS. Intel,
-        # because the Apple Silicon pool ran out of capacity.
+        # Build the platform-specific Bubblewrap and Seatbelt paths.
         os: [ubuntu-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -37,3 +36,7 @@ jobs:
           -p plugin-dep-delta -p plugin-github -p plugin-review-pack
           -- -D warnings
       - run: cargo test --locked --workspace
+      - if: runner.os == 'Linux'
+        run: command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+      - name: Exercise the platform sandbox
+        run: cargo test --locked -p triage-cli --test cli_integration native_shell -- --ignored

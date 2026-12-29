@@ -13,8 +13,8 @@ use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
 use plugin_git::{GitGatherConfig, GitPluginPack};
 use plugin_github::GitHubPluginPack;
-use plugin_isolation_apple_container::AppleContainerIsolation;
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
+use plugin_isolation_shell::Shell;
 use plugin_review_pack::{AnalyzerSpec, ReasoningStrategy, ReviewPluginPack};
 use triage_git::CodePrDomain;
 use triage_git::domain::{
@@ -490,6 +490,29 @@ fn execute_review(
     )
 }
 
+impl SandboxBackend {
+    /// Open the selected backend without falling back to host execution.
+    ///
+    /// # Errors
+    /// Returns an error when the requested isolation is unavailable.
+    pub fn open(self, repo_root: &Path) -> Result<Arc<dyn Isolation>, CliError> {
+        Ok(match self {
+            Self::Seatbelt => Arc::new(MacOsSeatbeltIsolation::new(repo_root).map_err(|err| {
+                CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
+            })?),
+            Self::Bubblewrap => Arc::new(Shell::bubblewrap(repo_root).map_err(|err| {
+                CliError::Runtime(format!("failed to initialize Bubblewrap: {err}"))
+            })?),
+            Self::Off => {
+                eprintln!(
+                    "Warning: --sandbox off allows model commands to write host files and use the network."
+                );
+                Arc::new(Shell::unrestricted(repo_root))
+            }
+        })
+    }
+}
+
 fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWiring, CliError> {
     let base_url = env_first(&["TRIAGE_API_BASE_URL", "OPENAI_BASE_URL"]).ok_or_else(|| {
         CliError::Config("missing TRIAGE_API_BASE_URL or OPENAI_BASE_URL".to_owned())
@@ -534,25 +557,7 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
             .with_ca_cert(ca_path)
             .map_err(|err| CliError::Config(format!("invalid TRIAGE_CA_CERT: {err}")))?;
     }
-    let isolation: Arc<dyn Isolation> = match config.sandbox {
-        SandboxBackend::Seatbelt => {
-            Arc::new(MacOsSeatbeltIsolation::new(repo_root).map_err(|err| {
-                CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
-            })?)
-        }
-        SandboxBackend::AppleContainer => Arc::new(
-            AppleContainerIsolation::new(
-                repo_root,
-                &config.container_image,
-                AppleContainerIsolation::default_policy(),
-            )
-            .map_err(|err| {
-                CliError::Runtime(format!(
-                    "failed to initialize Apple container sandbox: {err}"
-                ))
-            })?,
-        ),
-    };
+    let isolation = config.sandbox.open(repo_root)?;
 
     Ok(
         RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
@@ -571,6 +576,7 @@ fn build_engine(
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
         runtime.model.clone(),
     )
+    .with_allow_network(config.sandbox == SandboxBackend::Off)
     .with_agent_config(agent_config)
     .with_verifier_max_turns(runtime.turn_budget.verifier_max_turns)
     .with_reasoning_strategy(runtime.reasoning);
@@ -592,7 +598,7 @@ fn build_engine(
         ))?
         .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
     if config.gather_packs.dep_delta {
-        let probe_host = matches!(config.sandbox, SandboxBackend::Seatbelt);
+        let probe_host = !matches!(config.sandbox, SandboxBackend::Bubblewrap);
         engine =
             engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }

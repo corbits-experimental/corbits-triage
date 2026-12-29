@@ -19,7 +19,7 @@ cargo run --release -p triage-cli -- review \
   --head HEAD
 ```
 
-Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Apple `container` microVMs (`--sandbox apple-container`), lens selection (`--lenses`, `--disable-lenses`), turn budgets (`--max-turns`, `--steer-turn`, `--wrap-up-turn`, `--verifier-max-turns`), review round caps, and test/Wasm verification commands.
+Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local models (vLLM, LM Studio, Qwen), private CA certs, Linux and macOS sandboxes, lens selection (`--lenses`, `--disable-lenses`), turn budgets (`--max-turns`, `--steer-turn`, `--wrap-up-turn`, `--verifier-max-turns`), review round caps, and test/Wasm verification commands.
 
 ## Workspace
 
@@ -37,8 +37,8 @@ crates/
 ├── plugin-review-pack/                 L2: multi-lens analyzers, verifier, and brief synthesizer
 ├── plugin-github/                      L2: GitHub router, review round cap, and action planner
 ├── plugin-isolation-seatbelt/          L2: macOS Seatbelt sandbox plugin
-├── plugin-isolation-apple-container/   L2: Apple container Linux microVM plugin
+├── plugin-isolation-shell/             L2: Linux Bubblewrap and explicit host execution
 └── triage-cli/                         L3: CLI runner and report output
 ```
 
-Reviews isolate analyzer shell commands with macOS Seatbelt by default or Apple `container` Linux microVMs (`--sandbox apple-container`). Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`, including dev- and build-dependencies.
+Reviews use Bubblewrap on Linux and Seatbelt on macOS. Seven pure crates (`triage-proto`, `triage-git`, `triage-llm`, `plugin-docs`, `plugin-dep-delta`, `plugin-github`, `plugin-review-pack`) compile to `wasm32-unknown-unknown` with `--no-default-features`. `crates/triage-cli/tests/workspace_boundaries.rs` enforces every layer boundary via `cargo metadata`, including dev- and build-dependencies.

@@ -153,12 +153,16 @@ struct TempWorkspace {
 
 impl TempWorkspace {
     fn create(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::create_in(&std::env::temp_dir(), label)
+    }
+
+    fn create_in(parent: &Path, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let pid = std::process::id();
         let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!("triage-cli-{label}-{pid}-{nanos}-{seq}"));
+        let root = parent.join(format!("triage-cli-{label}-{pid}-{nanos}-{seq}"));
         fs::create_dir_all(&root)?;
         Ok(Self { root })
     }
@@ -710,5 +714,53 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
             .is_some_and(|b| b.blocking),
         "--advisory-only must keep blocking=false even on Critical findings"
     );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires native sandbox permissions"]
+fn native_shell_reads_history_and_blocks_workspace_writes_and_network() -> TestResult {
+    use triage_cli::SandboxBackend;
+    use triage_llm::IsolatedCommand;
+    let (repo, _docs) = create_test_review_repo()?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let connect = IsolatedCommand::new(format!(
+        "/bin/bash -c 'echo test >/dev/tcp/127.0.0.1/{}'",
+        listener.local_addr()?.port()
+    ));
+    let write = IsolatedCommand::new("touch review-probe");
+    let shell = SandboxBackend::default().open(repo.path())?;
+    let git = shell.exec(&IsolatedCommand::new(
+        "git diff HEAD~1 HEAD -- src/config.rs",
+    ))?;
+    assert!(git.stdout.contains("return 0;"), "{}", git.stderr);
+    assert_ne!(shell.exec(&write)?.exit_code, 0);
+    assert!(!repo.path().join("review-probe").exists());
+    assert_ne!(shell.exec(&connect)?.exit_code, 0);
+    let scratch = shell.exec(&IsolatedCommand::new(
+        r#"echo ok > "$HOME/probe" && cat "$HOME/probe""#,
+    ))?;
+    assert_eq!(scratch.stdout.trim(), "ok", "{}", scratch.stderr);
+    // A different review may store its checkpoints in the system temp directory.
+    let other = TempWorkspace::create_in(Path::new("/tmp"), "neighbor")?;
+    let checkpoint = other.path().join("reviews.sqlite3");
+    fs::write(&checkpoint, b"saved")?;
+    let path = checkpoint.display();
+    let read = shell.exec(&IsolatedCommand::new(format!("cat {path}")))?;
+    let overwrite = shell.exec(&IsolatedCommand::new(format!("echo modified > {path}")))?;
+    assert_ne!(read.exit_code, 0);
+    assert_ne!(overwrite.exit_code, 0);
+    assert_eq!(fs::read(&checkpoint)?, b"saved");
+    let host = SandboxBackend::Off.open(repo.path())?;
+    assert_eq!(host.exec(&connect)?.exit_code, 0);
+    assert_eq!(host.exec(&write)?.exit_code, 0);
+    assert!(repo.path().join("review-probe").is_file());
+    let unsupported = if cfg!(target_os = "linux") {
+        SandboxBackend::Seatbelt
+    } else {
+        SandboxBackend::Bubblewrap
+    };
+    assert!(unsupported.open(repo.path()).is_err());
     Ok(())
 }

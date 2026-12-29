@@ -14,9 +14,11 @@ pub enum NetworkPolicy {
     Allowlist(Vec<String>),
     /// General public internet egress with RFC 1918, link-local, and cloud metadata IPs blocked by the [`Isolation`] backend or proxy.
     PublicNoPrivateIps,
+    /// The operator explicitly disabled the sandbox. The process can access the host.
+    Unrestricted,
 }
 
-/// Read-only isolation policy granted and enforced by an [`Isolation`] backend.
+/// Execution policy reported by an [`Isolation`] backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationPolicy {
     /// Whether ephemeral scratch space (such as `/tmp`) is writable while the repo stays read-only.

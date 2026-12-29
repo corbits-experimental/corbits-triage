@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use clap::builder::{BoolValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
-use plugin_isolation_apple_container::DEFAULT_CONTAINER_IMAGE;
 use plugin_review_pack::{
     AnalyzerSpec, ReasoningStrategy, default_analyzer_specs, filter_analyzer_specs,
 };
@@ -25,14 +24,18 @@ pub enum OutputFormat {
     Json,
 }
 
+#[derive(clap::ValueEnum)]
 /// L2 command isolation backend for executing analyzer shell commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxBackend {
     /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
-    #[default]
+    #[cfg_attr(not(target_os = "linux"), default)]
     Seatbelt,
-    /// Ephemeral Linux microVM managed via Apple's `container` CLI.
-    AppleContainer,
+    /// Linux namespaces managed by Bubblewrap.
+    #[cfg_attr(target_os = "linux", default)]
+    Bubblewrap,
+    /// Allow host filesystem and network access. Use only with trusted code.
+    Off,
 }
 
 /// Optional Stage 2 gather-pack toggles for [`ReviewConfig`].
@@ -126,21 +129,9 @@ pub struct ReviewConfig {
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
     #[command(flatten)]
     pub gather_packs: GatherPacksConfig,
-    /// Command isolation backend (`seatbelt` or `apple-container`).
-    #[arg(
-        long = "sandbox",
-        default_value = "seatbelt",
-        value_parser = PossibleValuesParser::new(["seatbelt", "apple-container"])
-            .try_map(|raw| parse_sandbox_backend(&raw)),
-    )]
+    /// Command isolation backend.
+    #[arg(long, value_enum, default_value_t)]
     pub sandbox: SandboxBackend,
-    /// OCI container image used when `--sandbox apple-container` is selected.
-    #[arg(
-        long = "container-image",
-        value_name = "IMAGE",
-        default_value = DEFAULT_CONTAINER_IMAGE
-    )]
-    pub container_image: String,
     /// Pull-request review round number (`>= 1`).
     #[arg(
         long = "review-round",
@@ -196,8 +187,7 @@ impl Default for ReviewConfig {
             lenses: None,
             disable_lenses: None,
             gather_packs: GatherPacksConfig::default(),
-            sandbox: SandboxBackend::Seatbelt,
-            container_image: DEFAULT_CONTAINER_IMAGE.to_owned(),
+            sandbox: SandboxBackend::default(),
             review_round: 1,
             max_review_rounds: Some(2),
             max_turns: None,
@@ -295,16 +285,6 @@ fn parse_delivery_mode(raw: &str) -> Result<PrDeliveryMode, String> {
         "none" => Ok(PrDeliveryMode::None),
         other => Err(format!(
             "invalid --delivery '{other}'; expected both, inline, summary, or none"
-        )),
-    }
-}
-
-fn parse_sandbox_backend(raw: &str) -> Result<SandboxBackend, String> {
-    match raw {
-        "seatbelt" => Ok(SandboxBackend::Seatbelt),
-        "apple-container" => Ok(SandboxBackend::AppleContainer),
-        other => Err(format!(
-            "invalid --sandbox '{other}'; expected seatbelt or apple-container"
         )),
     }
 }
@@ -484,22 +464,8 @@ mod tests {
             Err(CliError::Args(_))
         ));
         assert!(matches!(
-            parse_args([
-                "review",
-                "--sandbox",
-                "apple-container",
-                "--container-image",
-                "rust:slim"
-            ])?,
-            CliCommand::Review(cfg)
-                if cfg.sandbox == SandboxBackend::AppleContainer
-                    && cfg.container_image == "rust:slim"
-        ));
-        assert!(matches!(
-            parse_args(["review", "--sandbox", "seatbelt"])?,
-            CliCommand::Review(cfg)
-                if cfg.sandbox == SandboxBackend::Seatbelt
-                    && cfg.container_image == DEFAULT_CONTAINER_IMAGE
+            parse_args(["review", "--sandbox", "off"])?,
+            CliCommand::Review(cfg) if cfg.sandbox == SandboxBackend::Off
         ));
         assert!(matches!(
             parse_args(["review", "--sandbox", "docker"]),

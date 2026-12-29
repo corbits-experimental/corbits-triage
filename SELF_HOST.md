@@ -5,10 +5,7 @@ This guide covers running Corbits Triage reviews locally or in CI against cloud 
 ## Requirements
 
 - Rust toolchain 1.91 or newer (`Cargo.toml` uses Rust edition 2024 and sets `rust-version = "1.91"`).
-- macOS for local command isolation:
-  - `plugin-isolation-seatbelt` (`--sandbox seatbelt`, default) requires `/usr/bin/sandbox-exec`.
-  - `plugin-isolation-apple-container` (`--sandbox apple-container`) requires the Apple `container` CLI at `/opt/homebrew/bin/container` or `/usr/local/bin/container`.
-- Non-macOS hosts fail closed with `IsolationError::Unavailable` rather than running analyzer commands unsandboxed.
+- Install Bubblewrap at `/usr/bin/bwrap` on Linux with user namespaces available. On macOS, use the built-in `/usr/bin/sandbox-exec`.
 - Any operating system (macOS, Linux, or Windows) can compile the seven pure workspace crates to `wasm32-unknown-unknown`.
 
 ## Running against an OpenAI-compatible endpoint
@@ -58,25 +55,11 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 
 ## Choosing a sandbox backend
 
-Analyzers and the verifier inspect the repository with read-only shell commands. Every review runs those commands inside an L2 isolation plugin:
+Linux selects `--sandbox bubblewrap`. macOS selects `--sandbox seatbelt`. Both backends allow Git history and read-only checkout access, clear the command environment and deny external network access. Linux gives each review a private scratch directory. Keep secrets out of the checkout.
 
-- `--sandbox seatbelt` (default, `plugin-isolation-seatbelt`): Uses macOS `/usr/bin/sandbox-exec`. The profile allows read-only access to the repository, denies network egress, denies `$HOME` reads, and clears the child environment to `PATH`, `LANG`, `LC_ALL`, `HOME=/tmp`, and `TMPDIR=/tmp`.
-- `--sandbox apple-container` (`plugin-isolation-apple-container`): Launches one ephemeral Linux microVM per review with Apple's `container` CLI (`--network none`, `--read-only`, `--tmpfs /tmp`, and a read-only bind mount of the repository at `/workspace`). Pass `--container-image <IMAGE>` to override the default `debian:bookworm-slim` image. For full shell inspection, `--container-image` must provide `git` (and optionally `rg` and `python3`); bare `debian:bookworm-slim` does not pre-install `git`. The microVM is removed with `container rm -f` when the review exits.
+If the selected backend cannot run, the review stops. On Linux, check that the host allows Bubblewrap to create user namespaces.
 
-```sh
-cargo run --release -p triage-cli -- review \
-  --repo /path/to/repo \
-  --sandbox apple-container \
-  --container-image debian:bookworm-slim
-```
-
-Both isolation plugins enforce the same defaults:
-
-- Read-only repository access with zero writes to the workspace.
-- Zero network egress from sandboxed commands.
-- Zero host secrets or API keys exposed inside the sandbox environment.
-- Bounded per-command execution (30-second default timeout and 64 KiB combined stdout/stderr capture limit).
-- Fail-closed startup: unsupported operating systems or missing sandbox binaries return `IsolationError::Unavailable` instead of running commands unsandboxed.
+Use `--sandbox off` only for trusted reviews. Commands run with your account's file and network access. They can edit the checkout, read secrets and contact external services. Triage clears inherited environment variables before starting the shell.
 
 ## Review round caps, context inputs, and output formats
 

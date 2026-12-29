@@ -2,7 +2,7 @@
 //!
 //! Wires L2 plugin packs (`plugin-git`, `plugin-docs`, `plugin-dep-delta`,
 //! `plugin-code-graph`, `plugin-review-pack`, `plugin-github`,
-//! `plugin-isolation-seatbelt`, `plugin-isolation-apple-container`) into
+//! `plugin-isolation-seatbelt`, `plugin-isolation-shell`) into
 //! [`triage_proto::engine::TriageEngine`] with synchronous OpenAI-compatible
 //! inference and isolated command execution.
 #![expect(
@@ -19,10 +19,10 @@ pub mod runner;
 pub use cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
 };
-pub use plugin_isolation_apple_container::{AppleContainerIsolation, DEFAULT_CONTAINER_IMAGE};
 pub use plugin_isolation_seatbelt::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SHELL_TIMEOUT, MacOsSeatbeltIsolation,
 };
+pub use plugin_isolation_shell::Shell;
 pub use plugin_review_pack::ReasoningStrategy;
 pub use runner::{
     CliError, CliReviewOutput, CountingLlmClient, InferenceMetrics, run_from_env, run_review,

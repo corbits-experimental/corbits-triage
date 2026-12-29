@@ -426,7 +426,7 @@ fn boundary_validator_accepts_allowlisted_graph() {
             ],
         ),
         pkg(
-            "plugin-isolation-apple-container",
+            "plugin-isolation-shell",
             vec![workspace_dep("triage-proto")],
         ),
         pkg(
@@ -446,7 +446,7 @@ fn boundary_validator_accepts_allowlisted_graph() {
                 workspace_dep("triage-llm"),
                 workspace_dep("plugin-code-graph"),
                 workspace_dep("plugin-isolation-seatbelt"),
-                workspace_dep("plugin-isolation-apple-container"),
+                workspace_dep("plugin-isolation-shell"),
                 workspace_dep("plugin-review-pack"),
                 external_dep("clap"),
             ],
@@ -522,7 +522,7 @@ fn boundary_validator_rejects_synthetic_violations() {
             ],
         ),
         pkg(
-            "plugin-isolation-apple-container",
+            "plugin-isolation-shell",
             vec![
                 workspace_dep("triage-proto"),
                 workspace_dep("plugin-isolation-seatbelt"),
@@ -538,7 +538,7 @@ fn boundary_validator_rejects_synthetic_violations() {
         msg.contains("L2 crate 'plugin-isolation-seatbelt'") && msg.contains("serde")
     }));
     assert!(violations.iter().any(|msg| {
-        msg.contains("L2 isolation crate 'plugin-isolation-apple-container'")
+        msg.contains("L2 isolation crate 'plugin-isolation-shell'")
             && msg.contains("plugin-isolation-seatbelt")
     }));
 
