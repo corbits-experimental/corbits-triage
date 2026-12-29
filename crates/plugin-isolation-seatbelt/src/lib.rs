@@ -4,27 +4,28 @@
 //! bounded stdout/stderr capture, and wall-clock timeout termination with child reaping.
 //! Fails closed with [`IsolationError::Unavailable`] on non-macOS hosts.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use triage_process::worktree::{canonical_home, resolve_worktree_git_dirs};
 
 use triage_proto::isolation::{
     IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy, NetworkPolicy,
 };
 
-/// Default per-command execution timeout (30 seconds).
-pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// No implicit command deadline.
+pub const DEFAULT_SHELL_TIMEOUT: Duration = Duration::MAX;
 
-/// Default combined stdout/stderr capture cap (64 KiB).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Capture full command output unless configured otherwise.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = usize::MAX;
 
 /// Concrete L2 [`Isolation`] plugin backed by macOS `/usr/bin/sandbox-exec`.
 #[derive(Debug, Clone)]
 pub struct MacOsSeatbeltIsolation {
     repo_root: PathBuf,
     cwd: PathBuf,
+    scratch: std::sync::Arc<triage_process::Scratch>,
     timeout: Duration,
     max_output_bytes: usize,
 }
@@ -60,6 +61,7 @@ impl MacOsSeatbeltIsolation {
         Ok(Self {
             cwd: canonical.clone(),
             repo_root: canonical,
+            scratch: std::sync::Arc::new(triage_process::Scratch::new()?),
             timeout: DEFAULT_SHELL_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         })
@@ -110,6 +112,7 @@ impl MacOsSeatbeltIsolation {
     /// linked-worktree git directories cannot be resolved.
     pub fn build_seatbelt_profile(&self) -> Result<String, IsolationError> {
         let escaped_root = escape_sbpl_path(&self.repo_root)?;
+        let scratch = escape_sbpl_path(self.scratch.path())?;
         let home_path = canonical_home();
         let home_deny = home_path
             .as_deref()
@@ -118,7 +121,12 @@ impl MacOsSeatbeltIsolation {
                 format!("(deny file-read* (subpath \"{escaped_home}\"))\n")
             });
 
-        let worktree_dirs = resolve_worktree_git_dirs(&self.repo_root, home_path.as_deref())?;
+        let worktree_dirs: std::collections::BTreeSet<_> =
+            resolve_worktree_git_dirs(&self.repo_root, home_path.as_deref())?
+                .into_iter()
+                .flatten()
+                .filter(|dir| !dir.starts_with(&self.repo_root))
+                .collect();
         let mut extra_read_rules = String::new();
         let mut extra_write_denies = String::new();
         for dir in &worktree_dirs {
@@ -166,12 +174,10 @@ impl MacOsSeatbeltIsolation {
                (subpath \"/private/etc\")\n\
                (subpath \"/etc\")\n\
                (subpath \"/private/var/db\")\n\
-               (subpath \"/private/tmp\")\n\
-               (subpath \"/tmp\")\n\
+               (subpath \"{scratch}\")\n\
                (subpath \"/dev\"))\n\
              (allow file-write*\n\
-               (subpath \"/private/tmp\")\n\
-               (subpath \"/tmp\")\n\
+               (subpath \"{scratch}\")\n\
                (literal \"/dev/null\")\n\
                (literal \"/dev/zero\"))\n\
              (deny file-write* (subpath \"{escaped_root}\"))\n\
@@ -230,95 +236,6 @@ fn resolve_safe_cwd(repo_root: &Path, candidate: &Path) -> Result<PathBuf, Isola
         )));
     }
     Ok(canonical)
-}
-
-fn canonical_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    fs::canonicalize(home).ok()
-}
-
-fn resolve_relative_or_abs(base: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
-fn read_git_pointer(file: &Path) -> Result<String, IsolationError> {
-    fs::read_to_string(file).map_err(|err| {
-        IsolationError::Io(format!(
-            "failed to read git worktree file '{}': {err}",
-            file.display()
-        ))
-    })
-}
-
-fn resolve_git_metadata_dir(
-    pointer: &Path,
-    target: &Path,
-    home_path: Option<&Path>,
-) -> Result<PathBuf, IsolationError> {
-    let dir = fs::canonicalize(target).map_err(|err| {
-        IsolationError::Io(format!(
-            "'{}' points to git directory '{}', which cannot be resolved: {err}",
-            pointer.display(),
-            target.display()
-        ))
-    })?;
-    let is_git_dir = dir.join("HEAD").is_file()
-        && (dir.join("objects").is_dir() || dir.join("commondir").is_file());
-    if !is_git_dir || dir.parent().is_none() || home_path == Some(dir.as_path()) {
-        return Err(IsolationError::InvalidCommand(format!(
-            "'{}' points to '{}', which is not a usable git directory",
-            pointer.display(),
-            dir.display()
-        )));
-    }
-    Ok(dir)
-}
-
-/// Returns git directories outside `repo_root` that a linked worktree needs to read.
-fn resolve_worktree_git_dirs(
-    repo_root: &Path,
-    home_path: Option<&Path>,
-) -> Result<BTreeSet<PathBuf>, IsolationError> {
-    let mut dirs = BTreeSet::new();
-    let dot_git = repo_root.join(".git");
-    if !dot_git.is_file() {
-        return Ok(dirs);
-    }
-    let raw = read_git_pointer(&dot_git)?;
-    let gitdir_raw = raw
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gitdir:"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            IsolationError::InvalidCommand(format!(
-                "'{}' has no 'gitdir:' entry",
-                dot_git.display()
-            ))
-        })?;
-    let gitdir = resolve_git_metadata_dir(
-        &dot_git,
-        &resolve_relative_or_abs(repo_root, gitdir_raw),
-        home_path,
-    )?;
-
-    let commondir_file = gitdir.join("commondir");
-    if commondir_file.is_file() {
-        let common_raw = read_git_pointer(&commondir_file)?;
-        dirs.insert(resolve_git_metadata_dir(
-            &commondir_file,
-            &resolve_relative_or_abs(&gitdir, common_raw.trim()),
-            home_path,
-        )?);
-    }
-    dirs.insert(gitdir);
-    dirs.retain(|dir| !dir.starts_with(repo_root));
-    Ok(dirs)
 }
 
 fn escape_sbpl_path(path: &Path) -> Result<String, IsolationError> {
@@ -405,8 +322,8 @@ mod macos {
             .env("PATH", SANDBOX_PATH)
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
-            .env("HOME", "/tmp")
-            .env("TMPDIR", "/tmp")
+            .env("HOME", sandbox.scratch.path())
+            .env("TMPDIR", sandbox.scratch.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

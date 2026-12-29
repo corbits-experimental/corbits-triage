@@ -598,7 +598,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-isolation-apple-container"
+name = "plugin-isolation-seatbelt"
 version = "0.1.0"
 dependencies = [
  "triage-process",
@@ -606,7 +606,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-isolation-seatbelt"
+name = "plugin-isolation-shell"
 version = "0.1.0"
 dependencies = [
  "triage-process",
@@ -1048,8 +1048,8 @@ dependencies = [
  "plugin-docs",
  "plugin-git",
  "plugin-github",
- "plugin-isolation-apple-container",
  "plugin-isolation-seatbelt",
+ "plugin-isolation-shell",
  "plugin-review-pack",
  "serde",
  "serde_json",

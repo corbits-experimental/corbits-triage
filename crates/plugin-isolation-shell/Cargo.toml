@@ -1,17 +1,17 @@
 [package]
-name = "plugin-isolation-apple-container"
+name = "plugin-isolation-shell"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 repository.workspace = true
-description = "L2 Apple container Linux microVM isolation plugin for Triage"
+description = "L2 Bubblewrap and explicit local execution for Triage"
 
 [dependencies]
 triage-proto = { path = "../triage-proto" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 triage-process = { path = "../triage-process" }
 
 [lints]
