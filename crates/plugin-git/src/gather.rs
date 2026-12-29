@@ -26,20 +26,14 @@ use triage_proto::stages::{GatherPlugin, RunMeta};
 use crate::flowchart::{build_mermaid_flowchart, path_area};
 use crate::{PLUGIN_ID, PLUGIN_VERSION};
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v9";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-git:gather:v10";
 const CLUSTERS_SECTION_TITLE: &str = "Change Clusters";
 const DEFAULT_DIFF_CONTEXT_LINES: u32 = 3;
-/// Default upper bound on inline-parsed unified `git diff` bytes (64 MiB) when `max_diff_bytes` is `None`.
-pub const DEFAULT_MAX_DIFF_BYTES: usize = 64 * 1024 * 1024;
+/// By default gather the entire patch.
+pub const DEFAULT_MAX_DIFF_BYTES: usize = usize::MAX;
 const LINEAGE_SECTION_TITLE: &str = "Git & Stack Lineage";
-const MAX_CLUSTER_FILES: usize = 12;
-const MAX_CLUSTERS: usize = 24;
-const MAX_LINEAGE_COMMITS: usize = 30;
-const MAX_STACK_FILES: usize = 40;
 const MIN_FILES_FOR_CLUSTERS: usize = 16;
 const WIDE_DIFF_CONTEXT_LINES: u32 = 10;
-const WIDE_DIFF_MAX_BYTES: usize = 128 * 1024;
-const WIDE_DIFF_MAX_FILES: usize = 60;
 
 /// Optional resource limits for [`GitContextGatherPlugin`] (`max_diff_bytes: None` defaults to
 /// [`DEFAULT_MAX_DIFF_BYTES`]; `max_flowchart_nodes: None` = unlimited).
@@ -160,7 +154,8 @@ impl GatherPlugin<CodePrDomain> for GitContextGatherPlugin {
         let changed_files = extract_changed_files(&parsed);
         let flowchart = build_mermaid_flowchart(&changed_files, self.config.max_flowchart_nodes);
         let diff_artifact = DiffArtifact {
-            base_ref: r.base_ref.clone(),
+            // Use exactly the same comparison in the map, including shallow clones.
+            base_ref: diff_base,
             head_ref: r.head_ref.clone(),
             diff: parsed,
         };
@@ -190,20 +185,14 @@ fn gather_parsed_diff(
     head_ref: &str,
     max_diff_bytes: usize,
 ) -> Result<ParsedDiff, StageError> {
-    let wide_cap = max_diff_bytes.min(WIDE_DIFF_MAX_BYTES);
     match git_diff_bounded_with_context(
         repo_root,
         diff_base,
         head_ref,
         WIDE_DIFF_CONTEXT_LINES,
-        wide_cap,
+        max_diff_bytes,
     ) {
-        Ok(raw_diff) => {
-            let parsed = parse_unified_diff(&raw_diff);
-            if parsed.files.len() <= WIDE_DIFF_MAX_FILES {
-                return Ok(parsed);
-            }
-        }
+        Ok(raw_diff) => return Ok(parse_unified_diff(&raw_diff)),
         Err(GitError::OutputLimitExceeded { .. }) => {}
         Err(err) => return Err(StageError::execution("gather", err.to_string())),
     }
@@ -286,13 +275,11 @@ fn build_clusters(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let extra_clusters = clusters.len().saturating_sub(MAX_CLUSTERS);
     let mut out = String::new();
-    for (name, adds, dels, files) in clusters.into_iter().take(MAX_CLUSTERS) {
+    for (name, adds, dels, files) in clusters {
         let file_word = if files.len() == 1 { "file" } else { "files" };
         let listed = files
             .iter()
-            .take(MAX_CLUSTER_FILES)
             .map(|f| {
                 format!(
                     "`{}` (+{}/-{})",
@@ -303,25 +290,12 @@ fn build_clusters(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let extra = files.len().saturating_sub(MAX_CLUSTER_FILES);
-        if extra > 0 {
-            let _ = writeln!(
-                out,
-                "- **{}** ({} {file_word}, +{adds}/-{dels}): {listed}, +{extra} more",
-                sanitize_line(&name),
-                files.len(),
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "- **{}** ({} {file_word}, +{adds}/-{dels}): {listed}",
-                sanitize_line(&name),
-                files.len(),
-            );
-        }
-    }
-    if extra_clusters > 0 {
-        let _ = writeln!(out, "- ... and {extra_clusters} more change cluster(s)");
+        let _ = writeln!(
+            out,
+            "- **{}** ({} {file_word}, +{adds}/-{dels}): {listed}",
+            sanitize_line(&name),
+            files.len(),
+        );
     }
     (
         artifact,
@@ -461,7 +435,7 @@ fn gather_stack(repo_root: &Path, artifact: &mut LineageArtifact, unresolved: &m
             artifact.stack_merge_base_sha = Some(stack_mb);
             artifact.stack_commit_count = stack_count;
             artifact.stack_changed_file_count = all_files.len();
-            artifact.stack_changed_files = all_files.into_iter().take(MAX_STACK_FILES).collect();
+            artifact.stack_changed_files = all_files;
         }
     }
 }
@@ -491,7 +465,7 @@ fn list_lineage_commits(
     from_ref: &str,
     to_ref: &str,
 ) -> Result<Vec<LineageCommit>, GitError> {
-    let commits = git_log_oneline(repo_root, from_ref, to_ref, MAX_LINEAGE_COMMITS)?;
+    let commits = git_log_oneline(repo_root, from_ref, to_ref)?;
     Ok(commits
         .into_iter()
         .map(|(short_sha, subject)| LineageCommit { short_sha, subject })

@@ -26,7 +26,7 @@ pub enum OutputFormat {
 
 #[derive(clap::ValueEnum)]
 /// L2 command isolation backend for executing analyzer shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SandboxBackend {
     /// macOS `/usr/bin/sandbox-exec` (`Seatbelt`) profile isolation.
     #[cfg_attr(not(target_os = "linux"), default)]
@@ -39,7 +39,7 @@ pub enum SandboxBackend {
 }
 
 /// Optional Stage 2 gather-pack toggles for [`ReviewConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 pub struct GatherPacksConfig {
     /// Disable Stage 2 dependency manifest delta gatherer.
     #[arg(long = "no-dep-delta", action = ArgAction::SetFalse)]
@@ -59,7 +59,8 @@ impl Default for GatherPacksConfig {
 }
 
 /// Configuration for executing one local PR review via `triage-cli review`.
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
+#[derive(Debug, Clone, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "Independent CLI switches")]
 pub struct ReviewConfig {
     /// Local git repository root.
     #[arg(long = "repo", default_value = ".")]
@@ -79,6 +80,13 @@ pub struct ReviewConfig {
     /// Optional directory containing `.md` or `.txt` specification files.
     #[arg(long)]
     pub docs_dir: Option<PathBuf>,
+    /// Keep this review in memory only.
+    #[arg(long, conflicts_with = "checkpoint_dir")]
+    pub ephemeral: bool,
+    /// Override the directory for private review state outside the checkout.
+    #[serde(skip)]
+    #[arg(long, value_name = "DIR")]
+    pub checkpoint_dir: Option<PathBuf>,
     /// Comment delivery mode (`both`, `inline`, `summary`, or `none`).
     #[arg(
         long,
@@ -141,18 +149,18 @@ pub struct ReviewConfig {
     )]
     pub review_round: u32,
     /// Maximum automatic review rounds before human handoff (`0` = unlimited).
-    #[arg(long = "max-review-rounds", value_name = "N", default_value = "2")]
+    #[arg(long = "max-review-rounds", value_name = "N")]
     pub max_review_rounds: Option<u32>,
-    /// Maximum shell tool turns per analyzer run (`0` = unlimited, default `50`).
+    /// Maximum shell tool turns per analyzer run (`0` = unlimited, the default).
     #[arg(long = "max-turns", value_name = "N")]
     pub max_turns: Option<u32>,
-    /// Completed-turn milestone for the soft check-in prompt (`0` = disabled, default `25` on `50`).
+    /// Completed-turn milestone for the soft check-in prompt (`0` = disabled, derived from an explicit limit).
     #[arg(long = "steer-turn", value_name = "N")]
     pub steer_turn: Option<u32>,
-    /// Completed-turn milestone for the wrap-up warning prompt (`0` = disabled, default `45` on `50`).
+    /// Completed-turn milestone for the wrap-up warning prompt (`0` = disabled, derived from an explicit limit).
     #[arg(long = "wrap-up-turn", value_name = "N")]
     pub wrap_up_turn: Option<u32>,
-    /// Maximum shell tool turns for the skeptic verifier (`0` = unlimited, default `25`).
+    /// Maximum shell tool turns for the skeptic verifier (`0` = unlimited, inherits the analyzer setting by default).
     #[arg(long = "verifier-max-turns", value_name = "N")]
     pub verifier_max_turns: Option<u32>,
     /// Emit structured JSON report instead of Markdown.
@@ -163,8 +171,9 @@ pub struct ReviewConfig {
         default_missing_value = "true",
         value_parser = bool_flag_parser(OutputFormat::Json, OutputFormat::Markdown),
     )]
+    #[serde(skip)]
     pub output_format: OutputFormat,
-    /// Exit 0 even if one or more analyzer lenses fail during the review.
+    /// Exit 0 even if analysis, verification or briefing is incomplete.
     #[arg(long = "allow-partial")]
     pub allow_partial: bool,
 }
@@ -178,6 +187,8 @@ impl Default for ReviewConfig {
             pr_title: None,
             pr_body_file: None,
             docs_dir: None,
+            checkpoint_dir: None,
+            ephemeral: false,
             delivery: PrDeliveryMode::Both,
             reasoning_effort: None,
             blocking_policy: PrBlockingPolicy::EscalateCritical,
@@ -189,7 +200,7 @@ impl Default for ReviewConfig {
             gather_packs: GatherPacksConfig::default(),
             sandbox: SandboxBackend::default(),
             review_round: 1,
-            max_review_rounds: Some(2),
+            max_review_rounds: None,
             max_turns: None,
             steer_turn: None,
             wrap_up_turn: None,
@@ -200,6 +211,16 @@ impl Default for ReviewConfig {
     }
 }
 
+/// A review previously stored by this CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SavedReview {
+    pub run_id: String,
+    #[arg(long, value_name = "DIR")]
+    pub checkpoint_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -207,6 +228,10 @@ pub enum CliCommand {
     Help(String),
     /// Execute a local pull-request review.
     Review(Box<ReviewConfig>),
+    /// Continue an interrupted review using the original settings.
+    Resume(SavedReview),
+    /// Read a completed review without running any tools or models.
+    Show(SavedReview),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +252,10 @@ struct Cli {
 enum CliSubcommand {
     /// Execute a local pull-request review
     Review(Box<ReviewConfig>),
+    /// Continue an interrupted review using the original settings.
+    Resume(SavedReview),
+    /// Read a completed review without running any tools or models.
+    Show(SavedReview),
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
@@ -251,6 +280,12 @@ where
             }
             Ok(CliCommand::Review(config))
         }
+        Ok(Cli {
+            command: Some(CliSubcommand::Resume(run)),
+        }) => Ok(CliCommand::Resume(run)),
+        Ok(Cli {
+            command: Some(CliSubcommand::Show(run)),
+        }) => Ok(CliCommand::Show(run)),
         Ok(Cli { command: None }) => Ok(CliCommand::Help(Cli::command().render_help().to_string())),
         Err(err)
             if matches!(

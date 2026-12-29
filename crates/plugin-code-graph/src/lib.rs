@@ -19,9 +19,9 @@ use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
 };
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
 use crate::callees::{
@@ -37,13 +37,9 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v9";
-const MAX_DIFF_NAMES_BYTES: usize = 1024 * 1024;
-const MAX_LS_TREE_BYTES: usize = 256 * 1024;
-const MAX_PARSED_SOURCE_FILES: usize = 64;
-const MAX_SIBLING_DIR_LOOKUPS: usize = 16;
-const MAX_SIBLING_FILES: usize = 6;
-pub(crate) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v11";
+/// Byte limit passed to git helpers that require one: gather coverage is never capped here.
+pub(crate) const NO_BYTE_LIMIT: usize = usize::MAX;
 
 /// Top-level or member symbol definition extracted via `tree-sitter`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +217,7 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
     }
 }
 
-/// [`PluginPack`] registering [`CodeGraphGatherer`] onto a [`TriageEngine`].
+/// [`PluginPack`] registering [`CodeGraphGatherer`] onto a [`PluginRegistry`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CodeGraphPluginPack {
     limits: CallerLimits,
@@ -280,7 +276,7 @@ macro_rules! impl_code_graph_setters {
 impl_code_graph_setters!(CodeGraphGatherer, CodeGraphPluginPack);
 
 impl PluginPack<CodePrDomain> for CodeGraphPluginPack {
-    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
         let mut gatherer = CodeGraphGatherer::new()?;
         gatherer.limits = self.limits;
         gatherer.max_markdown_bytes = self.max_markdown_bytes;
@@ -295,7 +291,7 @@ fn build_code_graph(
     changed_paths: &[String],
     limits: CallerLimits,
 ) -> Result<CodeGraphArtifact, StageError> {
-    let mut targets: Vec<(&str, LanguageKind)> = changed_paths
+    let targets: Vec<(&str, LanguageKind)> = changed_paths
         .iter()
         .filter_map(|p| LanguageKind::from_path(p).map(|k| (p.as_str(), k)))
         .collect();
@@ -303,22 +299,9 @@ fn build_code_graph(
     let churn = if targets.is_empty() {
         BTreeMap::new()
     } else {
-        git_diff_numstat_churn(repo.root, diff_base, repo.head_sha, MAX_DIFF_NAMES_BYTES)
+        git_diff_numstat_churn(repo.root, diff_base, repo.head_sha, NO_BYTE_LIMIT)
             .unwrap_or_default()
     };
-    if targets.len() > MAX_PARSED_SOURCE_FILES {
-        targets.sort_by(|(path_a, _), (path_b, _)| {
-            let test_a = is_test_path(path_a);
-            let test_b = is_test_path(path_b);
-            let churn_a = churn.get(*path_a).copied().unwrap_or(0);
-            let churn_b = churn.get(*path_b).copied().unwrap_or(0);
-            test_a
-                .cmp(&test_b)
-                .then_with(|| churn_b.cmp(&churn_a))
-                .then_with(|| path_a.cmp(path_b))
-        });
-        targets.truncate(MAX_PARSED_SOURCE_FILES);
-    }
     let target_paths: Vec<&str> = targets.iter().map(|(p, _)| *p).collect();
     let hunk_ranges_by_file = collect_changed_hunk_ranges(repo, diff_base, &target_paths);
     let fallback_full_file = [(1_u32, u32::MAX)];
@@ -327,13 +310,14 @@ fn build_code_graph(
     let mut loaded = BTreeSet::new();
     let mut files = Vec::new();
     let mut file_refs = Vec::new();
+    let mut touched = Vec::new();
     for (path, kind) in targets {
         ensure_parser(kind, &mut parsers, &mut loaded)?;
         let Some(parser) = parsers.get_mut(&kind) else {
             continue;
         };
-        // Expected: skip deleted, binary, non-UTF-8, or oversized generated files.
-        let Ok(source) = git_show_bounded(repo.root, repo.head_sha, path, MAX_SOURCE_BYTES) else {
+        // Expected: skip deleted, binary, or non-UTF-8 files.
+        let Ok(source) = git_show_bounded(repo.root, repo.head_sha, path, NO_BYTE_LIMIT) else {
             continue;
         };
         let hunk_ranges = match &hunk_ranges_by_file {
@@ -341,6 +325,7 @@ fn build_code_graph(
             None => &fallback_full_file[..],
         };
         let parsed = analyze_file_source(parser, kind, &source, hunk_ranges);
+        touched.push((path, parsed.touched));
         if !parsed.referenced_symbols.is_empty() {
             file_refs.push((path.to_owned(), parsed.referenced_symbols));
         }
@@ -352,8 +337,8 @@ fn build_code_graph(
             siblings: Vec::new(),
         });
     }
-    collect_siblings(repo, &mut files, changed_paths, &churn);
-    let ranked_symbols = rank_caller_symbols(&files, &churn);
+    collect_siblings(repo, &mut files, changed_paths);
+    let ranked_symbols = rank_caller_symbols(&touched, &churn);
     let callers = collect_callers(repo, &ranked_symbols, limits)?;
     let ranked_callees = rank_callee_symbols(&file_refs, &churn);
     let callee_defs = collect_callees(repo, &ranked_callees, &files)?;
@@ -365,51 +350,20 @@ fn build_code_graph(
     })
 }
 
-fn collect_siblings(
-    repo: RepoRef<'_>,
-    files: &mut [FileSymbolSummary],
-    changed_paths: &[String],
-    churn: &BTreeMap<String, u64>,
-) {
-    if files.is_empty() {
-        return;
-    }
+fn collect_siblings(repo: RepoRef<'_>, files: &mut [FileSymbolSummary], changed_paths: &[String]) {
     let changed_set: BTreeSet<&str> = changed_paths.iter().map(String::as_str).collect();
-    let mut dir_scores: BTreeMap<String, (bool, u64)> = BTreeMap::new();
-    for file in files.iter() {
-        let dir = parent_dir(&file.path);
-        let non_test = !is_test_path(&file.path);
-        let file_churn = churn.get(&file.path).copied().unwrap_or(0);
-        let entry = dir_scores.entry(dir.to_owned()).or_insert((false, 0));
-        if non_test && !entry.0 {
-            *entry = (true, file_churn);
-        } else if non_test == entry.0 {
-            entry.1 = entry.1.max(file_churn);
-        }
-    }
-    let mut ranked_dirs: Vec<(String, bool, u64)> = dir_scores
-        .into_iter()
-        .map(|(dir, (non_test, max_churn))| (dir, non_test, max_churn))
-        .collect();
-    ranked_dirs.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    ranked_dirs.truncate(MAX_SIBLING_DIR_LOOKUPS);
-
+    let dirs: BTreeSet<&str> = files.iter().map(|f| parent_dir(&f.path)).collect();
     let mut dir_entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (dir, _, _) in ranked_dirs {
+    for dir in dirs {
         // Expected: skip sibling lookup if ls-tree fails or directory is absent at head.
-        let Ok(entries) = git_ls_tree_files(repo.root, repo.head_sha, &dir, MAX_LS_TREE_BYTES)
-        else {
+        let Ok(entries) = git_ls_tree_files(repo.root, repo.head_sha, dir, NO_BYTE_LIMIT) else {
             continue;
         };
         let filtered: Vec<String> = entries
             .into_iter()
             .filter(|p| !changed_set.contains(p.as_str()) && is_sibling_source_file(p))
             .collect();
-        dir_entries.insert(dir, filtered);
+        dir_entries.insert(dir.to_owned(), filtered);
     }
 
     for file in files.iter_mut() {
@@ -420,7 +374,6 @@ fn collect_siblings(
         let file_ext = path_ext(&file.path);
         let mut ranked: Vec<&str> = candidates.iter().map(String::as_str).collect();
         ranked.sort_by_key(|p| (is_test_path(p), path_ext(p) != file_ext, file_basename(p)));
-        ranked.truncate(MAX_SIBLING_FILES);
         file.siblings = ranked
             .into_iter()
             .map(|p| file_basename(p).to_owned())
@@ -492,7 +445,7 @@ fn resolve_changed_paths(
             .into_iter()
             .collect());
     }
-    git_diff_name_only(repo_root, base_sha, head_sha, MAX_DIFF_NAMES_BYTES)
+    git_diff_name_only(repo_root, base_sha, head_sha, NO_BYTE_LIMIT)
         .map_err(|e| gather_err(e.to_string()))
 }
 

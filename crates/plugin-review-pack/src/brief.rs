@@ -1,15 +1,12 @@
-//! Stage 4 [`BriefSynthesizer`] producing ASD-STE100 executive summaries with zero flag caps.
+//! Stage 4 [`BriefSynthesizer`] summarizing the supplied review and recommended action.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::{ChangedFilesArtifact, DocsBundleArtifact};
 use triage_git::domain::{PrOutcome, PrSignalKind};
-use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json};
-use triage_llm::client::{ChatMessage, ChatRequest, LlmClient, ReasoningEffort};
-use triage_llm::json::is_empty_sse_stream_error;
+use triage_llm::{AgentLoopConfig, Isolation, LlmClient, agent_cli};
 use triage_proto::artifact::ContextScope;
 use triage_proto::domain::RuleMode;
 use triage_proto::hooks::StageError;
@@ -18,19 +15,12 @@ use triage_proto::stages::{
     ReadOnlyContext, VerificationStatus,
 };
 
-use crate::response::OneOrMany;
-
-const BRIEF_SCHEMA_HINT: &str = "{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[],\"route_to_person\":null|{\"owner\":\"...\",\"reason\":\"...\"}}";
 const BRIEF_SYSTEM_PROMPT: &str = "\
 You are the Triage Brief Synthesizer.
-Write a concise executive review summary in American English using ASD-STE100: active voice, short plain sentences of at most 25 words, and full words without contractions.
-Write `summary` and `open_questions` strictly in plain reviewer-facing language focused on the code changes and verified signals.
-Prioritize Verified Defects FIRST, then Intent & Drift and Product & Migration Risk, then Open Questions, and Churn & Bloat Flags LAST.
-Set `route_to_person` strictly when the pull request requires an unresolved external human decision or approval (such as legal, compliance, partner notice, or an open stakeholder question with no binding answer in linked docs); set `route_to_person` to `null` for code fixes governed by existing specs or clean reviews.
-Return strict JSON with this schema:
-{\"summary\":\"<1 to 3 crisp sentences>\",\"open_questions\":[\"<optional concise reviewer question>\"],\"route_to_person\":null|{\"owner\":\"<team or role>\",\"reason\":\"<why human approval is required>\"}}";
-const LARGE_PR_CHANGED_FILES_THRESHOLD: usize = 15;
-const MAX_BRIEF_CHANGED_FILES: usize = 40;
+Summarize the supplied review in plain English. Use the given outcome, findings and coverage. Do not investigate the repository again.
+If the review found nothing, state what the review covered. Never infer that every behavior is safe.
+Your first shell call should submit the brief directly. Use triage summary 'recommended action and evidence' && triage done. Include any triage question for unresolved questions before done.
+Run triage route only when the review requires a human decision. Do not claim that an action has already happened.";
 const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
     PrSignalKind::Defect,
     PrSignalKind::IntentDrift,
@@ -38,14 +28,12 @@ const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
     PrSignalKind::ChurnBloat,
 ];
 
-/// Single-turn no-tools Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
+/// Shell-based Stage 4 [`BriefSynthesizer`] for [`CodePrDomain`].
 #[derive(Debug, Clone)]
 pub struct LlmBriefSynthesizer {
     client: Arc<dyn LlmClient>,
-    model: String,
-    temperature_milli: u16,
-    max_output_tokens: Option<u32>,
-    reasoning_effort: Option<ReasoningEffort>,
+    isolation: Arc<dyn Isolation>,
+    config: AgentLoopConfig,
 }
 
 struct BriefPromptContext<'a> {
@@ -58,54 +46,66 @@ struct BriefPromptContext<'a> {
     outcome: &'a PrOutcome,
 }
 
-#[derive(Deserialize)]
-struct RawBrief {
-    summary: String,
-    open_questions: Option<OneOrMany>,
-    route_to_person: Option<RawRoute>,
-}
-
-#[derive(Deserialize)]
-struct RawRoute {
-    owner: Option<String>,
-    reason: Option<String>,
-}
-
-struct DecodedBrief {
+#[derive(Debug, Default)]
+struct Draft {
     summary: String,
     open_questions: Vec<String>,
     route_to_person: Option<(String, String)>,
 }
 
-impl LlmBriefSynthesizer {
-    /// Creates an [`LlmBriefSynthesizer`] backed by `client` and `model`.
-    #[must_use]
-    pub fn new(client: Arc<dyn LlmClient>, model: impl Into<String>) -> Self {
-        Self {
-            client,
-            model: model.into(),
-            temperature_milli: 0,
-            max_output_tokens: None,
-            reasoning_effort: None,
+impl agent_cli::Commands for Draft {
+    fn help(&self) -> &'static str {
+        "summary 'TEXT'\nquestion 'TEXT'\nroute 'OWNER' 'REASON'"
+    }
+    fn pending(&self) -> Option<String> {
+        self.summary
+            .is_empty()
+            .then(|| "Write triage summary 'action and evidence'.".into())
+    }
+    fn retry_target(&self, args: &[&str]) -> Option<String> {
+        match args.first().copied()? {
+            "summary" if self.summary.is_empty() => Some("summary".into()),
+            "route" if self.route_to_person.is_none() => Some("route".into()),
+            "question" => Some("question".into()),
+            _ => None,
         }
     }
-
-    #[must_use]
-    pub const fn with_temperature_milli(mut self, temperature_milli: u16) -> Self {
-        self.temperature_milli = temperature_milli;
-        self
+    fn submit(&mut self, args: &[&str]) -> Result<(), String> {
+        if args.iter().any(|a| a.trim().is_empty()) {
+            return Err("Supply every field.".into());
+        }
+        match args {
+            ["summary", _] if !self.summary.is_empty() => {
+                return Err("Summary already saved. Run triage done.".into());
+            }
+            ["route", ..] if self.route_to_person.is_some() => {
+                return Err("Owner already saved. Run triage done.".into());
+            }
+            ["summary", text] => self.summary = (*text).into(),
+            ["question", text] => self.open_questions.push((*text).into()),
+            ["route", owner, reason] => {
+                self.route_to_person = Some(((*owner).into(), (*reason).into()));
+            }
+            _ => return Err(self.help().into()),
+        }
+        Ok(())
     }
+}
 
+impl LlmBriefSynthesizer {
+    /// Use the same execution host and isolation policy as the rest of the review.
     #[must_use]
-    pub const fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
-        self.max_output_tokens = max_output_tokens;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.reasoning_effort = effort;
-        self
+    pub fn new(
+        client: Arc<dyn LlmClient>,
+        isolation: Arc<dyn Isolation>,
+        mut config: AgentLoopConfig,
+    ) -> Self {
+        config.role = "brief".into();
+        Self {
+            client,
+            isolation,
+            config,
+        }
     }
 }
 
@@ -162,49 +162,21 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             blocking: verdict_flags.blocking,
             outcome: &default_outcome,
         };
-        let messages = vec![
-            ChatMessage::system(BRIEF_SYSTEM_PROMPT),
-            ChatMessage::user(build_brief_prompt(&prompt_ctx)),
-        ];
-        let raw_content = match self.client.complete(&ChatRequest {
-            model: self.model.clone(),
-            messages: messages.clone(),
-            temperature_milli: self.temperature_milli,
-            max_output_tokens: self.max_output_tokens,
-            json_mode: true,
-            enable_shell_tool: false,
-            reasoning_effort: self.reasoning_effort,
-        }) {
-            Ok(resp) => resp.content,
-            Err(err) if is_empty_sse_stream_error(&err) => String::new(),
-            Err(err) => {
-                return Err(StageError::execution(
-                    "brief",
-                    format!("brief LLM failed: {err}"),
-                ));
-            }
-        };
-
-        let mut repair_cfg = AgentLoopConfig::new(self.model.clone());
-        repair_cfg.temperature_milli = self.temperature_milli;
-        repair_cfg.max_output_tokens = self.max_output_tokens;
-        repair_cfg.reasoning_effort = self.reasoning_effort;
-
-        let (decoded, _) = decode_or_repair_json(
-            self.client.as_ref(),
-            &messages,
-            &raw_content,
-            &repair_cfg,
-            BRIEF_SCHEMA_HINT,
-            decode_brief_response,
+        let (decoded, stopped) = agent_cli::run(
+            Arc::clone(&self.client),
+            Arc::clone(&self.isolation),
+            BRIEF_SYSTEM_PROMPT,
+            &build_brief_prompt(&prompt_ctx),
+            &self.config,
+            Draft::default(),
         )
-        .map_err(|err| StageError::execution("brief", format!("brief JSON failed: {err}")))?;
-
+        .map_err(|err| StageError::execution("brief", err.to_string()))?;
         let outcome = match decoded.route_to_person {
             Some((owner, reason)) => PrOutcome::RouteToPerson { owner, reason },
             None => default_outcome,
         };
-        Ok(Brief {
+        let mut brief = Brief {
+            incomplete: stopped.map(|reason| reason.to_string()),
             blocking: verdict_flags.blocking,
             outcome,
             summary: decoded.summary,
@@ -212,7 +184,9 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
             open_questions: decoded.open_questions,
             renderable_keys,
             failed_analyzers: input.failed_analyzers.clone(),
-        })
+        };
+        PrOutcome::check_completion(&mut brief);
+        Ok(brief)
     }
 }
 
@@ -244,14 +218,6 @@ fn build_brief_prompt(ctx: &BriefPromptContext<'_>) -> String {
             let _ = writeln!(out, "- {}: {}", fail.plugin_id, fail.error);
         }
     }
-    if ctx
-        .changed_files
-        .is_some_and(|cf| cf.files.len() >= LARGE_PR_CHANGED_FILES_THRESHOLD)
-    {
-        out.push_str(
-            "Include a 1-sentence recommended starting order for the reviewer based on the highest-impact changed files.\n",
-        );
-    }
     let is_fallback = matches!(
         ctx.verification,
         VerificationStatus::FallbackPreservedRaw { .. }
@@ -266,16 +232,12 @@ fn build_brief_prompt(ctx: &BriefPromptContext<'_>) -> String {
         && !cf.files.is_empty()
     {
         let _ = writeln!(out, "\n## Changed Files ({})", cf.files.len());
-        for entry in cf.files.iter().take(MAX_BRIEF_CHANGED_FILES) {
+        for entry in &cf.files {
             let _ = writeln!(
                 out,
                 "- {} (+{}/-{})",
                 entry.path, entry.additions, entry.deletions
             );
-        }
-        let extra = cf.files.len().saturating_sub(MAX_BRIEF_CHANGED_FILES);
-        if extra > 0 {
-            let _ = writeln!(out, "- ... and {extra} more file(s)");
         }
     }
     if let Some(bundle) = ctx.docs
@@ -338,82 +300,9 @@ fn append_visible_findings_section(out: &mut String, findings: &[BriefFinding<Co
     }
 }
 
-fn decode_brief_response(raw: &str) -> Result<DecodedBrief, String> {
-    let wire: RawBrief =
-        serde_json::from_str(raw).map_err(|e| format!("invalid brief JSON: {e}"))?;
-    let summary = wire.summary.trim().to_owned();
-    if summary.is_empty() {
-        return Err("brief 'summary' must not be empty".to_owned());
-    }
-    let open_questions = wire
-        .open_questions
-        .map_or_else(Vec::new, OneOrMany::into_vec)
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let route_to_person = wire.route_to_person.and_then(|r| {
-        let owner = r.owner.unwrap_or_default().trim().to_owned();
-        let reason = r.reason.unwrap_or_default().trim().to_owned();
-        (!owner.is_empty() && !reason.is_empty()).then_some((owner, reason))
-    });
-    Ok(DecodedBrief {
-        summary,
-        open_questions,
-        route_to_person,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use triage_git::artifacts::ChangedFileEntry;
-    use triage_git::diff::FileStatus;
-
     use super::*;
-
-    fn changed_files_with(count: usize) -> ChangedFilesArtifact {
-        ChangedFilesArtifact {
-            files: (0..count)
-                .map(|i| ChangedFileEntry {
-                    path: format!("src/mod_{i:02}.rs"),
-                    status: FileStatus::Modified,
-                    additions: 10,
-                    deletions: 2,
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn brief_prompt_includes_explicit_blocking_status_and_large_pr_starting_order() {
-        let small = changed_files_with(14);
-        let small_prompt = build_brief_prompt(&BriefPromptContext {
-            findings: &[],
-            changed_files: Some(&small),
-            docs: None,
-            verification: &VerificationStatus::NotRun,
-            failed_analyzers: &[],
-            blocking: false,
-            outcome: &PrOutcome::AuthorFix,
-        });
-        assert!(small_prompt.contains("Blocking: false\n"));
-        assert!(small_prompt.contains("Never describe non-blocking findings as \"blocking\""));
-        assert!(!small_prompt.contains("recommended starting order"));
-
-        let large = changed_files_with(15);
-        let large_prompt = build_brief_prompt(&BriefPromptContext {
-            findings: &[],
-            changed_files: Some(&large),
-            docs: None,
-            verification: &VerificationStatus::NotRun,
-            failed_analyzers: &[],
-            blocking: true,
-            outcome: &PrOutcome::AuthorFix,
-        });
-        assert!(large_prompt.contains("Blocking: true\n"));
-        assert!(large_prompt.contains("recommended starting order"));
-    }
-
     #[test]
     fn brief_prompt_groups_visible_findings_by_signal_kind_priority()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -494,123 +383,6 @@ mod tests {
         assert!(idx_defect < idx_intent);
         assert!(idx_intent < idx_product);
         assert!(idx_product < idx_churn);
-        Ok(())
-    }
-
-    fn make_raw_finding(
-        rule: &str,
-        kind: PrSignalKind,
-        severity: triage_git::domain::PrSeverity,
-    ) -> Result<triage_proto::domain::Finding<CodePrDomain>, Box<dyn std::error::Error>> {
-        let rule_id = triage_proto::keys::RuleId::parse(rule)?;
-        Ok(triage_proto::domain::Finding {
-            fingerprint: triage_proto::keys::Fingerprint::derive(&rule_id, "src/lib.rs", rule),
-            rule_id,
-            title: rule.to_owned(),
-            summary: "detail".to_owned(),
-            anchor: None,
-            confidence_bps: 9_000,
-            ext: triage_git::domain::PrFindingExt {
-                kind,
-                severity,
-                evidence: String::new(),
-                fixes: Vec::new(),
-            },
-        })
-    }
-
-    #[test]
-    fn brief_sorts_high_severity_before_low_churn_and_recovers_empty_sse()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::path::PathBuf;
-
-        use triage_git::domain::{PrReviewContext, PrSeverity};
-        use triage_llm::client::{ChatResponse, MockLlmClient, TokenUsage};
-        use triage_llm::error::LlmError;
-        use triage_proto::artifact::TypedBlobStore;
-        use triage_proto::domain::{GateMode, Policy};
-        use triage_proto::keys::{RevisionKey, RunId, SubjectKey};
-        use triage_proto::stages::{ReviewPlan, RunMeta};
-
-        let input = BriefStageInput {
-            findings: vec![
-                make_raw_finding(
-                    "triage.review.busywork/nit",
-                    PrSignalKind::ChurnBloat,
-                    PrSeverity::Low,
-                )?,
-                make_raw_finding(
-                    "triage.review.logic/crash",
-                    PrSignalKind::Defect,
-                    PrSeverity::Critical,
-                )?,
-                make_raw_finding(
-                    "triage.review.logic/race",
-                    PrSignalKind::Defect,
-                    PrSeverity::High,
-                )?,
-                make_raw_finding(
-                    "triage.review.intent/drift",
-                    PrSignalKind::IntentDrift,
-                    PrSeverity::High,
-                )?,
-            ],
-            ruled_out: Vec::new(),
-            verification: VerificationStatus::Verified {
-                kept: 4,
-                dismissed: 0,
-            },
-            failed_analyzers: Vec::new(),
-        };
-        let plan = ReviewPlan {
-            run_id: RunId::parse("run-brief-sev")?,
-            subject: SubjectKey::parse("github:acme/repo#9")?,
-            revision: RevisionKey::parse("deadbeef")?,
-            review: PrReviewContext {
-                repo_root: PathBuf::from("."),
-                base_ref: "main".to_owned(),
-                head_ref: "HEAD".to_owned(),
-                pr_title: "Fix".to_owned(),
-                pr_body: String::new(),
-                linked_docs: Vec::new(),
-                changed_paths_override: None,
-                review_round: 1,
-            },
-        };
-        let policy = Policy::<CodePrDomain>::new(GateMode::Active);
-        let ctx = ReadOnlyContext::new(
-            RunMeta::from_plan(plan, policy.snapshot()),
-            TypedBlobStore::new(),
-        );
-        let client = Arc::new(MockLlmClient::from_results(vec![
-            Err(LlmError::json_parse(
-                0,
-                "SSE stream completed without content or tool_calls",
-            )),
-            Ok(ChatResponse {
-                content: "{\"summary\":\"Recovered after empty SSE.\",\"open_questions\":[]}"
-                    .to_owned(),
-                tool_calls: Vec::new(),
-                usage: TokenUsage::default(),
-            }),
-        ]));
-        let synth = LlmBriefSynthesizer::new(client, "qwen3-coder");
-        let brief = synth.synthesize(&input, &ctx)?;
-        assert_eq!(brief.summary, "Recovered after empty SSE.");
-        let ordered_rules: Vec<&str> = brief
-            .findings
-            .iter()
-            .map(|bf| bf.finding.rule_id.as_str())
-            .collect();
-        assert_eq!(
-            ordered_rules,
-            vec![
-                "triage.review.logic/crash",
-                "triage.review.logic/race",
-                "triage.review.intent/drift",
-                "triage.review.busywork/nit",
-            ]
-        );
         Ok(())
     }
 }

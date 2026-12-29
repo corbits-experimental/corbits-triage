@@ -4,9 +4,9 @@
 //! ```no_run
 //! use plugin_docs::DocsPluginPack;
 //! use triage_git::CodePrDomain;
-//! use triage_proto::engine::TriageEngine;
+//! use triage_proto::registry::PluginRegistry;
 //! # use triage_proto::hooks::StageError;
-//! # fn wire(mut engine: TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+//! # fn wire(mut engine: PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
 //! engine.register_pack(DocsPluginPack::new())?;
 //! # Ok(())
 //! # }
@@ -19,9 +19,9 @@ use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec as _,
 };
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
 pub const PLUGIN_ID: &str = DocsBundleArtifact::PLUGIN;
@@ -117,7 +117,7 @@ impl GatherPlugin<CodePrDomain> for DocsGatherPlugin {
     }
 }
 
-/// [`PluginPack`] registering [`DocsGatherPlugin`] onto a [`TriageEngine`].
+/// [`PluginPack`] registering [`DocsGatherPlugin`] onto a [`PluginRegistry`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocsPluginPack {
     max_doc_bytes: Option<usize>,
@@ -144,7 +144,7 @@ impl DocsPluginPack {
 }
 
 impl PluginPack<CodePrDomain> for DocsPluginPack {
-    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
         engine.add_gather_plugin(DocsGatherPlugin::new()?.with_max_doc_bytes(self.max_doc_bytes));
         Ok(())
     }

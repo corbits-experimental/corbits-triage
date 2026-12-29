@@ -38,7 +38,7 @@ pub(crate) struct AcmeDeployTrigger {
     pub edges: Vec<ServiceEdge>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AcmeReviewContext {
     pub release_id: String,
     pub changed_service: String,
@@ -60,7 +60,7 @@ pub(crate) struct AcmeFindingExt {
     pub blast_radius_score: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AcmeOutcome {
     Clear,
     ServiceOwnerReview,
@@ -80,7 +80,7 @@ impl Default for AcmePolicyExt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AcmePolicyPatch {
     SetBlockBlastRadius(u16),
 }
@@ -102,7 +102,7 @@ pub(crate) fn apply_acme_policy_patch(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AcmeOutboundAction {
     ServiceGraphComment {
         path: GraphPath,
@@ -310,6 +310,7 @@ impl Analyzer<AcmeDomain> for BlastRadiusAnalyzer {
             ruled_out: Vec::new(),
             notes: vec!["evaluated LadybugGraph fanout weights".to_owned()],
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -352,6 +353,7 @@ impl BriefSynthesizer<AcmeDomain> for AcmeBriefSynthesizer {
         };
 
         Ok(Brief {
+            incomplete: None,
             blocking,
             outcome,
             summary: format!(

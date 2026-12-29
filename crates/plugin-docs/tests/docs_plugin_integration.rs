@@ -13,14 +13,15 @@ use triage_proto::artifact::{
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{
     ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
 };
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{
     Analyzer, EventRouter, GatherPlugin as _, ReviewPlan, RouteCommand, RouteOutput, RunMeta,
 };
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -109,6 +110,7 @@ impl Analyzer<CodePrDomain> for LeanSneakyAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -169,6 +171,7 @@ impl Analyzer<CodePrDomain> for FullDocsConsumerAnalyzer {
             ruled_out: Vec::new(),
             notes: vec![format!("read {}", record.meta.key)],
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -215,7 +218,7 @@ fn sample_trigger(run_id: &str, review: PrReviewContext) -> Result<PrTrigger, Ke
 #[test]
 fn pack_wires_into_engine_and_stores_full_audience_normalized_docs() -> TestResult {
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::minimal(PrOpenedRouter);
+    let mut engine = PluginRegistry::minimal(PrOpenedRouter);
     engine.register_pack(DocsPluginPack::new())?;
     engine.add_analyzer(FullDocsConsumerAnalyzer::new(Arc::clone(&observed))?);
 
@@ -279,7 +282,7 @@ fn lean_only_analyzer_receives_audience_denied_and_scope_violation() -> TestResu
     let trigger = sample_trigger("run-lean", sample_review_context("Steering doc body"))?;
 
     // Runtime read denial when a LeanOnly analyzer tries to read DocsBundleArtifact.
-    let mut runtime_engine = TriageEngine::minimal(PrOpenedRouter);
+    let mut runtime_engine = PluginRegistry::minimal(PrOpenedRouter);
     runtime_engine.register_pack(DocsPluginPack::new())?;
     runtime_engine.add_analyzer(LeanSneakyAnalyzer::new(false)?);
 
@@ -297,7 +300,7 @@ fn lean_only_analyzer_receives_audience_denied_and_scope_violation() -> TestResu
     ));
 
     // Pre-flight configuration rejection when a LeanOnly analyzer declares DocsBundleArtifact.
-    let mut preflight_engine = TriageEngine::minimal(PrOpenedRouter);
+    let mut preflight_engine = PluginRegistry::minimal(PrOpenedRouter);
     preflight_engine.register_pack(DocsPluginPack::new())?;
     preflight_engine.add_analyzer(LeanSneakyAnalyzer::new(true)?);
 
@@ -319,7 +322,7 @@ fn lean_only_analyzer_receives_audience_denied_and_scope_violation() -> TestResu
 #[test]
 fn cache_input_hash_hits_for_unchanged_docs_and_invalidates_on_ticket_change() -> TestResult {
     let cache = InMemoryGatherCache::new();
-    let mut engine = TriageEngine::minimal(PrOpenedRouter);
+    let mut engine = PluginRegistry::minimal(PrOpenedRouter);
     engine.register_pack(DocsPluginPack::new())?;
     engine.set_gather_cache(cache.clone());
 
@@ -469,7 +472,7 @@ fn configurable_max_doc_bytes_is_unlimited_by_default_and_utf8_safe() -> TestRes
 
     // Pack configuration propagates max_doc_bytes through engine registration.
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::minimal(PrOpenedRouter);
+    let mut engine = PluginRegistry::minimal(PrOpenedRouter);
     let pack = DocsPluginPack::new().with_max_doc_bytes(Some(32));
     assert_eq!(pack.max_doc_bytes(), Some(32));
     engine.register_pack(pack)?;

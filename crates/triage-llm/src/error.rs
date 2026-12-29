@@ -27,6 +27,8 @@ pub enum LlmError {
     JsonParse { offset: usize, detail: String },
     #[error("mock has no remaining scripted responses")]
     MockExhausted,
+    #[error("Agent stopped before triage done. Retry the unfinished stage.")]
+    IncompleteStage,
     #[error(
         "{}",
         if path.is_empty() {

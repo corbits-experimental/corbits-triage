@@ -22,3 +22,6 @@ triage-proto = { path = "../triage-proto" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+triage-runtime = { path = "../triage-runtime" }

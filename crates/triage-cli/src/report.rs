@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 use triage_git::CodePrDomain;
 use triage_git::domain::{PrOutboundAction, PrOutcome, PrSignalKind};
-use triage_proto::engine::ReviewRunReport;
+use triage_proto::registry::ReviewRunReport;
 use triage_proto::stages::{Brief, BriefFinding, VerificationStatus};
 
 use crate::cli::OutputFormat;
@@ -147,6 +147,7 @@ fn render_markdown_report(
 
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "# Triage Review Report\n");
+    let _ = writeln!(out, "- Review ID: {}", report.run_id);
     let _ = writeln!(
         out,
         "- Outcome: {} (blocking: {blocking})",
@@ -346,8 +347,10 @@ fn render_json_report(
         .collect();
     let hit_tenths = u32::try_from(telemetry.metrics.cache_hit_tenths_pct()).unwrap_or(1_000);
     let payload = json!({
+        "run_id": report.run_id,
         "outcome": outcome_label(brief),
         "blocking": brief.is_some_and(|b| b.blocking),
+        "brief_incomplete": brief.and_then(|b|b.incomplete.as_deref()),
         "verification": verification,
         "verification_status": verification_status,
         "verification_reason": verification_reason,
@@ -434,6 +437,7 @@ mod tests {
                 failed_analyzers: Vec::new(),
             },
             brief: Some(Brief {
+                incomplete: None,
                 blocking: false,
                 outcome: PrOutcome::RouteToPerson {
                     owner: "Legal & Compliance".to_owned(),
@@ -541,6 +545,7 @@ mod tests {
                 failed_analyzers: Vec::new(),
             },
             brief: Some(Brief {
+                incomplete: None,
                 blocking: false,
                 outcome: PrOutcome::AuthorFix,
                 summary: "Drift and risk detected.".to_owned(),

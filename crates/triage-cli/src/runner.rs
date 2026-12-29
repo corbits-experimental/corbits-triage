@@ -1,5 +1,7 @@
 //! L3 composition root, runtime wiring, inference/sandbox metrics accounting, and review execution.
 
+mod storage;
+use crate::cli::SavedReview;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,11 +9,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use storage::{Session, failed};
 
 use plugin_code_graph::CodeGraphPluginPack;
 use plugin_dep_delta::DepDeltaPluginPack;
 use plugin_docs::DocsPluginPack;
-use plugin_git::{GitGatherConfig, GitPluginPack};
+use plugin_git::GitPluginPack;
 use plugin_github::GitHubPluginPack;
 use plugin_isolation_seatbelt::MacOsSeatbeltIsolation;
 use plugin_isolation_shell::Shell;
@@ -20,42 +23,34 @@ use triage_git::CodePrDomain;
 use triage_git::domain::{
     PrEvent, PrOutboundAction, PrOutcome, PrPolicyExt, PrReviewContext, PrTrigger,
 };
-use triage_git::git::{git_has_tracked_changes, git_rev_parse};
+use triage_git::git::{git_has_tracked_changes, git_resolve_diff_base, git_rev_parse};
 use triage_llm::agent::{AgentLoopConfig, default_turn_milestones};
 use triage_llm::client::{
     ChatRequest, ChatResponse, DEFAULT_TIMEOUT_SECS, LlmClient, OpenAiCompatClient,
 };
 use triage_llm::error::LlmError;
 use triage_proto::domain::{GateMode, Policy};
-use triage_proto::engine::{ReviewRunReport, TriageEngine};
 use triage_proto::hooks::StageError;
 use triage_proto::isolation::{
     IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
 };
-use triage_proto::keys::{KeyError, PolicyHash, RevisionKey, RunId};
+use triage_proto::keys::{ContentHash, KeyError, PolicyHash, RevisionKey, RunId};
+use triage_proto::registry::{PluginRegistry, ReviewRunReport};
 use triage_proto::stages::{
     ActionGateOutput, ActionVisibility, AnalyzeStageOutput, Brief, GatherStageOutput,
     SuppressedAction, VerificationStatus,
 };
+use triage_runtime::Review as _;
 
 use crate::cli::{
     TurnOverride, parse_turn_override, resolve_analyzer_specs, resolve_reasoning_strategy,
 };
-use crate::docs::{format_local_repo_slug, load_docs_dir, read_bounded_utf8_file};
+use crate::docs::{format_local_repo_slug, load_docs_dir, read_utf8_file};
 use crate::report::{RunTelemetry, render_cli_report};
 
 pub use crate::cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
 };
-
-const DEFAULT_MAX_TURNS: usize = 50;
-const DEFAULT_VERIFIER_MAX_TURNS: usize = 25;
-const MAX_CODE_GRAPH_CALLERS: usize = 60;
-const MAX_CODE_GRAPH_CALLERS_PER_SYMBOL: usize = 6;
-const MAX_CODE_GRAPH_MARKDOWN_BYTES: usize = 24_000;
-const MAX_CODE_GRAPH_MATCHES_PER_FILE: usize = 2;
-const MAX_FLOWCHART_NODES: usize = 40;
-const MAX_PROMPT_DOC_BYTES: usize = 128 * 1024;
 
 /// Aggregated LLM call and token usage counters collected across one review run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,7 +79,7 @@ impl InferenceMetrics {
 /// Full result returned by [`run_review`].
 #[derive(Debug)]
 pub struct CliReviewOutput {
-    /// Complete Stage 2-5 report produced by [`TriageEngine`].
+    /// Complete Stage 2-5 report produced by [`PluginRegistry`].
     pub report: ReviewRunReport<CodePrDomain>,
     /// Total wall-clock elapsed duration for the review run.
     pub duration: Duration,
@@ -195,7 +190,7 @@ impl Isolation for CountingIsolation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 struct TurnBudget {
     max_turns: Option<usize>,
     soft_steer_turn: Option<usize>,
@@ -210,18 +205,6 @@ impl TurnBudget {
         config.soft_steer_turn = self.soft_steer_turn;
         config.wrap_up_turn = self.wrap_up_turn;
         config
-    }
-}
-
-impl Default for TurnBudget {
-    fn default() -> Self {
-        let (soft_steer_turn, wrap_up_turn) = default_turn_milestones(DEFAULT_MAX_TURNS);
-        Self {
-            max_turns: Some(DEFAULT_MAX_TURNS),
-            soft_steer_turn,
-            wrap_up_turn,
-            verifier_max_turns: Some(DEFAULT_VERIFIER_MAX_TURNS),
-        }
     }
 }
 
@@ -240,6 +223,7 @@ struct RuntimeWiring {
     turn_budget: TurnBudget,
     reasoning: ReasoningStrategy,
     analyzer_specs: Option<Vec<AnalyzerSpec>>,
+    endpoint: Option<ContentHash>,
 }
 
 impl RuntimeWiring {
@@ -259,6 +243,7 @@ impl RuntimeWiring {
             turn_budget: TurnBudget::default(),
             reasoning,
             analyzer_specs: None,
+            endpoint: None,
         }
     }
 
@@ -280,21 +265,8 @@ impl RuntimeWiring {
 /// Runs the CLI from process arguments, writing report output to stdout and errors to stderr.
 #[must_use]
 pub fn run_from_env() -> ExitCode {
-    match parse_args(env::args().skip(1)) {
-        Ok(CliCommand::Help(usage)) => {
-            print!("{usage}");
-            ExitCode::SUCCESS
-        }
-        Ok(CliCommand::Review(config)) => match run_review(&config) {
-            Ok(output) => {
-                println!("{}", output.rendered);
-                exit_code_for_review(&config, &output)
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    match parse_args(env::args().skip(1)).and_then(execute) {
+        Ok(code) => code,
         Err(CliError::Args(msg)) => {
             eprintln!("{msg}");
             ExitCode::FAILURE
@@ -306,14 +278,34 @@ pub fn run_from_env() -> ExitCode {
     }
 }
 
-pub(crate) fn exit_code_for_review(config: &ReviewConfig, output: &CliReviewOutput) -> ExitCode {
-    let has_failed = !output.report.analyze.failed_analyzers.is_empty()
+fn execute(command: CliCommand) -> Result<ExitCode, CliError> {
+    let (output, allow_partial) = match command {
+        CliCommand::Help(usage) => {
+            print!("{usage}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        CliCommand::Review(config) => (run_review(&config)?, config.allow_partial),
+        CliCommand::Resume(saved) => resume(&saved)?,
+        CliCommand::Show(saved) => {
+            println!("{}", show(&saved)?.rendered);
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    println!("{}", output.rendered);
+    Ok(exit_code_for_review(allow_partial, &output))
+}
+
+pub(crate) fn exit_code_for_review(allow_partial: bool, output: &CliReviewOutput) -> ExitCode {
+    let has_failed = matches!(
+        output.report.analyze.verification,
+        VerificationStatus::FallbackPreservedRaw { .. }
+    ) || !output.report.analyze.failed_analyzers.is_empty()
         || output
             .report
             .brief
             .as_ref()
-            .is_some_and(|b| !b.failed_analyzers.is_empty());
-    if has_failed && !config.allow_partial {
+            .is_some_and(|b| b.incomplete.is_some() || !b.failed_analyzers.is_empty());
+    if has_failed && !allow_partial {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -329,13 +321,62 @@ pub(crate) fn exit_code_for_review(config: &ReviewConfig, output: &CliReviewOutp
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
-    let trigger = build_trigger(config, repo_root.clone())?;
+    let session = Session::fresh(config, &repo_root)?;
+    drive(config, &session, &repo_root, started, build_runtime)
+}
+
+fn resume(saved: &SavedReview) -> Result<(CliReviewOutput, bool), CliError> {
+    let started = Instant::now();
+    let session = Session::existing(saved)?;
+    let config = session.config(saved)?;
+    let repo_root = prepare_review(&config)?;
+    let output = drive(&config, &session, &repo_root, started, build_runtime)?;
+    Ok((output, config.allow_partial))
+}
+
+/// Render the saved Core output. This never starts a director or reads a checkout.
+///
+/// # Errors
+/// Returns an error if the review is missing, unfinished or unreadable.
+pub fn show(saved: &SavedReview) -> Result<CliReviewOutput, CliError> {
+    let started = Instant::now();
+    let session = Session::existing(saved)?;
+    let run = session.run()?;
+    let report = session.host.block_on(run.report()).map_err(failed)?;
+    let value = report
+        .output
+        .ok_or_else(|| failed("No completed result. Use resume for an interrupted review."))?;
+    let report = serde_json::from_value::<Result<ReviewRunReport<CodePrDomain>, StageError>>(value)
+        .map_err(failed)??;
+    finalize_review_output(
+        if saved.json {
+            OutputFormat::Json
+        } else {
+            OutputFormat::Markdown
+        },
+        report,
+        RunTelemetry {
+            duration: started.elapsed(),
+            metrics: InferenceMetrics::default(),
+            executed_commands: 0,
+        },
+    )
+}
+
+fn drive(
+    config: &ReviewConfig,
+    session: &Session,
+    repo_root: &Path,
+    started: Instant,
+    make_runtime: impl FnOnce(&ReviewConfig, &Path) -> Result<RuntimeWiring, CliError>,
+) -> Result<CliReviewOutput, CliError> {
+    let trigger = build_trigger(config, repo_root.to_owned(), session)?;
     let policy = build_policy(config);
     if config
         .max_review_rounds
         .is_some_and(|cap| config.review_round > cap)
     {
-        let router_only = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router());
+        let router_only = PluginRegistry::<CodePrDomain>::minimal(GitHubPluginPack::router());
         let dispatch = router_only.handle_trigger(&trigger, &policy)?;
         let report = build_handoff_report(
             &trigger,
@@ -343,6 +384,7 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
             dispatch.direct_outbound,
             dispatch.direct_shadowed,
         )?;
+        session.handoff(&report)?;
         return finalize_review_output(
             config.output_format,
             report,
@@ -353,8 +395,8 @@ pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
             },
         );
     }
-    let runtime = build_runtime(config, &repo_root)?;
-    execute_review(config, &trigger, &policy, &runtime, started)
+    let runtime = make_runtime(config, repo_root)?;
+    execute_review(config, &trigger, &policy, &runtime, started, session)
 }
 
 /// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
@@ -371,17 +413,19 @@ pub fn run_review_with_clients(
 ) -> Result<CliReviewOutput, CliError> {
     let started = Instant::now();
     let repo_root = prepare_review(config)?;
-    let trigger = build_trigger(config, repo_root)?;
-    let policy = build_policy(config);
-    let reasoning = config
-        .reasoning_effort
-        .unwrap_or(ReasoningStrategy::Adaptive);
-    let turn_budget = resolve_turn_budget(config, TurnBudgetEnv::default())?;
-    let analyzer_specs = resolve_analyzer_specs(config, None, None)?;
-    let runtime = RuntimeWiring::new(client, isolation, model.into(), reasoning)
-        .with_turn_budget(turn_budget)
-        .with_analyzer_specs(analyzer_specs);
-    execute_review(config, &trigger, &policy, &runtime, started)
+    let session = Session::fresh(config, &repo_root)?;
+    drive(config, &session, &repo_root, started, |config, _| {
+        let reasoning = config
+            .reasoning_effort
+            .unwrap_or(ReasoningStrategy::Adaptive);
+        let turn_budget = resolve_turn_budget(config, TurnBudgetEnv::default())?;
+        let analyzer_specs = resolve_analyzer_specs(config, None, None)?;
+        Ok(
+            RuntimeWiring::new(client, isolation, model.into(), reasoning)
+                .with_turn_budget(turn_budget)
+                .with_analyzer_specs(analyzer_specs),
+        )
+    })
 }
 
 fn build_policy(config: &ReviewConfig) -> Policy<CodePrDomain> {
@@ -458,10 +502,37 @@ fn execute_review(
     policy: &Policy<CodePrDomain>,
     runtime: &RuntimeWiring,
     started: Instant,
+    session: &Session,
 ) -> Result<CliReviewOutput, CliError> {
-    let engine = build_engine(config, runtime)?;
+    // Verify both commits are available from inside the selected shell.
+    let base = git_resolve_diff_base(&config.repo_root, &config.base_ref, &config.head_ref)
+        .replace('\'', "'\\''");
+    let head = config.head_ref.replace('\'', "'\\''");
+    let probe = IsolatedCommand::new(format!(
+        "triage --help >/dev/null && git rev-parse --verify --end-of-options '{base}^{{commit}}' && git rev-parse --verify --end-of-options '{head}^{{commit}}'"
+    ));
+    let result = runtime
+        .isolation
+        .exec(&probe)
+        .map_err(|err| CliError::Runtime(err.to_string()))?;
+    if result.exit_code != 0 || result.timed_out {
+        return Err(CliError::Runtime(format!(
+            "Check that the sandbox can run triage and read both Git revisions. {}",
+            result.stderr.trim()
+        )));
+    }
 
-    let dispatch = engine.handle_trigger(trigger, policy).map_err(|err| {
+    let host = &session.host;
+    let engine = build_engine(config, runtime, host)?;
+    let start = session.start(config, runtime)?;
+    let dispatch = host.block_on(triage_runtime::dispatch(
+        &host.runtime,
+        &engine,
+        trigger,
+        policy,
+        start,
+    ));
+    let dispatch = dispatch.map_err(|err| {
         let metrics = runtime.llm.snapshot();
         let executed_commands = runtime.executed_commands();
         CliError::Runtime(format!(
@@ -469,15 +540,11 @@ fn execute_review(
             metrics.calls
         ))
     })?;
-    let report = match dispatch.reviews.into_iter().next() {
-        Some(report) => report,
-        None => build_handoff_report(
-            trigger,
-            policy.hash(),
-            dispatch.direct_outbound,
-            dispatch.direct_shadowed,
-        )?,
-    };
+    let report = dispatch
+        .reviews
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::Runtime("Expected a review from the PR router.".into()))?;
 
     finalize_review_output(
         config.output_format,
@@ -496,18 +563,43 @@ impl SandboxBackend {
     /// # Errors
     /// Returns an error when the requested isolation is unavailable.
     pub fn open(self, repo_root: &Path) -> Result<Arc<dyn Isolation>, CliError> {
+        let binary = env::current_exe()
+            .map_err(|err| CliError::Runtime(err.to_string()))?
+            .with_file_name("triage");
+        self.open_with_cli(repo_root, &binary)
+    }
+
+    /// # Errors
+    /// Fails before inference when the packaged CLI or selected sandbox is missing.
+    pub fn open_with_cli(
+        self,
+        repo_root: &Path,
+        binary: &Path,
+    ) -> Result<Arc<dyn Isolation>, CliError> {
+        let binary = binary.canonicalize().map_err(|err| {
+            CliError::Runtime(format!("Install triage alongside triage-cli. {err}"))
+        })?;
+        let socket = triage_llm::agent_cli::socket;
         Ok(match self {
-            Self::Seatbelt => Arc::new(MacOsSeatbeltIsolation::new(repo_root).map_err(|err| {
-                CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
-            })?),
-            Self::Bubblewrap => Arc::new(Shell::bubblewrap(repo_root).map_err(|err| {
-                CliError::Runtime(format!("failed to initialize Bubblewrap: {err}"))
-            })?),
+            Self::Seatbelt => Arc::new(
+                MacOsSeatbeltIsolation::new(repo_root)
+                    .map_err(|err| {
+                        CliError::Runtime(format!("failed to initialize OS sandbox: {err}"))
+                    })?
+                    .with_cli(binary, socket),
+            ),
+            Self::Bubblewrap => Arc::new(
+                Shell::bubblewrap(repo_root)
+                    .map_err(|err| {
+                        CliError::Runtime(format!("failed to initialize Bubblewrap: {err}"))
+                    })?
+                    .with_cli(binary, socket),
+            ),
             Self::Off => {
                 eprintln!(
                     "Warning: --sandbox off allows model commands to write host files and use the network."
                 );
-                Arc::new(Shell::unrestricted(repo_root))
+                Arc::new(Shell::unrestricted(repo_root).with_cli(binary, socket))
             }
         })
     }
@@ -559,18 +651,20 @@ fn build_runtime(config: &ReviewConfig, repo_root: &Path) -> Result<RuntimeWirin
     }
     let isolation = config.sandbox.open(repo_root)?;
 
-    Ok(
-        RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
-            .with_turn_budget(turn_budget)
-            .with_analyzer_specs(analyzer_specs),
-    )
+    let mut runtime = RuntimeWiring::new(Arc::new(client), isolation, model, reasoning)
+        .with_turn_budget(turn_budget)
+        .with_analyzer_specs(analyzer_specs);
+    runtime.endpoint = Some(ContentHash::from_bytes(base_url.as_bytes()));
+    Ok(runtime)
 }
 
 fn build_engine(
     config: &ReviewConfig,
     runtime: &RuntimeWiring,
-) -> Result<TriageEngine<CodePrDomain>, CliError> {
-    let agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
+    host: &Arc<triage_llm::agent::ReviewHost>,
+) -> Result<PluginRegistry<CodePrDomain>, CliError> {
+    let mut agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
+    agent_config.host = Some(Arc::downgrade(host));
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
         Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
@@ -592,24 +686,16 @@ fn build_engine(
         github_pack = github_pack.with_all_findings();
     }
 
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(GitHubPluginPack::router())
-        .with_pack(GitPluginPack::new().with_config(
-            GitGatherConfig::new().with_max_flowchart_nodes(Some(MAX_FLOWCHART_NODES)),
-        ))?
-        .with_pack(DocsPluginPack::new().with_max_doc_bytes(Some(MAX_PROMPT_DOC_BYTES)))?;
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(GitHubPluginPack::router())
+        .with_pack(GitPluginPack::new())?
+        .with_pack(DocsPluginPack::new())?;
     if config.gather_packs.dep_delta {
         let probe_host = !matches!(config.sandbox, SandboxBackend::Bubblewrap);
         engine =
             engine.with_pack(DepDeltaPluginPack::new().with_probe_host_runtimes(probe_host))?;
     }
     if config.gather_packs.code_graph {
-        engine = engine.with_pack(
-            CodeGraphPluginPack::new()
-                .with_max_callers(Some(MAX_CODE_GRAPH_CALLERS))
-                .with_max_callers_per_symbol(Some(MAX_CODE_GRAPH_CALLERS_PER_SYMBOL))
-                .with_max_matches_per_file(Some(MAX_CODE_GRAPH_MATCHES_PER_FILE))
-                .with_max_markdown_bytes(Some(MAX_CODE_GRAPH_MARKDOWN_BYTES)),
-        )?;
+        engine = engine.with_pack(CodeGraphPluginPack::new())?;
     }
     Ok(engine.with_pack(review_pack)?.with_pack(github_pack)?)
 }
@@ -651,6 +737,7 @@ fn build_handoff_report(
             failed_analyzers: Vec::new(),
         },
         brief: Some(Brief {
+            incomplete: None,
             blocking: false,
             outcome,
             summary,
@@ -671,7 +758,11 @@ fn build_handoff_report(
     })
 }
 
-fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger, CliError> {
+fn build_trigger(
+    config: &ReviewConfig,
+    repo_root: PathBuf,
+    session: &Session,
+) -> Result<PrTrigger, CliError> {
     let _ = git_rev_parse(&repo_root, &config.base_ref)
         .map_err(|err| CliError::Runtime(format!("failed to resolve --base ref: {err}")))?;
     let head_sha = git_rev_parse(&repo_root, &config.head_ref)
@@ -679,12 +770,12 @@ fn build_trigger(config: &ReviewConfig, repo_root: PathBuf) -> Result<PrTrigger,
     let pr_body = config
         .pr_body_file
         .as_deref()
-        .map(|path| read_bounded_utf8_file(path, "--pr-body-file"))
+        .map(|path| read_utf8_file(path, "--pr-body-file"))
         .transpose()?
         .unwrap_or_default();
     let linked_docs = load_docs_dir(config.docs_dir.as_deref())?;
     Ok(PrTrigger::PrOpened(Box::new(PrEvent {
-        run_id: RunId::parse("local-cli-run")?,
+        run_id: RunId::parse(session.host.review.as_str())?,
         repo: format_local_repo_slug(&repo_root),
         pr_number: 1,
         head_sha: RevisionKey::parse(head_sha)?,
@@ -711,8 +802,7 @@ fn resolve_turn_budget(
 ) -> Result<TurnBudget, CliError> {
     let max_turns = match parse_turn_override(config.max_turns, env.max_turns, "TRIAGE_MAX_TURNS")?
     {
-        TurnOverride::Unset => Some(DEFAULT_MAX_TURNS),
-        TurnOverride::Disabled => None,
+        TurnOverride::Unset | TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
     let (default_steer, default_wrap_up) = max_turns.map_or((None, None), default_turn_milestones);
@@ -739,7 +829,7 @@ fn resolve_turn_budget(
         env.verifier_max_turns,
         "TRIAGE_VERIFIER_MAX_TURNS",
     )? {
-        TurnOverride::Unset => max_turns.map(|limit| limit.min(DEFAULT_VERIFIER_MAX_TURNS)),
+        TurnOverride::Unset => max_turns,
         TurnOverride::Disabled => None,
         TurnOverride::Value(limit) => Some(limit),
     };
@@ -785,18 +875,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_turn_budget_defaults_to_25_45_50_and_25_honors_cli_env_zero_and_rejects_garbage() {
-        assert_eq!(DEFAULT_MAX_TURNS, 50);
-        assert_eq!(DEFAULT_VERIFIER_MAX_TURNS, 25);
+    fn turn_limits_are_opt_in_and_cli_overrides_env() {
         let cfg = ReviewConfig::default();
         assert_eq!(
             resolve_turn_budget(&cfg, TurnBudgetEnv::default()),
-            Ok(TurnBudget {
-                max_turns: Some(50),
-                soft_steer_turn: Some(25),
-                wrap_up_turn: Some(45),
-                verifier_max_turns: Some(25),
-            })
+            Ok(TurnBudget::default())
         );
         assert_eq!(
             resolve_turn_budget(&cfg, turn_env(Some("   "), None, None, None)),
@@ -839,7 +922,7 @@ mod tests {
                 verifier_max_turns: Some(30),
             })
         );
-        // Small --max-turns caps unset verifier_max_turns instead of giving the verifier 25 turns.
+        // An explicit limit applies to the verifier too.
         assert_eq!(
             resolve_turn_budget(&cfg, turn_env(Some("5"), None, None, None)),
             Ok(TurnBudget {
@@ -888,27 +971,6 @@ mod tests {
         ] {
             assert!(resolve_turn_budget(&cfg, invalid).is_err());
         }
-    }
-
-    #[test]
-    fn runtime_wiring_uses_unified_default_turn_limits() {
-        let client: Arc<dyn LlmClient> =
-            Arc::new(triage_llm::client::MockLlmClient::new(Vec::new()));
-        let isolation: Arc<dyn Isolation> = Arc::new(MockIsolation::new(Vec::new()));
-        let wiring = RuntimeWiring::new(
-            client,
-            isolation,
-            "test-model".to_owned(),
-            ReasoningStrategy::Adaptive,
-        );
-        assert_eq!(wiring.turn_budget.max_turns, Some(DEFAULT_MAX_TURNS));
-        assert_eq!(wiring.turn_budget.soft_steer_turn, Some(25));
-        assert_eq!(wiring.turn_budget.wrap_up_turn, Some(45));
-        assert_eq!(
-            wiring.turn_budget.verifier_max_turns,
-            Some(DEFAULT_VERIFIER_MAX_TURNS)
-        );
-        assert_eq!(wiring.reasoning, ReasoningStrategy::Adaptive);
     }
 
     #[test]
@@ -996,6 +1058,7 @@ mod tests {
                     failed_analyzers: failed.clone(),
                 },
                 brief: Some(Brief {
+                    incomplete: None,
                     blocking: false,
                     outcome: PrOutcome::partial_review_handoff(&["triage.review.security"]),
                     summary: "Partial review.".to_owned(),
@@ -1015,7 +1078,7 @@ mod tests {
 
         let strict_cfg = ReviewConfig::default();
         assert_eq!(
-            exit_code_for_review(&strict_cfg, &output),
+            exit_code_for_review(strict_cfg.allow_partial, &output),
             ExitCode::from(1)
         );
 
@@ -1024,7 +1087,7 @@ mod tests {
             ..ReviewConfig::default()
         };
         assert_eq!(
-            exit_code_for_review(&allow_partial_cfg, &output),
+            exit_code_for_review(allow_partial_cfg.allow_partial, &output),
             ExitCode::SUCCESS
         );
         Ok(())

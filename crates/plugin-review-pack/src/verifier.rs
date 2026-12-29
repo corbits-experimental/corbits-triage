@@ -1,24 +1,19 @@
 //! Skeptic verifier backend with deterministic 25-line source excerpt pre-loading,
-//! optional sandboxed shell reproduction, and a bounded 1-turn JSON-repair retry.
+//! shell reproduction and individual verdicts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
 use triage_git::domain::{CodeAnchor, PrSignalKind};
-#[cfg(feature = "native")]
 use triage_git::extract_line_window;
-#[cfg(feature = "native")]
 use triage_git::git::{
     DEFAULT_MAX_OUTPUT_BYTES, git_resolve_diff_base, git_show_bounded, read_line_window_bounded,
 };
-use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
-use triage_llm::client::{ChatMessage, ChatRequest, LlmClient};
-use triage_llm::json::is_empty_sse_stream_error;
+use triage_llm::{AgentLoopConfig, LlmClient, agent_cli};
 use triage_proto::artifact::ContextScope;
 use triage_proto::builtin::verifier::{
     FindingVerdict, VerifierBackend, VerifierDecision, VerifierError,
@@ -29,23 +24,16 @@ use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
 
 use crate::SYSTEM_BASE_PROMPT;
-#[cfg(feature = "native")]
-use crate::response::normalize_anchor_path;
 use crate::sections::build_full_system_prompt;
-
-#[cfg(not(feature = "native"))]
-const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
 pub const VERIFIER_EXCERPT_RADIUS: u32 = 25;
-
-const VERIFIER_OUTPUT_SCHEMA: &str = "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"|\"dismiss\",\"reason\":\"<required when dismiss>\"}]}";
 
 /// LLM-backed [`VerifierBackend`] paired with L0's [`triage_proto::builtin::verifier::SkepticVerifierPostHook`].
 #[derive(Debug, Clone)]
 pub struct LlmSkepticVerifierBackend {
     client: Arc<dyn LlmClient>,
-    isolation: Option<Arc<dyn Isolation>>,
+    isolation: Arc<dyn Isolation>,
     agent_config: AgentLoopConfig,
     system_base: String,
     excerpt_radius: u32,
@@ -65,39 +53,72 @@ struct ExcerptSource<'a> {
     max_file_bytes: usize,
 }
 
-#[derive(Deserialize)]
-struct RawVerdicts {
-    verdicts: Vec<RawVerdict>,
+#[derive(Debug)]
+struct Verdicts {
+    candidates: BTreeMap<usize, Fingerprint>,
+    pending: BTreeSet<usize>,
+    filed: Vec<FindingVerdict>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CandidateIdField {
-    Int(u64),
-    Str(String),
-}
-
-#[derive(Deserialize)]
-struct RawVerdict {
-    id: Option<CandidateIdField>,
-    fingerprint: Option<String>,
-    decision: String,
-    reason: Option<String>,
+impl agent_cli::Commands for Verdicts {
+    fn help(&self) -> &'static str {
+        "verdict ID keep|dismiss 'REASON'"
+    }
+    fn pending(&self) -> Option<String> {
+        self.pending
+            .first()
+            .map(|id| format!("File triage verdict {id} keep|dismiss 'reason' next."))
+    }
+    fn retry_target(&self, args: &[&str]) -> Option<String> {
+        let ["verdict", id, ..] = args else {
+            return None;
+        };
+        self.candidates
+            .contains_key(&id.parse().ok()?)
+            .then(|| format!("verdict {id}"))
+    }
+    fn submit(&mut self, args: &[&str]) -> Result<(), String> {
+        let ["verdict", id, decision, reason] = args else {
+            return Err(self.help().into());
+        };
+        let number = id
+            .parse::<usize>()
+            .map_err(|_| "Use a numbered candidate.")?;
+        if reason.trim().is_empty() {
+            return Err("Give the evidence for this decision.".into());
+        }
+        let decision = match *decision {
+            "keep" => VerifierDecision::Keep,
+            "dismiss" => VerifierDecision::Dismiss {
+                reason: (*reason).into(),
+            },
+            _ => return Err(self.help().into()),
+        };
+        // Preserve conflicting submissions for the protocol's duplicate verdict check.
+        let fingerprint = self
+            .candidates
+            .get(&number)
+            .ok_or("Use a listed candidate ID.")?
+            .clone();
+        self.pending.remove(&number);
+        self.filed.push(FindingVerdict {
+            fingerprint,
+            decision,
+        });
+        Ok(())
+    }
 }
 
 impl LlmSkepticVerifierBackend {
-    /// Creates an [`LlmSkepticVerifierBackend`] using `client` and `model`.
     #[must_use]
-    pub fn new(client: Arc<dyn LlmClient>, model: impl Into<String>) -> Self {
-        Self::from_agent_config(client, AgentLoopConfig::new(model))
-    }
-
-    /// Creates an [`LlmSkepticVerifierBackend`] using `client` and an explicit [`AgentLoopConfig`].
-    #[must_use]
-    pub fn from_agent_config(client: Arc<dyn LlmClient>, agent_config: AgentLoopConfig) -> Self {
+    pub fn from_agent_config(
+        client: Arc<dyn LlmClient>,
+        isolation: Arc<dyn Isolation>,
+        agent_config: AgentLoopConfig,
+    ) -> Self {
         Self {
             client,
-            isolation: None,
+            isolation,
             agent_config,
             system_base: SYSTEM_BASE_PROMPT.to_owned(),
             excerpt_radius: VERIFIER_EXCERPT_RADIUS,
@@ -112,43 +133,15 @@ impl LlmSkepticVerifierBackend {
     }
 
     #[must_use]
-    pub fn with_isolation(mut self, isolation: Arc<dyn Isolation>) -> Self {
-        self.isolation = Some(isolation);
-        self
-    }
-
-    #[must_use]
     pub fn with_agent_config(mut self, config: AgentLoopConfig) -> Self {
         self.agent_config = config;
         self
     }
 }
 
-const fn verifier_shell_guidance(with_shell: bool) -> &'static str {
-    if with_shell {
-        "When a candidate depends on callers, definitions, interfaces, schemas, or runtime behavior outside the 25-line excerpt, inspect the full workspace files or run a concise read-only reproduction command via `shell` (`python3 -c`, `node -e`, `bun -e`, `pytest`, or `cargo test`; direct any caches or build output to `/tmp`) and cite the observed output.\n"
-    } else {
-        ""
-    }
-}
-
-const fn verifier_closing(with_shell: bool) -> &'static str {
-    if with_shell {
-        "Batch related checks and return strict JSON covering every candidate id exactly once as soon as every candidate is verified:"
-    } else {
-        "Return strict JSON covering every candidate id exactly once:"
-    }
-}
-
-fn build_pass_a_instructions(with_shell: bool) -> String {
-    let sources = if with_shell {
-        "the pre-loaded source excerpts, shared diff, linked context documents, and the full read-only repository checkout in your workspace"
-    } else {
-        "the pre-loaded source excerpts, shared diff, and linked context documents"
-    };
-    let shell_guidance = verifier_shell_guidance(with_shell);
-    let closing = verifier_closing(with_shell);
-
+const SHELL_GUIDANCE: &str = "Use the numbered excerpts and supplied documents to test the claim independently. If they settle it, file directly. Inspect only missing evidence. Cite evidence for each ID exactly once in the same shell call, e.g. triage verdict 1 keep 'reason' && triage verdict 2 dismiss 'reason' && triage done.";
+fn build_pass_a_instructions() -> String {
+    let sources = "the pre-loaded source excerpts, shared diff, linked documents and the workspace";
     format!(
         "### Skeptic Verifier Task\n\
          You are acting as the Triage Skeptic Verifier.\n\
@@ -163,20 +156,12 @@ fn build_pass_a_instructions(with_shell: bool) -> String {
          Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
          Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
          When a candidate makes a claim about a framework adapter, feature flag, or sibling file, read that file to verify the claim before keeping.\n\
-         {shell_guidance}\
-         {closing}\n\
-         {VERIFIER_OUTPUT_SCHEMA}"
+         {SHELL_GUIDANCE}"
     )
 }
 
-fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String {
-    let sources = if with_shell {
-        "the pre-loaded source excerpts, shared diff, and the full read-only repository checkout in your workspace"
-    } else {
-        "the pre-loaded source excerpts and shared diff"
-    };
-    let shell_guidance = verifier_shell_guidance(with_shell);
-    let closing = verifier_closing(with_shell);
+fn build_pass_b_instructions(kept_pass_a: &[String]) -> String {
+    let sources = "the source excerpts, shared diff and workspace";
     let kept_block = if kept_pass_a.is_empty() {
         String::new()
     } else {
@@ -195,9 +180,7 @@ fn build_pass_b_instructions(with_shell: bool, kept_pass_a: &[String]) -> String
          Verify each candidate on disk against {sources} and keep material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding), including distinct high-risk churn or maintenance drag that touches the same file as a kept Pass A defect.\n\
          {kept_block}\
          Dismiss a candidate when it is disproved on disk, duplicates the exact same defect already kept in Pass A (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
-         {shell_guidance}\
-         {closing}\n\
-         {VERIFIER_OUTPUT_SCHEMA}"
+         {SHELL_GUIDANCE}"
     )
 }
 
@@ -244,13 +227,12 @@ fn format_kept_core_findings(
         .collect()
 }
 
-#[cfg(feature = "native")]
 fn read_verifier_excerpt(
     source: &ExcerptSource<'_>,
     anchor: &CodeAnchor,
 ) -> Result<String, String> {
     let normalized_anchor = CodeAnchor {
-        path: normalize_anchor_path(&anchor.path).to_owned(),
+        path: anchor.path.trim().trim_start_matches("./").to_owned(),
         start_line: anchor.start_line,
         end_line: anchor.end_line,
     };
@@ -289,14 +271,6 @@ fn read_verifier_excerpt(
         source.max_file_bytes,
     )
     .map_err(|err| err.to_string())
-}
-
-#[cfg(not(feature = "native"))]
-fn read_verifier_excerpt(
-    _source: &ExcerptSource<'_>,
-    _anchor: &CodeAnchor,
-) -> Result<String, String> {
-    Err("local source excerpts require the 'native' feature".to_owned())
 }
 
 fn markdown_code_fence(body: &str) -> String {
@@ -365,55 +339,27 @@ impl LlmSkepticVerifierBackend {
         user_prompt: &str,
         candidates: &[(usize, &Finding<CodePrDomain>)],
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
-        let (messages, raw_content) = if let Some(isolation) = &self.isolation {
-            let run = run_shell_agent_loop(
-                self.client.as_ref(),
-                isolation.as_ref(),
-                system_prompt,
-                user_prompt,
-                &self.agent_config,
-            )
-            .map_err(|err| VerifierError::new(format!("verifier agent loop failed: {err}")))?;
-            (run.messages, run.content)
-        } else {
-            let messages = vec![
-                ChatMessage::system(system_prompt.to_owned()),
-                ChatMessage::user(user_prompt.to_owned()),
-            ];
-            let content = match self.client.complete(&ChatRequest {
-                model: self.agent_config.model.clone(),
-                messages: messages.clone(),
-                temperature_milli: self.agent_config.temperature_milli,
-                max_output_tokens: self.agent_config.max_output_tokens,
-                json_mode: true,
-                enable_shell_tool: false,
-                reasoning_effort: self.agent_config.reasoning_effort,
-            }) {
-                Ok(resp) => resp.content,
-                Err(err) if is_empty_sse_stream_error(&err) => String::new(),
-                Err(err) => {
-                    return Err(VerifierError::new(format!(
-                        "verifier LLM request failed: {err}"
-                    )));
-                }
-            };
-            (messages, content)
+        let commands = Verdicts {
+            candidates: candidates
+                .iter()
+                .map(|(id, f)| (*id, f.fingerprint.clone()))
+                .collect(),
+            pending: candidates.iter().map(|(id, _)| *id).collect(),
+            filed: Vec::new(),
         };
-
-        let schema_hint = format!(
-            "{VERIFIER_OUTPUT_SCHEMA} (every candidate id 1..={} must appear exactly once)",
-            candidates.len()
-        );
-        let (verdicts, _) = decode_or_repair_json(
-            self.client.as_ref(),
-            &messages,
-            &raw_content,
+        let (verdicts, stopped) = agent_cli::run(
+            Arc::clone(&self.client),
+            Arc::clone(&self.isolation),
+            system_prompt,
+            user_prompt,
             &self.agent_config,
-            &schema_hint,
-            |raw| decode_and_validate_verdicts(raw, candidates),
+            commands,
         )
-        .map_err(|err| VerifierError::new(err.to_string()))?;
-        Ok(verdicts)
+        .map_err(|e| VerifierError::new(e.to_string()))?;
+        if let Some(err) = stopped {
+            return Err(VerifierError::new(err.to_string()));
+        }
+        Ok(verdicts.filed)
     }
 }
 
@@ -435,14 +381,11 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         } else {
             self.system_base.clone()
         };
-        #[cfg(feature = "native")]
         let resolved_base = git_resolve_diff_base(
             &ctx.review().repo_root,
             &ctx.review().base_ref,
             &ctx.review().head_ref,
         );
-        #[cfg(not(feature = "native"))]
-        let resolved_base = ctx.review().base_ref.clone();
         let source = ExcerptSource {
             repo_root: &ctx.review().repo_root,
             head_ref: Some(ctx.review().head_ref.as_str()),
@@ -450,14 +393,13 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
             radius: self.excerpt_radius,
             max_file_bytes: self.max_file_bytes,
         };
-        let with_shell = self.isolation.is_some();
         let mut all_verdicts =
             Vec::with_capacity(core_candidates.len().saturating_add(churn_candidates.len()));
         let mut kept_pass_a = Vec::new();
 
         if !core_candidates.is_empty() {
             let evidence = render_verifier_evidence_pack(&source, &core_candidates);
-            let prompt = format!("{}\n\n{evidence}", build_pass_a_instructions(with_shell));
+            let prompt = format!("{}\n\n{evidence}", build_pass_a_instructions());
             let pass_a = self.run_pass(&system_prompt, &prompt, &core_candidates)?;
             kept_pass_a = format_kept_core_findings(&core_candidates, &pass_a);
             all_verdicts.extend(pass_a);
@@ -465,10 +407,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
 
         if !churn_candidates.is_empty() {
             let evidence = render_verifier_evidence_pack(&source, &churn_candidates);
-            let prompt = format!(
-                "{}\n\n{evidence}",
-                build_pass_b_instructions(with_shell, &kept_pass_a)
-            );
+            let prompt = format!("{}\n\n{evidence}", build_pass_b_instructions(&kept_pass_a));
             let pass_b = self.run_pass(&system_prompt, &prompt, &churn_candidates)?;
             all_verdicts.extend(pass_b);
         }
@@ -477,120 +416,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
     }
 }
 
-fn decode_and_validate_verdicts(
-    raw: &str,
-    candidates: &[(usize, &Finding<CodePrDomain>)],
-) -> Result<Vec<FindingVerdict>, String> {
-    let wire: RawVerdicts = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
-    let mut verdicts = Vec::with_capacity(wire.verdicts.len());
-    for item in wire.verdicts {
-        let fingerprint = resolve_fingerprint(item.id, item.fingerprint.as_deref(), candidates)?;
-        let decision = if item.decision.eq_ignore_ascii_case("keep") {
-            VerifierDecision::Keep
-        } else if item.decision.eq_ignore_ascii_case("dismiss") {
-            VerifierDecision::Dismiss {
-                reason: item.reason.unwrap_or_default(),
-            }
-        } else {
-            return Err(format!(
-                "unknown verdict decision '{}'; expected 'keep' or 'dismiss'",
-                item.decision
-            ));
-        };
-        verdicts.push(FindingVerdict {
-            fingerprint,
-            decision,
-        });
-    }
-    validate_verdict_coverage(&verdicts, candidates)?;
-    Ok(verdicts)
-}
-
-fn resolve_fingerprint(
-    id: Option<CandidateIdField>,
-    fingerprint: Option<&str>,
-    candidates: &[(usize, &Finding<CodePrDomain>)],
-) -> Result<Fingerprint, String> {
-    if let Some(field) = id {
-        let ordinal = match field {
-            CandidateIdField::Int(n) => {
-                usize::try_from(n).map_err(|_| format!("candidate id out of range: {n}"))?
-            }
-            CandidateIdField::Str(s) => {
-                let trimmed = s.trim();
-                trimmed
-                    .strip_prefix('#')
-                    .unwrap_or(trimmed)
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid candidate id '{s}'"))?
-            }
-        };
-        let (_, finding) = ordinal
-            .checked_sub(1)
-            .and_then(|idx| candidates.get(idx))
-            .ok_or_else(|| {
-                format!(
-                    "unknown candidate id #{ordinal}; expected 1..={}",
-                    candidates.len()
-                )
-            })?;
-        return Ok(finding.fingerprint.clone());
-    }
-    if let Some(fp) = fingerprint {
-        return Fingerprint::parse(fp).map_err(|e| format!("malformed verdict fingerprint: {e}"));
-    }
-    Err("verdict missing 'id'".to_owned())
-}
-
-fn validate_verdict_coverage(
-    verdicts: &[FindingVerdict],
-    candidates: &[(usize, &Finding<CodePrDomain>)],
-) -> Result<(), String> {
-    let expected: BTreeMap<&Fingerprint, usize> = candidates
-        .iter()
-        .map(|(id, f)| (&f.fingerprint, *id))
-        .collect();
-    let (mut seen, mut unknown, mut duplicate, mut blank_dismiss) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
-    for v in verdicts {
-        let Some(&id) = expected.get(&v.fingerprint) else {
-            unknown.push(v.fingerprint.as_str().to_owned());
-            continue;
-        };
-        if !seen.insert(&v.fingerprint) {
-            duplicate.push(format!("#{id}"));
-        }
-        if let VerifierDecision::Dismiss { reason } = &v.decision
-            && reason.trim().is_empty()
-        {
-            blank_dismiss.push(format!("#{id}"));
-        }
-    }
-    let missing: Vec<String> = candidates
-        .iter()
-        .filter(|(_, f)| !seen.contains(&f.fingerprint))
-        .map(|(id, _)| format!("#{id}"))
-        .collect();
-    let mut problems = Vec::new();
-    for (label, list) in [
-        ("missing candidate id(s)", missing),
-        ("unknown fingerprint(s)", unknown),
-        ("duplicate candidate id(s)", duplicate),
-        ("blank dismissal reason for candidate id(s)", blank_dismiss),
-    ] {
-        if !list.is_empty() {
-            problems.push(format!("{label}: {}", list.join(", ")));
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
-}
-
-#[cfg(all(test, feature = "native"))]
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::process::Command;
@@ -703,209 +529,5 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         result
-    }
-
-    fn make_verifier_finding(
-        rule: &str,
-        kind: PrSignalKind,
-        severity: triage_git::domain::PrSeverity,
-        anchor: Option<CodeAnchor>,
-        title: &str,
-    ) -> Result<Finding<CodePrDomain>, Box<dyn std::error::Error>> {
-        use triage_git::domain::PrFindingExt;
-        use triage_proto::keys::RuleId;
-
-        let rule_id = RuleId::parse(rule)?;
-        let loc = anchor
-            .as_ref()
-            .map_or_else(|| "0".to_owned(), |a| a.start_line.to_string());
-        let path = anchor.as_ref().map_or("src/lib.rs", |a| a.path.as_str());
-        Ok(Finding {
-            fingerprint: Fingerprint::derive(&rule_id, path, &loc),
-            rule_id,
-            title: title.to_owned(),
-            summary: format!("detail for {title}"),
-            anchor,
-            confidence_bps: 9_000,
-            ext: PrFindingExt {
-                kind,
-                severity,
-                evidence: "proof".to_owned(),
-                fixes: Vec::new(),
-            },
-        })
-    }
-
-    fn make_verifier_ctx(
-        run_id: &str,
-    ) -> Result<ReadOnlyContext<CodePrDomain>, Box<dyn std::error::Error>> {
-        use std::path::PathBuf;
-
-        use triage_git::domain::PrReviewContext;
-        use triage_proto::artifact::TypedBlobStore;
-        use triage_proto::domain::{GateMode, Policy};
-        use triage_proto::keys::{RevisionKey, RunId, SubjectKey};
-        use triage_proto::stages::{ReviewPlan, RunMeta};
-
-        let plan = ReviewPlan {
-            run_id: RunId::parse(run_id)?,
-            subject: SubjectKey::parse("github:acme/repo#7")?,
-            revision: RevisionKey::parse("deadbeef")?,
-            review: PrReviewContext {
-                repo_root: PathBuf::from("."),
-                base_ref: "main".to_owned(),
-                head_ref: "HEAD".to_owned(),
-                pr_title: "Auth update".to_owned(),
-                pr_body: String::new(),
-                linked_docs: Vec::new(),
-                changed_paths_override: None,
-                review_round: 1,
-            },
-        };
-        let policy = Policy::<CodePrDomain>::new(GateMode::Active);
-        Ok(ReadOnlyContext::new(
-            RunMeta::from_plan(plan, policy.snapshot()),
-            TypedBlobStore::new(),
-        ))
-    }
-
-    #[test]
-    fn verifier_runs_separate_pass_b_for_churn_with_shared_prefix_and_pass_a_kept_list()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use triage_git::domain::PrSeverity;
-        use triage_llm::client::{ChatResponse, MockLlmClient, TokenUsage};
-
-        let defect = make_verifier_finding(
-            "triage.review.logic/null-deref",
-            PrSignalKind::Defect,
-            PrSeverity::High,
-            Some(CodeAnchor::single_line("src/auth.rs", 42)),
-            "Missing token expiry check",
-        )?;
-        let drift = make_verifier_finding(
-            "triage.review.intent/scope-drift",
-            PrSignalKind::IntentDrift,
-            PrSeverity::Medium,
-            Some(CodeAnchor::single_line("src/cfg.rs", 10)),
-            "Disproved drift",
-        )?;
-        let churn = make_verifier_finding(
-            "triage.review.simplicity/dead-helper",
-            PrSignalKind::ChurnBloat,
-            PrSeverity::Low,
-            Some(CodeAnchor::single_line("src/auth.rs", 88)),
-            "Unused legacy helper",
-        )?;
-        let ctx = make_verifier_ctx("run-ver-passes")?;
-        let client = Arc::new(MockLlmClient::new(vec![
-            ChatResponse {
-                content: "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"},{\"id\":2,\"decision\":\"dismiss\",\"reason\":\"Spec permits default\"}]}".to_owned(),
-                tool_calls: Vec::new(),
-                usage: TokenUsage::default(),
-            },
-            ChatResponse {
-                content: "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"}]}".to_owned(),
-                tool_calls: Vec::new(),
-                usage: TokenUsage::default(),
-            },
-        ]));
-        let backend = LlmSkepticVerifierBackend::new(
-            Arc::clone(&client) as Arc<dyn LlmClient>,
-            "qwen3-coder",
-        );
-        let verdicts = backend.verify(&[defect.clone(), churn.clone(), drift.clone()], &ctx)?;
-        assert_eq!(verdicts.len(), 3);
-
-        let recorded = client.recorded_requests();
-        assert_eq!(recorded.len(), 2);
-        let core_req = recorded.first().ok_or("missing pass A request")?;
-        let churn_req = recorded.get(1).ok_or("missing pass B request")?;
-        assert_eq!(
-            core_req.messages.first().map(|m| m.content.as_str()),
-            churn_req.messages.first().map(|m| m.content.as_str())
-        );
-        let core_user = core_req
-            .messages
-            .get(1)
-            .map(|m| m.content.as_str())
-            .ok_or("missing pass A user prompt")?;
-        let churn_user = churn_req
-            .messages
-            .get(1)
-            .map(|m| m.content.as_str())
-            .ok_or("missing pass B user prompt")?;
-        assert!(core_user.contains("Missing token expiry check"));
-        assert!(core_user.contains("Disproved drift"));
-        assert!(!core_user.contains("Unused legacy helper"));
-        assert!(churn_user.contains("Unused legacy helper"));
-        assert!(churn_user.contains("- [high] src/auth.rs:42 Missing token expiry check"));
-        assert!(!churn_user.contains("- #1 [high] src/auth.rs:42 Missing token expiry check"));
-        assert!(!churn_user.contains("Disproved drift"));
-
-        let by_fp: BTreeMap<&Fingerprint, &VerifierDecision> = verdicts
-            .iter()
-            .map(|v| (&v.fingerprint, &v.decision))
-            .collect();
-        assert_eq!(
-            by_fp.get(&defect.fingerprint),
-            Some(&&VerifierDecision::Keep)
-        );
-        assert_eq!(
-            by_fp.get(&churn.fingerprint),
-            Some(&&VerifierDecision::Keep)
-        );
-        assert!(matches!(
-            by_fp.get(&drift.fingerprint),
-            Some(VerifierDecision::Dismiss { .. })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn toolless_verifier_recovers_from_empty_reasoning_only_sse_stream()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use triage_git::domain::PrSeverity;
-        use triage_llm::client::{ChatResponse, MockLlmClient, TokenUsage};
-        use triage_llm::error::LlmError;
-
-        let finding = make_verifier_finding(
-            "triage.review.logic/bug",
-            PrSignalKind::Defect,
-            PrSeverity::High,
-            None,
-            "Bug",
-        )?;
-        let ctx = make_verifier_ctx("run-ver-sse")?;
-        let client = Arc::new(MockLlmClient::from_results(vec![
-            Err(LlmError::json_parse(
-                0,
-                "SSE stream completed without content or tool_calls",
-            )),
-            Ok(ChatResponse {
-                content: "{\"verdicts\":[{\"id\":1,\"decision\":\"keep\"}]}".to_owned(),
-                tool_calls: Vec::new(),
-                usage: TokenUsage::default(),
-            }),
-        ]));
-        let backend = LlmSkepticVerifierBackend::new(client, "qwen3-coder");
-        let verdicts = backend.verify(&[finding], &ctx)?;
-        assert_eq!(verdicts.len(), 1);
-        assert!(matches!(
-            verdicts.first().map(|v| &v.decision),
-            Some(VerifierDecision::Keep)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn pass_b_instructions_include_pass_a_kept_list_only_when_present() {
-        let kept_item = "[high] src/auth.rs:42 Missing token expiry check";
-        let empty_kept = build_pass_b_instructions(false, &[]);
-        assert!(empty_kept.contains(VERIFIER_OUTPUT_SCHEMA));
-        assert!(!empty_kept.contains(kept_item));
-
-        let with_kept = build_pass_b_instructions(true, &[kept_item.to_owned()]);
-        assert!(with_kept.contains(VERIFIER_OUTPUT_SCHEMA));
-        assert!(with_kept.contains(kept_item));
     }
 }

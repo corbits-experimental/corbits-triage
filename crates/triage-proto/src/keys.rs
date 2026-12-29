@@ -10,17 +10,17 @@ const ERR_ASCII_TOKEN: &str = "must be non-empty ASCII graphic characters";
 const ERR_SHA256_HEX: &str = "must be a 64-char lowercase hex SHA-256 digest";
 
 /// Validation error returned when parsing or constructing a typed key.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 #[error("invalid {kind}: {reason}")]
 pub struct KeyError {
-    pub kind: &'static str,
+    pub kind: String,
     pub reason: String,
 }
 
 impl KeyError {
     fn new(kind: &'static str, reason: impl Into<String>) -> Self {
         Self {
-            kind,
+            kind: kind.into(),
             reason: reason.into(),
         }
     }
@@ -424,6 +424,16 @@ impl CacheKey {
 }
 
 impl ContentHash {
+    /// Hash a stream without holding all bytes in memory.
+    ///
+    /// # Errors
+    /// Returns the first read error.
+    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut digest = Sha256::new();
+        std::io::copy(&mut reader, &mut digest)?;
+        Ok(Self(encode_hex(&digest.finalize())))
+    }
+
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self(sha256_hex(bytes))

@@ -33,7 +33,7 @@ pub struct LinkedDoc {
 }
 
 /// Context passed through Stages 2-5 for one pull-request review run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrReviewContext {
     pub repo_root: PathBuf,
     pub base_ref: String,
@@ -216,6 +216,20 @@ pub enum PrOutcome {
 }
 
 impl PrOutcome {
+    /// Never present a partial summary as a completed review.
+    pub fn check_completion(brief: &mut triage_proto::stages::Brief<CodePrDomain>) {
+        if brief.incomplete.is_some() {
+            brief.summary = format!(
+                "Brief incomplete. Retained {} finding(s). Review the evidence and rerun Brief before merging.",
+                brief.findings.len()
+            );
+            brief.outcome = Self::RouteToPerson {
+                owner: "Code Reviewer".into(),
+                reason: brief.summary.clone(),
+            };
+        }
+    }
+
     /// Builds the fail-safe human handoff outcome when one or more analyzer lenses failed.
     #[must_use]
     pub fn partial_review_handoff(failed_ids: &[&str]) -> Self {
@@ -242,7 +256,7 @@ impl PrOutcome {
 }
 
 /// Conclusion status reported on a CI check run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CiConclusion {
     Success,
     Neutral,
@@ -251,7 +265,7 @@ pub enum CiConclusion {
 }
 
 /// External side effects emitted by Stage 1 routing or Stage 5 Action Gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrOutboundAction {
     InlineComment {
         repo: String,
@@ -402,7 +416,7 @@ impl Default for PrPolicyExt {
 }
 
 /// Typed patch updating any individual field on [`PrPolicyExt`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrPolicyPatch {
     DeliveryMode(PrDeliveryMode),
     MaxInlineComments(Option<u32>),

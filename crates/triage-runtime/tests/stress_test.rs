@@ -31,19 +31,19 @@ use triage_proto::domain::{
     AnalyzerOutput, ExecutionMode, Finding, GateMode, OutcomeEvent, OutcomeSignal, Policy,
     PolicyError, PolicyProposal, RuleChange, RuleMode, RulePolicy, RuledOut,
 };
-use triage_proto::engine::{PluginPack, TriageEngine};
 use triage_proto::hooks::{HookError, StageError};
 use triage_proto::keys::{
     ArtifactKey, CacheKey, ContentHash, Fingerprint, KeyError, PluginId, PluginVersion, PolicyHash,
     RevisionKey, RuleId, RulePattern, RunId, SchemaId, SubjectKey, validate_static_member_segment,
     validate_static_plugin_id, validate_static_schema_id, validate_static_segment,
 };
+use triage_proto::registry::{PluginPack, PluginRegistry};
 use triage_proto::stages::{
     ActionPlan, ActionPlanner, ActionVisibility, Analyzer, AnchorPlacement, Brief, BriefFinding,
-    BriefStageInput, BriefSynthesizer, CandidateAction, EventRouter as _, GatherCache,
-    GatherPlugin, ReadOnlyContext, RouteCommand, RunMeta, SuppressionReason, VerificationStatus,
+    BriefStageInput, BriefSynthesizer, CandidateAction, GatherCache, GatherPlugin, ReadOnlyContext,
+    RunMeta, SuppressionReason, VerificationStatus,
 };
-use triage_proto::{AnalyzeTaskOutput, GatherTaskOutput, ReviewStep};
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -277,6 +277,7 @@ impl Analyzer<PrDomain> for SneakyLeanAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -322,6 +323,7 @@ impl Analyzer<PrDomain> for UnmetDependencyAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -334,7 +336,7 @@ fn test_01_full_pr_review_pipeline() -> TestResult {
     let agent_runs = Arc::new(AtomicUsize::new(0));
 
     let v1 = PluginVersion::parse("1.0.0")?;
-    let mut engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let mut engine = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::clone(&diff_runs),
@@ -442,7 +444,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
     let policy = Policy::<PrDomain>::new(GateMode::Active);
 
     // Part A: LeanOnly analyzer attempting to read Full PrTicketsPayload fails with AudienceDenied.
-    let engine_sneaky = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let engine_sneaky = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -471,7 +473,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
 
     // Part B: Full analyzer reading Full PrTicketsPayload succeeds.
     let agent_runs = Arc::new(AtomicUsize::new(0));
-    let engine_full = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let engine_full = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -492,7 +494,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
     let gather_runs = Arc::new(AtomicUsize::new(0));
     let missing_key = ArtifactKey::parse("triage.sbom/dependencies")?;
     let bad_analyzer_id = PluginId::parse("triage.sbom-check")?;
-    let engine_missing = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let engine_missing = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::clone(&gather_runs),
@@ -519,7 +521,7 @@ fn test_02_audience_isolation_and_fail_fast_requires() -> TestResult {
     // Part D: LeanOnly analyzer declaring a Full artifact in requires() fails pre-flight validation.
     let scope_gather_runs = Arc::new(AtomicUsize::new(0));
     let scope_bad_id = PluginId::parse("triage.lean-asks-full")?;
-    let engine_bad_scope = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let engine_bad_scope = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(TicketsGatherPlugin::new(
             PluginVersion::parse("1.0.0")?,
             Arc::clone(&scope_gather_runs),
@@ -553,7 +555,7 @@ fn test_03_verifier_collapse_fallback() -> TestResult {
     let policy = Policy::<PrDomain>::new(GateMode::Active);
 
     // Case A: Backend error preserves raw findings.
-    let mut engine_err = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let mut engine_err = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -575,7 +577,7 @@ fn test_03_verifier_collapse_fallback() -> TestResult {
     ));
 
     // Case B: Empty verdict list collapse preserves raw findings.
-    let mut engine_empty = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let mut engine_empty = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -597,7 +599,7 @@ fn test_03_verifier_collapse_fallback() -> TestResult {
     ));
 
     // Case C: Blank dismissal justification triggers fallback preserving raw findings.
-    let mut engine_blank = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let mut engine_blank = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -620,7 +622,7 @@ fn test_03_verifier_collapse_fallback() -> TestResult {
 
     // Case D: Opting out via `.with_reject_blank_dismissal(false)` accepts blank dismissals.
     let mut engine_allow_blank =
-        TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+        PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
             .with_gather_plugin(GitDiffGatherPlugin::new(
                 v1.clone(),
                 Arc::new(AtomicUsize::new(0)),
@@ -651,9 +653,9 @@ fn test_04_gather_cache_and_selective_invalidation() -> TestResult {
     let policy = Policy::<PrDomain>::new(GateMode::Active);
 
     let build_engine =
-        |diff_ver: &str, ticket_ver: &str| -> Result<TriageEngine<PrDomain>, KeyError> {
+        |diff_ver: &str, ticket_ver: &str| -> Result<PluginRegistry<PrDomain>, KeyError> {
             Ok(
-                TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+                PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
                     .with_gather_plugin(GitDiffGatherPlugin::new(
                         PluginVersion::parse(diff_ver)?,
                         Arc::clone(&diff_runs),
@@ -728,7 +730,7 @@ fn test_05_slack_interactive_trigger_bypasses_pr_pipeline() -> TestResult {
     let pure_runs = Arc::new(AtomicUsize::new(0));
     let v1 = PluginVersion::parse("1.0.0")?;
 
-    let engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let engine = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::clone(&diff_runs),
@@ -767,10 +769,10 @@ fn test_05_slack_interactive_trigger_bypasses_pr_pipeline() -> TestResult {
     Ok(())
 }
 
-fn build_pr_action_gate_engine() -> Result<TriageEngine<PrDomain>, KeyError> {
+fn build_pr_action_gate_engine() -> Result<PluginRegistry<PrDomain>, KeyError> {
     let v1 = PluginVersion::parse("1.0.0")?;
     Ok(
-        TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+        PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
             .with_gather_plugin(GitDiffGatherPlugin::new(
                 v1.clone(),
                 Arc::new(AtomicUsize::new(0)),
@@ -817,7 +819,7 @@ fn make_gate_policy(
 }
 
 fn verify_gate_suppression_modes(
-    engine: &TriageEngine<PrDomain>,
+    engine: &PluginRegistry<PrDomain>,
     trigger: &PrTrigger,
     shadow_rule: &RuleId,
     comment_rule: &RuleId,
@@ -1018,7 +1020,7 @@ fn test_08_improve_loop_and_optimistic_policy_concurrency() -> TestResult {
         );
     let initial_hash = policy.hash();
 
-    let engine = TriageEngine::new(AcmeEventRouter, AcmeBriefSynthesizer, AcmeActionPlanner)
+    let engine = PluginRegistry::new(AcmeEventRouter, AcmeBriefSynthesizer, AcmeActionPlanner)
         .with_improver(AcmeImprover::new(4, 7_500, Some(70)));
 
     let subject = SubjectKey::parse("acme:release/rel-100")?;
@@ -1075,7 +1077,7 @@ fn test_08_improve_loop_and_optimistic_policy_concurrency() -> TestResult {
 #[test]
 fn test_09_enterprise_acme_domain_end_to_end() -> TestResult {
     let v1 = PluginVersion::parse("2.0.0")?;
-    let engine = TriageEngine::new(AcmeEventRouter, AcmeBriefSynthesizer, AcmeActionPlanner)
+    let engine = PluginRegistry::new(AcmeEventRouter, AcmeBriefSynthesizer, AcmeActionPlanner)
         .with_gather_plugin(LadybugGatherPlugin::new(v1.clone())?)
         .with_analyzer(BlastRadiusAnalyzer::new(v1)?);
 
@@ -1221,8 +1223,8 @@ fn test_10_negative_key_validation_and_replay_determinism() -> TestResult {
     );
 
     let v1 = PluginVersion::parse("1.0.0")?;
-    let build = || -> Result<TriageEngine<PrDomain>, KeyError> {
-        let mut eng = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let build = || -> Result<PluginRegistry<PrDomain>, KeyError> {
+        let mut eng = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
             .with_gather_plugin(GitDiffGatherPlugin::new(
                 v1.clone(),
                 Arc::new(AtomicUsize::new(0)),
@@ -1263,9 +1265,9 @@ fn test_10_negative_key_validation_and_replay_determinism() -> TestResult {
     Ok(())
 }
 
-fn build_ratcheted_pr_engine() -> Result<TriageEngine<PrDomain>, KeyError> {
+fn build_ratcheted_pr_engine() -> Result<PluginRegistry<PrDomain>, KeyError> {
     let v1 = PluginVersion::parse("1.0.0")?;
-    let mut engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let mut engine = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1286,7 +1288,7 @@ fn build_ratcheted_pr_engine() -> Result<TriageEngine<PrDomain>, KeyError> {
     Ok(engine)
 }
 
-fn verify_unlimited_and_capped_inline(engine: &TriageEngine<PrDomain>) -> TestResult {
+fn verify_unlimited_and_capped_inline(engine: &PluginRegistry<PrDomain>) -> TestResult {
     let many_lines: Vec<DiffLine> = (1..=25u32)
         .map(|line_no| DiffLine {
             line_number: line_no,
@@ -1355,7 +1357,7 @@ fn verify_unlimited_and_capped_inline(engine: &TriageEngine<PrDomain>) -> TestRe
     Ok(())
 }
 
-fn verify_advisory_policy(engine: &TriageEngine<PrDomain>) -> TestResult {
+fn verify_advisory_policy(engine: &PluginRegistry<PrDomain>) -> TestResult {
     let advisory_policy = Policy::<PrDomain>::new(GateMode::Active)
         .with_ext(PrPolicyExt {
             delivery_mode: PrDeliveryMode::None,
@@ -1413,7 +1415,7 @@ fn verify_advisory_policy(engine: &TriageEngine<PrDomain>) -> TestResult {
 
 fn verify_auto_merge_on_clean() -> TestResult {
     let v1 = PluginVersion::parse("1.0.0")?;
-    let clean_engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+    let clean_engine = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1529,7 +1531,7 @@ fn test_12_optional_stages_and_all_findings_visibility() -> TestResult {
     );
 
     // 1. Gather + Analyze only: brief == None, action_gate == None.
-    let engine_analyze_only = TriageEngine::minimal(PrEventRouter)
+    let engine_analyze_only = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1546,7 +1548,7 @@ fn test_12_optional_stages_and_all_findings_visibility() -> TestResult {
     assert!(review_a.action_gate.is_none());
 
     // 2. Gather + Analyze + Brief only: brief == Some, action_gate == None.
-    let engine_brief_only = TriageEngine::minimal(PrEventRouter)
+    let engine_brief_only = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1563,7 +1565,8 @@ fn test_12_optional_stages_and_all_findings_visibility() -> TestResult {
     assert!(review_b.action_gate.is_none());
 
     // 3. ActionPlanner without BriefSynthesizer rejected fail-fast.
-    let engine_invalid = TriageEngine::minimal(PrEventRouter).with_action_planner(PrActionPlanner);
+    let engine_invalid =
+        PluginRegistry::minimal(PrEventRouter).with_action_planner(PrActionPlanner);
     let invalid_err = engine_invalid
         .validate_configuration()
         .err()
@@ -1576,7 +1579,7 @@ fn test_12_optional_stages_and_all_findings_visibility() -> TestResult {
     // 4. ActionVisibility::AllFindings receives 100% of findings (including Shadow!) without core overriding it.
     let seen_total = Arc::new(AtomicUsize::new(0));
     let seen_shadow = Arc::new(AtomicUsize::new(0));
-    let engine_all = TriageEngine::minimal(PrEventRouter)
+    let engine_all = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1703,6 +1706,7 @@ impl Analyzer<PrDomain> for BarrierAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -1711,9 +1715,9 @@ const fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
 fn test_13_parallel_execution_and_send_sync_proof() -> TestResult {
-    // Compile-time Send + Sync proof on full TriageEngine for both built-in and external domains!
-    assert_send_sync::<TriageEngine<PrDomain>>();
-    assert_send_sync::<TriageEngine<AcmeDomain>>();
+    // Compile-time Send + Sync proof on full PluginRegistry for both built-in and external domains!
+    assert_send_sync::<PluginRegistry<PrDomain>>();
+    assert_send_sync::<PluginRegistry<AcmeDomain>>();
 
     let v1 = PluginVersion::parse("1.0.0")?;
     let gather_barrier = Arc::new(Barrier::new(2));
@@ -1722,7 +1726,7 @@ fn test_13_parallel_execution_and_send_sync_proof() -> TestResult {
     let analyzer_a = PluginId::parse("triage.par-a")?;
     let analyzer_b = PluginId::parse("triage.par-b")?;
 
-    let engine = TriageEngine::minimal(PrEventRouter)
+    let engine = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(BarrierGatherPlugin {
             plugin_id: PluginId::parse("triage.git-diff")?,
             version: v1.clone(),
@@ -1822,6 +1826,7 @@ impl Analyzer<PrDomain> for SpoofingRuleAnalyzer {
                 }],
                 notes: Vec::new(),
                 skipped: false,
+                incomplete: None,
             });
         }
         Ok(AnalyzerOutput {
@@ -1846,6 +1851,7 @@ impl Analyzer<PrDomain> for SpoofingRuleAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -1884,7 +1890,7 @@ fn verify_spoofing_and_gather_contracts(
     policy: &Policy<PrDomain>,
 ) -> TestResult {
     let spoof_id = PluginId::parse("triage.spoofer")?;
-    let eng_spoof = TriageEngine::minimal(PrEventRouter)
+    let eng_spoof = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1903,7 +1909,7 @@ fn verify_spoofing_and_gather_contracts(
         StageError::AnalyzerRuleNamespaceViolation { analyzer, .. } if analyzer == spoof_id
     ));
 
-    let eng_spoof_ro = TriageEngine::minimal(PrEventRouter)
+    let eng_spoof_ro = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1922,7 +1928,7 @@ fn verify_spoofing_and_gather_contracts(
         StageError::AnalyzerRuleNamespaceViolation { analyzer, .. } if analyzer == spoof_id
     ));
 
-    let dup_gather = TriageEngine::minimal(PrEventRouter)
+    let dup_gather = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -1937,7 +1943,7 @@ fn verify_spoofing_and_gather_contracts(
     ));
 
     let eng_incomplete =
-        TriageEngine::minimal(PrEventRouter).with_gather_plugin(IncompleteGatherPlugin {
+        PluginRegistry::minimal(PrEventRouter).with_gather_plugin(IncompleteGatherPlugin {
             id: PluginId::parse("triage.git-diff")?,
             version: v1.clone(),
         });
@@ -1967,7 +1973,7 @@ fn verify_codec_and_route_gate_invariants() -> TestResult {
         user_id: "U1".to_owned(),
         prompt: "help".to_owned(),
     };
-    let router_engine = TriageEngine::minimal(PrEventRouter);
+    let router_engine = PluginRegistry::minimal(PrEventRouter);
     let rep_active = router_engine.handle_trigger(
         slack_trigger.clone(),
         &Policy::<PrDomain>::new(GateMode::Active),
@@ -2009,7 +2015,7 @@ fn verify_strict_verifier_and_input_cache_invalidation(
         ("run-14-dup", 1u8),
         ("run-14-partial", 2u8),
     ] {
-        let mut eng = TriageEngine::minimal(PrEventRouter)
+        let mut eng = PluginRegistry::minimal(PrEventRouter)
             .with_gather_plugin(GitDiffGatherPlugin::new(
                 v1.clone(),
                 Arc::new(AtomicUsize::new(0)),
@@ -2041,7 +2047,7 @@ fn verify_strict_verifier_and_input_cache_invalidation(
     let cache = InMemoryGatherCache::new();
     let diff_runs = Arc::new(AtomicUsize::new(0));
     let ticket_runs = Arc::new(AtomicUsize::new(0));
-    let cache_eng = TriageEngine::minimal(PrEventRouter)
+    let cache_eng = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::clone(&diff_runs),
@@ -2230,7 +2236,7 @@ fn verify_improver_caps_and_atomic_import(
     exact_rule: &RuleId,
 ) -> TestResult {
     let eng_imp =
-        TriageEngine::minimal(PrEventRouter).with_improver(NoiseDemotionImprover::new(5, 5_000));
+        PluginRegistry::minimal(PrEventRouter).with_improver(NoiseDemotionImprover::new(5, 5_000));
     let subject = SubjectKey::parse("github:acme/payments#42")?;
     let mut outcomes = Vec::new();
     for i in 0..15usize {
@@ -2249,7 +2255,7 @@ fn verify_improver_caps_and_atomic_import(
         .ok_or("expected evidence")?;
     assert_eq!(ev.sample_runs.len(), 15);
 
-    let eng_imp_capped = TriageEngine::minimal(PrEventRouter)
+    let eng_imp_capped = PluginRegistry::minimal(PrEventRouter)
         .with_improver(NoiseDemotionImprover::new(5, 5_000).with_max_sample_runs(Some(3)));
     let imp_capped = eng_imp_capped.run_improve(&outcomes, base)?;
     let ev_capped = at(&imp_capped.proposals, 0)?
@@ -2397,6 +2403,7 @@ impl BriefSynthesizer<PrDomain> for StrayPassBriefSynthesizer {
             })
             .collect();
         Ok(Brief {
+            incomplete: None,
             blocking: true,
             outcome: PrOutcome::Pass,
             summary: "stray pass with visible findings".to_owned(),
@@ -2418,7 +2425,7 @@ struct PrStandardReviewPack {
 }
 
 impl PluginPack<PrDomain> for PrStandardReviewPack {
-    fn register(self, engine: &mut TriageEngine<PrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<PrDomain>) -> Result<(), StageError> {
         engine
             .add_gather_plugin(GitDiffGatherPlugin::new(
                 self.version.clone(),
@@ -2460,7 +2467,7 @@ fn verify_short_circuit_and_duplicate_key_hardening(
     )?;
     let bad_bundle = bad_schema_store.export_bundle(&[bad_meta.key])?;
 
-    let bad_schema_eng = TriageEngine::minimal(PrEventRouter)
+    let bad_schema_eng = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(TicketsGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -2530,7 +2537,7 @@ fn verify_short_circuit_and_duplicate_key_hardening(
 }
 
 fn verify_ratchet_hardening(v1: &PluginVersion, policy: &Policy<PrDomain>) -> TestResult {
-    let mut ratchet_err_eng = TriageEngine::minimal(PrEventRouter)
+    let mut ratchet_err_eng = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -2554,14 +2561,14 @@ fn verify_ratchet_hardening(v1: &PluginVersion, policy: &Policy<PrDomain>) -> Te
     assert!(matches!(
         &ratchet_err,
         StageError::Hook(HookError {
-            hook_name: "triage.builtin/anchor-and-verdict-ratchet",
+            hook_name,
             message,
-        }) if message.contains("schema mismatch")
+        }) if hook_name=="triage.builtin/anchor-and-verdict-ratchet" && message.contains("schema mismatch")
     ));
 
     let mut non_blocking_policy = Policy::<PrDomain>::new(GateMode::Active);
     non_blocking_policy.ext.blocking_policy = PrBlockingPolicy::BlockRulesOnly;
-    let mut stray_pass_eng = TriageEngine::minimal(PrEventRouter)
+    let mut stray_pass_eng = PluginRegistry::minimal(PrEventRouter)
         .with_gather_plugin(GitDiffGatherPlugin::new(
             v1.clone(),
             Arc::new(AtomicUsize::new(0)),
@@ -2594,7 +2601,7 @@ fn verify_plugin_packs(v1: &PluginVersion, policy: &Policy<PrDomain>) -> TestRes
     let static_runs = Arc::new(AtomicUsize::new(0));
     let agent_runs = Arc::new(AtomicUsize::new(0));
 
-    let mut pack_eng = TriageEngine::minimal(PrEventRouter);
+    let mut pack_eng = PluginRegistry::minimal(PrEventRouter);
     pack_eng.register_pack(PrStandardReviewPack {
         version: v1.clone(),
         cache: cache.clone(),
@@ -2657,7 +2664,7 @@ fn verify_plugin_packs(v1: &PluginVersion, policy: &Policy<PrDomain>) -> TestRes
     let imp_out = pack_eng.run_improve(&outcomes, policy)?;
     assert_eq!(imp_out.proposals.len(), 1);
 
-    let builder_eng = TriageEngine::minimal(PrEventRouter).with_pack(PrStandardReviewPack {
+    let builder_eng = PluginRegistry::minimal(PrEventRouter).with_pack(PrStandardReviewPack {
         version: PluginVersion::parse("1.0.0")?,
         cache,
         diff_runs: Arc::new(AtomicUsize::new(0)),
@@ -2679,120 +2686,84 @@ fn test_16_hardening_short_circuit_dup_keys_ratchet_and_packs() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn test_17_review_session_step_machine_parity_and_out_of_order_determinism() -> TestResult {
-    let v1 = PluginVersion::parse("1.0.0")?;
-    let dismiss_rule = RuleId::parse("triage.static-lint/no-unwrap")?;
-    let policy = Policy::<PrDomain>::new(GateMode::Active).with_exact_rule(
-        RuleId::parse("triage.static-lint/no-hardcoded-secret")?,
-        RulePolicy::new(RuleMode::Block, 15_000),
-    );
-
-    let build_engine = |cache: InMemoryGatherCache| -> Result<TriageEngine<PrDomain>, KeyError> {
-        let mut engine = TriageEngine::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
-            .with_gather_cache(cache)
-            .with_gather_plugin(GitDiffGatherPlugin::new(
-                v1.clone(),
-                Arc::new(AtomicUsize::new(0)),
-            )?)
-            .with_gather_plugin(TicketsGatherPlugin::new(
-                v1.clone(),
-                Arc::new(AtomicUsize::new(0)),
-            )?)
-            .with_analyzer(PureStaticAnalyzer::new(
-                v1.clone(),
-                Arc::new(AtomicUsize::new(0)),
-            )?)
-            .with_analyzer(
-                SimulatedAgenticAnalyzer::new(v1.clone(), Arc::new(AtomicUsize::new(0)))?
-                    .with_out_of_hunk_finding(true),
-            );
-        engine
-            .analyze_hooks
-            .add_post(SkepticVerifierPostHook::new(SelectiveSkepticVerifier {
-                dismiss_rule: dismiss_rule.clone(),
-            }));
-        engine.brief_hooks.add_post(AnchorAndVerdictRatchetHook);
-        Ok(engine)
+#[tokio::test(flavor = "current_thread")]
+async fn verification_branch_reuses_recorded_evidence_and_analysis() -> TestResult {
+    use corbits_core::LocalRuntime;
+    use triage_proto::{registry::ReviewRunReport, stages::RouteCommand};
+    type Output = Result<ReviewRunReport<PrDomain>, StageError>;
+    let gathered = Arc::new(AtomicUsize::new(0));
+    let analyzed = Arc::new(AtomicUsize::new(0));
+    let version = PluginVersion::parse("1.0.0")?;
+    let registry = PluginRegistry::new(PrEventRouter, PrBriefSynthesizer, PrActionPlanner)
+        .with_gather_plugin(GitDiffGatherPlugin::new(
+            version.clone(),
+            Arc::clone(&gathered),
+        )?)
+        .with_analyzer(PureStaticAnalyzer::new(version, Arc::clone(&analyzed))?);
+    let mut original = registry.clone();
+    original
+        .analyze_hooks
+        .add_post(SkepticVerifierPostHook::new(FailingVerifier));
+    let policy = Policy::<PrDomain>::new(GateMode::Active).snapshot();
+    let mut trigger = sample_pr_trigger("branch", "sha1")?;
+    if let PrTrigger::PullRequestSynchronized { files, .. } = &mut trigger {
+        files.first_mut().ok_or("file")?.added_lines.push(DiffLine {
+            line_number: 27,
+            content: "evidence".repeat(16384),
+        });
+    }
+    let route = registry.router.route(&trigger, &policy)?;
+    let Some(RouteCommand::RunReview(plan)) = route.commands.into_iter().next() else {
+        return Err("no review".into());
     };
-
-    let trigger = sample_pr_trigger("run-17", "sha17")?;
-    let reference_engine = build_engine(InMemoryGatherCache::new())?;
-    let expected_report = at(
-        &reference_engine.handle_trigger(&trigger, &policy)?.reviews,
-        0,
-    )?
-    .clone();
-
-    let route = PrEventRouter.route(&trigger, &policy.snapshot())?;
-    let plan = match at(&route.commands, 0)? {
-        RouteCommand::RunReview(plan) => plan.clone(),
-        other => return Err(format!("expected RunReview, got {other:?}").into()),
+    let dir = std::env::temp_dir().join(format!("triage-branch-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let open = || corbits_core_sqlite::open(&dir.join("review.db"), "branch");
+    let id = {
+        let runtime = LocalRuntime::builder()
+            .name("branch")
+            .stores(open()?)
+            .build()?;
+        let job = triage_runtime::review("review", &Arc::new(original));
+        let run = runtime
+            .start(&job, RunMeta::from_plan(plan, policy))
+            .await?;
+        let report = triage_runtime::finish::<PrDomain>(&run).await?;
+        assert!(matches!(
+            report.analyze.verification,
+            VerificationStatus::FallbackPreservedRaw { raw_count: 2, .. }
+        ));
+        runtime.shutdown().await;
+        run.id().to_string()
     };
-
-    // Cold cache: drive ReviewSession manually with reversed Gather and Analyze output order.
-    let session_cache = InMemoryGatherCache::new();
-    let session_engine = build_engine(session_cache.clone())?;
-    let mut session = session_engine.start_review(plan.clone(), &policy)?;
-    assert_eq!(session.meta().run_id, expected_report.run_id);
-    assert!(session.context().is_none());
-
-    let gather_indices: Vec<usize> = match session.next_step() {
-        ReviewStep::RunGather(tasks) => {
-            assert_eq!(tasks.len(), 2);
-            tasks.iter().map(|t| t.plugin_idx).collect()
-        }
-        other => return Err(format!("expected RunGather step, got {other:?}").into()),
-    };
-
-    // Guard rails: wrong-stage apply and missing outputs fail without corrupting session state.
-    assert!(session.apply_analyze_outputs(Vec::new()).is_err());
-    assert!(session.apply_gather_outputs(Vec::new()).is_err());
-
-    let reversed_gather: Vec<GatherTaskOutput> = gather_indices
+    let mut revised = registry;
+    revised
+        .analyze_hooks
+        .add_post(SkepticVerifierPostHook::new(SelectiveSkepticVerifier {
+            dismiss_rule: RuleId::parse("triage.static-lint/no-unwrap")?,
+        }));
+    let job = triage_runtime::review("review", &Arc::new(revised));
+    let runtime = LocalRuntime::builder()
+        .name("branch")
+        .stores(open()?)
+        .director(job)
+        .build()?;
+    let source = runtime.open(&id).await?;
+    let events = source.events().await?;
+    let through = events
         .iter()
-        .rev()
-        .map(|&idx| session.execute_gather_task(idx))
-        .collect::<Result<Vec<_>, _>>()?;
-    session.apply_gather_outputs(reversed_gather)?;
-
-    assert!(session.context().is_some());
-    let analyze_indices: Vec<usize> = match session.next_step() {
-        ReviewStep::RunAnalyze(tasks) => {
-            assert_eq!(tasks.len(), 2);
-            tasks.iter().map(|t| t.analyzer_idx).collect()
-        }
-        other => return Err(format!("expected RunAnalyze step, got {other:?}").into()),
-    };
-
-    let reversed_analyze: Vec<AnalyzeTaskOutput<PrDomain>> = analyze_indices
-        .iter()
-        .rev()
-        .map(|&idx| session.execute_analyze_task(idx))
-        .collect::<Result<Vec<_>, _>>()?;
-    session.apply_analyze_outputs(reversed_analyze)?;
-
-    assert!(matches!(session.next_step(), ReviewStep::Done(_)));
-    let session_report = session.into_report()?;
-    assert_eq!(session_report, expected_report);
-
-    // Warm cache: second ReviewSession skips RunGather and starts directly at RunAnalyze.
-    let mut cached_session = session_engine.start_review(plan, &policy)?;
-    assert!(cached_session.context().is_some());
-    let cached_analyze_indices: Vec<usize> = match cached_session.next_step() {
-        ReviewStep::RunAnalyze(tasks) => tasks.iter().map(|t| t.analyzer_idx).collect(),
-        other => return Err(format!("expected cached RunAnalyze step, got {other:?}").into()),
-    };
-    let cached_analyze = cached_analyze_indices
-        .into_iter()
-        .map(|idx| cached_session.execute_analyze_task(idx))
-        .collect::<Result<Vec<_>, _>>()?;
-    cached_session.apply_analyze_outputs(cached_analyze)?;
-    let cached_report = cached_session.into_report()?;
-    assert!(cached_report.gather.calls.iter().all(|c| c.from_cache));
-    assert_eq!(cached_report.analyze, expected_report.analyze);
-    assert_eq!(cached_report.brief, expected_report.brief);
-    assert_eq!(cached_report.action_gate, expected_report.action_gate);
-    assert_eq!(session_cache.hits(), 2);
+        .find(|event| event.kind() == "input.signal")
+        .ok_or("missing analysis boundary")?
+        .seq
+        .saturating_sub(1);
+    let branch = source.fork(through).await?;
+    let report = triage_runtime::finish::<PrDomain>(&branch).await?;
+    assert_eq!(report.analyze.findings.len(), 1);
+    assert!(report.brief.is_some());
+    assert_eq!(source.output::<Output>().await??.analyze.findings.len(), 2);
+    assert_eq!(gathered.load(Ordering::SeqCst), 1);
+    assert_eq!(analyzed.load(Ordering::SeqCst), 1);
+    runtime.shutdown().await;
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

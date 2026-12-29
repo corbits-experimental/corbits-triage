@@ -1,16 +1,17 @@
 //! Composable pre/post stage hooks, short-circuit controls, and stage error types.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::artifact::{Audience, ContextScope, StoreError};
 use crate::domain::PolicyError;
 use crate::keys::{ArtifactKey, KeyError, PluginId, RuleId};
 
 /// Error returned by a stage pre-hook or post-hook.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 #[error("hook '{hook_name}' failed: {message}")]
 pub struct HookError {
-    pub hook_name: &'static str,
+    pub hook_name: String,
     pub message: String,
 }
 
@@ -18,14 +19,14 @@ impl HookError {
     #[must_use]
     pub fn new(hook_name: &'static str, message: impl Into<String>) -> Self {
         Self {
-            hook_name,
+            hook_name: hook_name.into(),
             message: message.into(),
         }
     }
 }
 
 /// Top-level error returned by pipeline configuration, routing, stages, and hooks.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum StageError {
     #[error("key error: {0}")]
     Key(#[from] KeyError),
@@ -79,22 +80,16 @@ pub enum StageError {
     #[error("invalid pipeline configuration: {reason}")]
     InvalidPipelineConfiguration { reason: String },
     #[error("stage '{stage}' failed: {message}")]
-    Execution {
-        stage: &'static str,
-        message: String,
-    },
+    Execution { stage: String, message: String },
     #[error("fatal stage '{stage}' error: {message}")]
-    Fatal {
-        stage: &'static str,
-        message: String,
-    },
+    Fatal { stage: String, message: String },
 }
 
 impl StageError {
     #[must_use]
     pub fn execution(stage: &'static str, message: impl Into<String>) -> Self {
         Self::Execution {
-            stage,
+            stage: stage.into(),
             message: message.into(),
         }
     }
@@ -102,14 +97,14 @@ impl StageError {
     #[must_use]
     pub fn fatal(stage: &'static str, message: impl Into<String>) -> Self {
         Self::Fatal {
-            stage,
+            stage: stage.into(),
             message: message.into(),
         }
     }
 }
 
 /// Control decision returned by a pre-hook.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PreHookControl<Out> {
     Continue,
     ShortCircuit(Out),
@@ -142,9 +137,10 @@ pub trait PostHook<In, Out, Ctx>: HookMeta + Send + Sync {
 }
 
 /// Ordered registry of immutable-context pre-hooks and post-hooks for one stage.
+#[derive(Clone)]
 pub struct StageHooks<In, Out, Ctx> {
-    pre: Vec<Box<dyn PreHook<In, Out, Ctx>>>,
-    post: Vec<Box<dyn PostHook<In, Out, Ctx>>>,
+    pre: Vec<Arc<dyn PreHook<In, Out, Ctx>>>,
+    post: Vec<Arc<dyn PostHook<In, Out, Ctx>>>,
 }
 
 impl<In, Out, Ctx> fmt::Debug for StageHooks<In, Out, Ctx> {
@@ -174,11 +170,11 @@ impl<In, Out, Ctx> StageHooks<In, Out, Ctx> {
     }
 
     pub fn add_pre(&mut self, hook: impl PreHook<In, Out, Ctx> + 'static) {
-        self.pre.push(Box::new(hook));
+        self.pre.push(Arc::new(hook));
     }
 
     pub fn add_post(&mut self, hook: impl PostHook<In, Out, Ctx> + 'static) {
-        self.post.push(Box::new(hook));
+        self.post.push(Arc::new(hook));
     }
 
     /// Runs pre-hooks, optionally `execute`, and post-hooks according to short-circuit controls.
@@ -200,11 +196,9 @@ impl<In, Out, Ctx> StageHooks<In, Out, Ctx> {
         self.run_post(&input, output, ctx)
     }
 
-    pub(crate) fn run_pre(
-        &self,
-        input: &mut In,
-        ctx: &Ctx,
-    ) -> Result<PreHookControl<Out>, StageError> {
+    /// # Errors
+    /// Returns the first hook failure.
+    pub fn run_pre(&self, input: &mut In, ctx: &Ctx) -> Result<PreHookControl<Out>, StageError> {
         for hook in &self.pre {
             match hook.before(input, ctx)? {
                 PreHookControl::Continue => {}
@@ -215,12 +209,9 @@ impl<In, Out, Ctx> StageHooks<In, Out, Ctx> {
         Ok(PreHookControl::Continue)
     }
 
-    pub(crate) fn run_post(
-        &self,
-        input: &In,
-        mut output: Out,
-        ctx: &Ctx,
-    ) -> Result<Out, StageError> {
+    /// # Errors
+    /// Returns the first hook failure.
+    pub fn run_post(&self, input: &In, mut output: Out, ctx: &Ctx) -> Result<Out, StageError> {
         for hook in &self.post {
             output = hook.after(input, output, ctx)?;
         }

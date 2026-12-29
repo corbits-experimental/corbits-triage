@@ -10,16 +10,16 @@ description = "L2 multi-lens code review analyzers, skeptic verifier, and brief 
 
 [features]
 default = ["native"]
-native = ["triage-git/native"]
+native = ["triage-git/native","triage-llm/native"]
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 triage-git = { path = "../triage-git", default-features = false }
 triage-llm = { path = "../triage-llm", default-features = false }
 triage-proto = { path = "../triage-proto" }
 
 [dev-dependencies]
+triage-runtime = { path = "../triage-runtime" }
 plugin-docs = { path = "../plugin-docs" }
 plugin-git = { path = "../plugin-git" }
 plugin-github = { path = "../plugin-github" }

@@ -21,7 +21,8 @@ export TRIAGE_API_BASE_URL="https://api.openai.com/v1"
 export TRIAGE_MODEL="gpt-4.1"
 export TRIAGE_API_KEY="sk-..."
 
-cargo run --release -p triage-cli -- review \
+cargo build --locked --release -p triage-cli --bins
+./target/release/triage-cli review \
   --repo /path/to/repo \
   --base HEAD~1 \
   --head HEAD
@@ -35,7 +36,8 @@ For a local server on loopback without authentication, omit `TRIAGE_API_KEY`:
 export TRIAGE_API_BASE_URL="http://127.0.0.1:8000/v1"
 export TRIAGE_MODEL="Qwen/Qwen3-Coder-30B-A3B-Instruct"
 
-cargo run --release -p triage-cli -- review \
+cargo build --locked --release -p triage-cli --bins
+./target/release/triage-cli review \
   --repo /path/to/repo \
   --base origin/main \
   --head HEAD
@@ -55,25 +57,53 @@ export TRIAGE_CA_CERT="/etc/ssl/certs/internal-ca.pem"
 
 ## Choosing a sandbox backend
 
-Linux selects `--sandbox bubblewrap`. macOS selects `--sandbox seatbelt`. Both backends allow Git history and read-only checkout access, clear the command environment and deny external network access. Linux gives each review a private scratch directory. Keep secrets out of the checkout.
+Linux selects `--sandbox bubblewrap`. macOS selects `--sandbox seatbelt`. Both backends allow Git history and read-only checkout access, clear the command environment and deny external network access. Both give each review a private scratch directory. Use `$TMPDIR` on macOS and `/tmp` on Linux. Keep secrets out of the checkout.
 
 If the selected backend cannot run, the review stops. On Linux, check that the host allows Bubblewrap to create user namespaces.
 
 Use `--sandbox off` only for trusted reviews. Commands run with your account's file and network access. They can edit the checkout, read secrets and contact external services. Triage clears inherited environment variables before starting the shell.
 
-## Review round caps, context inputs, and output formats
+## How agents submit work
+
+Run `triage-cli review` on the host. Each agent gets one tool, a shell in the selected environment. Build both executables once and keep them together when installing. The host puts `triage` on the shell’s path. The agent can use it on the first call. Run `triage --help` there to see the current module’s commands.
+
+An analyzer can inspect the mapped files and Git history, then submit findings individually. The verifier submits a decision for each candidate. The briefer submits its recommendation and any open questions. The CLI sends each command to the active module over a private Unix socket. A successful command prints a receipt. A rejection prints a correction to stderr and exits with a nonzero status, so `&&` stops the sequence. Retry the rejected item and submit any remaining commands. Run `triage done` to finish the stage. An interrupted stage keeps accepted work and records the interruption.
+
+A module implements [Commands](crates/triage-llm/src/agent_cli.rs) to define its help, validation and completion rules. See the [verifier](crates/plugin-review-pack/src/verifier.rs) for an example. The host can still print the finished review with `--json`.
+
+## Saved reviews
+
+Every `triage-cli review` starts a new run, even if you repeat the same command. The CLI prints a review ID when the workflow starts and includes it in the report. Set `review_id` to the printed ID before using either follow-up command.
+
+```sh
+triage-cli review --repo ./project --base main
+triage-cli resume "$review_id"
+triage-cli show "$review_id" --json
+```
+
+- Use `resume` after a process interruption. Keep the original checkout, PR inputs, executable and model settings available. The CLI loads the saved options and checks the inputs before resuming the workflow. A completed stage stays complete. If a tool was running when the process stopped, Core reports the interruption because that tool may already have acted.
+- `show` exits successfully when it reads a finished report, including a partial one. This works without the checkout, model credentials or agent CLI. No agents run.
+- Use `review --ephemeral` to keep the run in memory. Once the process exits, you cannot resume it or read it back.
+
+Keep the state directory private. It contains source material, prompts, commands and findings. Each review has its own SQLite database under `<directory>/<review-id>/reviews.sqlite3`. Multiple reviews can run at once. Only one process can own a given review.
+
+By default the directory is `$XDG_STATE_HOME/triage/reviews` when that variable specifies an absolute path. Otherwise it is `~/.local/state/triage/reviews` on Linux or `~/Library/Application Support/triage/reviews` on macOS. To override it, pass the same `--checkpoint-dir <directory>` outside the checkout to each command. If storage fails, Triage reports the error.
+
+For a verification experiment, open the saved Core run and fork immediately before its verification signal. Register the revised verifier and call `triage_runtime::finish` on the branch. The original findings and brief remain available. See [the integration test](crates/triage-runtime/tests/stress_test.rs).
+
+## Review settings
 
 Use CLI flags to control review rounds, PR context, comment delivery, and report format:
 
 - `--review-round <N>`: Current pull request review round (default `1`, minimum `1`).
-- `--max-review-rounds <N>`: Maximum automatic review rounds before human handoff (default `2`; pass `0` for unlimited). When `--review-round` exceeds `--max-review-rounds`, Stage 1 skips automated analysis and emits a human handoff summary.
-- `--max-turns <N>`, `--steer-turn <N>`, `--wrap-up-turn <N>`, `--verifier-max-turns <N>`: Configure the agent exploration and wrap-up turn budget (`25 / 45 / 50` default for every analyzer lens and `12 / 20 / 25` default for the skeptic verifier, capped to `--max-turns` when unset; pass `0` to disable a cap or milestone; `--wrap-up-turn` requires a bounded `--max-turns`).
+- `--max-review-rounds <N>` hands the review to a person after the specified round. The default permits any number of rounds.
+- `--max-turns <N>` and `--verifier-max-turns <N>` set optional turn limits. Use `--steer-turn` and `--wrap-up-turn` to schedule reminders.
 - `--lenses <LIST>` and `--disable-lenses <LIST>`: Enable or skip comma-separated review lenses (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`, or full `triage.review.<lens>` IDs); overrides `TRIAGE_LENSES` and `TRIAGE_DISABLE_LENSES`.
 - `--json`: Emit a structured JSON report instead of Markdown.
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
-- `--docs-dir <DIR>`: Load `.md` and `.txt` specification files into Stage 2 (up to 64 files, 2 MiB per file, 8 MiB total, truncated to 128 KiB per prompt document; symlinks escaping `--docs-dir` and excess files/bytes are skipped or truncated with a stderr warning).
+- `--docs-dir <DIR>` includes local Markdown and text documents as evidence. Links must resolve inside that directory.
 - `--pr-title <TITLE>` and `--pr-body-file <FILE>`: Pass pull request title and body text (up to 2 MiB) into Stage 2.
-- `--allow-partial`: Exit `0` even if one or more analyzer lenses fail during the review (by default, partial lens failures exit `1`).
+- `--allow-partial` lets `review` and `resume` exit successfully even when analysis, verification or briefing was incomplete. The report still records missing coverage.
 
 Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `--reasoning-effort`, `--advisory-only`, `--auto-merge-on-clean`, `--all-findings`, `--allow-partial`, `--no-verifier`, `--no-dep-delta`, and `--no-code-graph`.
 
@@ -86,10 +116,10 @@ Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `
 | `TRIAGE_API_KEY` | `OPENAI_API_KEY` | None | Optional bearer token sent in the `Authorization` header. |
 | `TRIAGE_CA_CERT` | None | None | Optional PEM CA certificate file path (up to 1 MiB) for private `https://` endpoints. |
 | `TRIAGE_TIMEOUT_SECS` | None | `300` | Per-request HTTP timeout in seconds. |
-| `TRIAGE_MAX_TURNS` | None | `50` | Maximum shell tool turns per analyzer run across all lenses (`0` disables the turn cap). Overridden by `--max-turns`. |
-| `TRIAGE_STEER_TURN` | None | `25` (`max_turns / 2`) | Completed-turn milestone for the soft check-in prompt (`0` disables the check-in). Overridden by `--steer-turn`. |
-| `TRIAGE_WRAP_UP_TURN` | None | `45` (`max_turns - 5`) | Completed-turn milestone for the remaining-turns wrap-up warning (`0` disables the warning; requires a bounded `max_turns`). Overridden by `--wrap-up-turn`. |
-| `TRIAGE_VERIFIER_MAX_TURNS` | None | `25` (capped to `max_turns`) | Maximum shell tool turns for the skeptic verifier (default check-in `12`, wrap-up `20`; `0` disables the turn cap). Overridden by `--verifier-max-turns`. |
+| `TRIAGE_MAX_TURNS` | None | Unlimited | Optional analyzer turn limit. |
+| `TRIAGE_STEER_TURN` | None | Derived from an explicit limit | Check-in after this many turns. |
+| `TRIAGE_WRAP_UP_TURN` | None | Derived from an explicit limit | Reminder to finish the review. |
+| `TRIAGE_VERIFIER_MAX_TURNS` | None | Inherits the analyzer setting | Optional verifier turn limit. |
 | `TRIAGE_REASONING_EFFORT` | None | `adaptive` | Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Overridden by `--reasoning-effort`. |
 | `TRIAGE_LENSES` | None | All 7 lenses | Comma-separated review lenses to enable (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--lenses`. |
 | `TRIAGE_DISABLE_LENSES` | None | None | Comma-separated review lenses to skip (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--disable-lenses`. |
@@ -111,4 +141,12 @@ cargo clippy --target wasm32-unknown-unknown --no-default-features \
   -p plugin-github \
   -p plugin-review-pack \
   -- -D warnings
+```
+
+### Check native isolation
+
+Run the following command on Linux and macOS from the repository root. It checks Git access, checkout writes, loopback networking, explicit host execution and the full agent filing path. It uses a disposable checkout and fixed replies.
+
+```sh
+cargo test --locked -p triage-cli --test cli_integration native_shell -- --ignored
 ```

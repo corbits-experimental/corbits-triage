@@ -7,6 +7,8 @@ use triage_proto::isolation::{
 #[derive(Debug)]
 pub struct Shell {
     root: PathBuf,
+    #[cfg(unix)]
+    cli: Option<triage_process::AgentCli>,
     #[cfg(target_os = "linux")]
     sandbox: Option<Bubblewrap>,
 }
@@ -24,6 +26,8 @@ impl Shell {
     pub fn unrestricted(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
+            #[cfg(unix)]
+            cli: None,
             #[cfg(target_os = "linux")]
             sandbox: None,
         }
@@ -52,22 +56,17 @@ impl Shell {
             None
         };
         let scratch = triage_process::Scratch::new()?;
-        let shell = Self {
+        Ok(Self {
             root,
             sandbox: Some(Bubblewrap { scratch, metadata }),
-        };
-        let probe = shell.exec(&IsolatedCommand::new("git rev-parse --verify HEAD"))?;
-        if probe.exit_code != 0 {
-            return Err(IsolationError::Unavailable(format!(
-                "Check Bubblewrap, user namespaces and the Git checkout. {}",
-                probe.stderr.trim()
-            )));
-        }
-        Ok(shell)
+            cli: None,
+        })
     }
 
-    /// # Errors
     /// Bubblewrap requires Linux.
+    ///
+    /// # Errors
+    /// Always returns `IsolationError::Unavailable` on other operating systems.
     #[cfg(not(target_os = "linux"))]
     pub fn bubblewrap(_: &Path) -> Result<Self, IsolationError> {
         Err(IsolationError::Unavailable(
@@ -76,10 +75,20 @@ impl Shell {
     }
 
     #[cfg(unix)]
-    fn command(&self) -> std::process::Command {
+    /// Make the installed agent executable available to shell commands.
+    #[must_use]
+    pub fn with_cli(mut self, binary: PathBuf, socket: fn() -> Option<PathBuf>) -> Self {
+        self.cli = Some(triage_process::AgentCli { binary, socket });
+        self
+    }
+
+    #[cfg(unix)]
+    fn command(&self) -> Result<std::process::Command, IsolationError> {
+        const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin";
         #[cfg(target_os = "linux")]
         if let Some(sandbox) = &self.sandbox {
             let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+            cmd.env_clear().env("HOME", "/tmp").env("PATH", PATH);
             cmd.args([
                 "--unshare-all",
                 "--new-session",
@@ -101,16 +110,34 @@ impl Shell {
                     .arg(git_dir)
                     .args(["--setenv", "GIT_WORK_TREE", "/repo"]);
             }
+            if let Some(cli) = &self.cli {
+                cmd.arg("--ro-bind")
+                    .arg(&cli.binary)
+                    .arg("/run/bin/triage")
+                    .env("PATH", format!("/run/bin:{PATH}"));
+                if let Some(socket) = (cli.socket)() {
+                    cmd.arg("--ro-bind")
+                        .arg(socket)
+                        .arg("/run/triage.sock")
+                        .env("TRIAGE_SOCKET", "/run/triage.sock");
+                }
+            }
             cmd.args(["--proc", "/proc", "--dev", "/dev", "--bind"])
                 .arg(sandbox.scratch.path())
                 .args(["/tmp", "--ro-bind"])
                 .arg(&self.root)
                 .args(["/repo", "--chdir", "/repo", "/bin/sh"]);
-            return cmd;
+            return Ok(cmd);
         }
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.current_dir(&self.root);
-        cmd
+        cmd.env_clear()
+            .env("HOME", "/tmp")
+            .env("PATH", PATH)
+            .current_dir(&self.root);
+        if let Some(cli) = &self.cli {
+            cli.configure(&mut cmd, PATH)?;
+        }
+        Ok(cmd)
     }
 }
 
@@ -134,10 +161,7 @@ impl Isolation for Shell {
         use std::{os::unix::process::CommandExt as _, process::Stdio, time::Duration};
         request.validate()?;
         let child = self
-            .command()
-            .env_clear()
-            .env("HOME", "/tmp")
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin")
+            .command()?
             .args(["-c", &request.command])
             .process_group(0)
             .stdin(Stdio::null())

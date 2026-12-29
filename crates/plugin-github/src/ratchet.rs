@@ -87,6 +87,7 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
         if !matches!(brief.outcome, PrOutcome::RouteToPerson { .. }) {
             brief.outcome = verdict_flags.outcome(input, policy, &brief.failed_analyzers);
         }
+        PrOutcome::check_completion(&mut brief);
         Ok(brief)
     }
 }

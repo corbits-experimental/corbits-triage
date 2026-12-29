@@ -10,8 +10,8 @@ use std::thread;
 use crate::diff::{DiffFile, FileStatus, ParsedDiff, parse_unified_diff};
 use crate::domain::CodeAnchor;
 
-/// Default upper bound on captured `git` stdout or source file reads (8 MiB).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Read the whole source unless the caller explicitly requests a bound.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = usize::MAX;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// Error returned by bounded `git` invocations and path-safe file reads.
@@ -777,7 +777,7 @@ pub fn git_rev_list_count(
         })
 }
 
-/// Lists up to `max_count` commits in `from_ref..to_ref` as `(short_sha, subject)` pairs.
+/// Lists commits in `from_ref..to_ref` as `(short_sha, subject)` pairs.
 ///
 /// # Errors
 ///
@@ -786,26 +786,14 @@ pub fn git_log_oneline(
     repo_root: &Path,
     from_ref: &str,
     to_ref: &str,
-    max_count: usize,
 ) -> Result<Vec<(String, String)>, GitError> {
     validate_git_ref(from_ref)?;
     validate_git_ref(to_ref)?;
-    if max_count == 0 {
-        return Ok(Vec::new());
-    }
-    let max_arg = format!("--max-count={max_count}");
     let range = format!("{from_ref}..{to_ref}");
     let out = run_git_bounded(
         repo_root,
-        &[
-            "log",
-            "--format=%h%x09%s",
-            &max_arg,
-            "--end-of-options",
-            &range,
-            "--",
-        ],
-        GitRunOptions::strict(256 * 1024),
+        &["log", "--format=%h%x09%s", "--end-of-options", &range, "--"],
+        GitRunOptions::strict(DEFAULT_MAX_OUTPUT_BYTES),
     )?;
     Ok(out
         .lines()
