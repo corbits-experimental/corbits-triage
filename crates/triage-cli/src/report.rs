@@ -161,7 +161,9 @@ fn render_markdown_report(
         VerificationStatus::NotRun => {
             let _ = writeln!(out, "- Verification: not run");
         }
-        VerificationStatus::Verified { kept, dismissed } => {
+        VerificationStatus::Verified {
+            kept, dismissed, ..
+        } => {
             let _ = writeln!(
                 out,
                 "- Verification: verified ({kept} kept, {dismissed} dismissed)"
@@ -237,7 +239,9 @@ fn verification_json(status: &VerificationStatus) -> serde_json::Value {
             "raw_count": null,
             "reason": null,
         }),
-        VerificationStatus::Verified { kept, dismissed } => json!({
+        VerificationStatus::Verified {
+            kept, dismissed, ..
+        } => json!({
             "status": "verified",
             "kept": kept,
             "dismissed": dismissed,
@@ -254,7 +258,10 @@ fn verification_json(status: &VerificationStatus) -> serde_json::Value {
     }
 }
 
-fn render_json_findings(findings_slice: &[BriefFinding<CodePrDomain>]) -> Vec<serde_json::Value> {
+fn render_json_findings(
+    findings_slice: &[BriefFinding<CodePrDomain>],
+    status: &VerificationStatus,
+) -> Vec<serde_json::Value> {
     findings_slice
         .iter()
         .map(|bf| {
@@ -264,6 +271,10 @@ fn render_json_findings(findings_slice: &[BriefFinding<CodePrDomain>]) -> Vec<se
                 .as_ref()
                 .map_or(("", 0, 0), |a| (a.path.as_str(), a.start_line, a.end_line));
             json!({
+                "verification_reason": match status {
+                    VerificationStatus::Verified { kept_reasons, .. } => kept_reasons.get(&bf.finding.fingerprint),
+                    _ => None,
+                },
                 "kind": bf.finding.ext.kind.as_str(),
                 "rule": bf.finding.rule_id.as_str(),
                 "plugin": bf.finding.rule_id.plugin_prefix(),
@@ -275,7 +286,6 @@ fn render_json_findings(findings_slice: &[BriefFinding<CodePrDomain>]) -> Vec<se
                 "start_line": start_line,
                 "end_line": end_line,
                 "evidence": &bf.finding.ext.evidence,
-                "fixes": &bf.finding.ext.fixes,
             })
         })
         .collect()
@@ -301,7 +311,7 @@ fn render_json_report(
         }
         _ => None,
     };
-    let findings = render_json_findings(findings_slice);
+    let findings = render_json_findings(findings_slice, &report.analyze.verification);
     let per_analyzer: Vec<_> = report
         .analyze
         .per_analyzer
@@ -403,12 +413,11 @@ mod tests {
                 title: title.to_owned(),
                 summary: format!("detail for {title}"),
                 anchor: None,
-                confidence_bps: 8_500,
+                confidence_bps: Some(8_500),
                 ext: PrFindingExt {
                     kind,
                     severity: PrSeverity::Medium,
-                    evidence: String::new(),
-                    fixes: Vec::new(),
+                    evidence: Vec::new(),
                 },
             },
             effective_mode: RuleMode::Comment,
@@ -541,6 +550,7 @@ mod tests {
                 verification: VerificationStatus::Verified {
                     kept: 4,
                     dismissed: 0,
+                    kept_reasons: std::collections::BTreeMap::new(),
                 },
                 failed_analyzers: Vec::new(),
             },

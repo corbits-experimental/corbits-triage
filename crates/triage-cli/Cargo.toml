@@ -13,6 +13,7 @@ description = "L3 CLI composition root for running modular Triage pull-request r
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 corbits-core.workspace = true
 corbits-core-sqlite = { path = "../corbits-core-sqlite" }
 triage-runtime = { path = "../triage-runtime" }

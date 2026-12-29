@@ -294,7 +294,7 @@ impl Analyzer<AcmeDomain> for BlastRadiusAnalyzer {
                         edge.fanout_weight
                     ),
                     anchor: Some(path),
-                    confidence_bps: 9_200,
+                    confidence_bps: Some(9_200),
                     ext: AcmeFindingExt {
                         blast_radius_score: edge.fanout_weight,
                     },

@@ -44,7 +44,8 @@ fn submit() -> io::Result<Result<String, String>> {
             "No active review. Run triage inside the agent shell.".into()
         ));
     };
-    if let Some(last) = args.last_mut()
+    expand_files(&mut args);
+    if let Some(last) = args.iter_mut().rev().find(|arg| arg.as_str() != "--done")
         && last == "-"
     {
         *last = io::read_to_string(io::stdin())?;
@@ -53,4 +54,23 @@ fn submit() -> io::Result<Result<String, String>> {
     socket.write_all(&serde_json::to_vec(&args)?)?;
     socket.shutdown(std::net::Shutdown::Write)?;
     Ok(serde_json::from_reader(socket)?)
+}
+
+// Read in the calling shell's filesystem. The host never opens an agent-supplied path.
+fn expand_files(mut args: &mut [String]) {
+    use base64::Engine as _;
+    while let [flag, rest @ ..] = args {
+        // Leave an unreadable argument intact so the module records a rejected
+        // filing, even if the caller ignores the exit code and runs triage done.
+        if flag == "--evidence-file"
+            && let Some(path) = rest.get_mut(1)
+            && let file = std::path::Path::new(path)
+            && file.is_file()
+            && let Some(filename) = file.file_name().and_then(std::ffi::OsStr::to_str)
+            && let Ok(bytes) = std::fs::read(file)
+        {
+            *path = serde_json::json!({"filename":filename,"base64":base64::engine::general_purpose::STANDARD.encode(bytes)}).to_string();
+        }
+        args = rest;
+    }
 }

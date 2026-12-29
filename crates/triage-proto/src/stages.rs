@@ -217,8 +217,16 @@ pub trait GatherPlugin<D: TriageDomain>: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationStatus {
     NotRun,
-    Verified { kept: usize, dismissed: usize },
-    FallbackPreservedRaw { reason: String, raw_count: usize },
+    Verified {
+        kept: usize,
+        dismissed: usize,
+        #[serde(default)]
+        kept_reasons: std::collections::BTreeMap<crate::keys::Fingerprint, String>,
+    },
+    FallbackPreservedRaw {
+        reason: String,
+        raw_count: usize,
+    },
 }
 
 /// Individual Stage 3 analyzer error recorded when sibling analyzers succeeded.

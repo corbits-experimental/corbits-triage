@@ -47,7 +47,8 @@ pub struct Finding<D: TriageDomain> {
     pub title: String,
     pub summary: String,
     pub anchor: Option<D::Anchor>,
-    pub confidence_bps: u16,
+    /// An omitted estimate is unknown. Explicit scores sort ahead of unknown scores.
+    pub confidence_bps: Option<u16>,
     pub ext: D::FindingExt,
 }
 

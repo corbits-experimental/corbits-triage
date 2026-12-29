@@ -69,6 +69,9 @@ impl agent_cli::Commands for Verdicts {
             .first()
             .map(|id| format!("File triage verdict {id} keep|dismiss 'reason' next."))
     }
+    fn identifiable(&self, original: &[&str]) -> bool {
+        self.retry_target(original).is_some()
+    }
     fn retry_target(&self, args: &[&str]) -> Option<String> {
         let ["verdict", id, ..] = args else {
             return None;
@@ -88,7 +91,9 @@ impl agent_cli::Commands for Verdicts {
             return Err("Give the evidence for this decision.".into());
         }
         let decision = match *decision {
-            "keep" => VerifierDecision::Keep,
+            "keep" => VerifierDecision::Keep {
+                reason: (*reason).into(),
+            },
             "dismiss" => VerifierDecision::Dismiss {
                 reason: (*reason).into(),
             },
@@ -139,7 +144,7 @@ impl LlmSkepticVerifierBackend {
     }
 }
 
-const SHELL_GUIDANCE: &str = "Use the numbered excerpts and supplied documents to test the claim independently. If they settle it, file directly. Inspect only missing evidence. Cite evidence for each ID exactly once in the same shell call, e.g. triage verdict 1 keep 'reason' && triage verdict 2 dismiss 'reason' && triage done.";
+const SHELL_GUIDANCE: &str = "Use the numbered excerpts and supplied documents to test the claim independently. If they settle it, file directly. Inspect only missing evidence. Cite evidence for each ID exactly once in the same shell call, e.g. triage verdict 1 keep 'reason' && triage verdict 2 dismiss 'reason' --done.";
 fn build_pass_a_instructions() -> String {
     let sources = "the pre-loaded source excerpts, shared diff, linked documents and the workspace";
     format!(
@@ -211,7 +216,7 @@ fn format_kept_core_findings(
 ) -> Vec<String> {
     let kept_fps: BTreeSet<&Fingerprint> = verdicts
         .iter()
-        .filter(|v| matches!(v.decision, VerifierDecision::Keep))
+        .filter(|v| matches!(v.decision, VerifierDecision::Keep { .. }))
         .map(|v| &v.fingerprint)
         .collect();
     core_candidates
@@ -301,12 +306,25 @@ fn render_verifier_evidence_pack(
             f.ext.kind.as_str(),
             f.rule_id,
             f.ext.severity,
-            f.confidence_bps,
+            f.confidence_bps
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
             f.title,
             f.summary
         );
-        if !f.ext.evidence.is_empty() {
-            let _ = writeln!(out, "- evidence: {}", f.ext.evidence);
+        for item in &f.ext.evidence {
+            if let Some(name) = item
+                .data
+                .get("filename")
+                .filter(|_| item.data.get("file").is_some())
+            {
+                let _ = writeln!(
+                    out,
+                    "- attached file ({}): {name} (contents not shown)",
+                    item.kind
+                );
+            } else {
+                let _ = writeln!(out, "- evidence: {item}", item = serde_json::json!(item));
+            }
         }
         match &f.anchor {
             Some(anchor) => {

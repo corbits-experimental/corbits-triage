@@ -8,12 +8,62 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{AgentLoopConfig, Isolation, LlmClient, LlmError};
 
+/// A file read by the agent executable. The host never opens a supplied path.
+#[derive(Debug)]
+pub struct Upload {
+    filename: String,
+    bytes: Vec<u8>,
+}
+
+impl Upload {
+    /// # Errors
+    /// Reject missing or malformed uploads before saving any evidence.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        use base64::Engine as _;
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            filename: String,
+            base64: String,
+        }
+        let wire: Wire = serde_json::from_str(value)
+            .map_err(|_| "Supply a readable regular file in this shell.")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(wire.base64)
+            .map_err(|_| "Invalid file contents. Resubmit the file.")?;
+        Ok(Self {
+            filename: wire.filename,
+            bytes,
+        })
+    }
+
+    /// # Errors
+    /// A file requires an active review with a blob store.
+    pub fn save(
+        self,
+        host: Option<&std::sync::Weak<crate::agent::ReviewHost>>,
+    ) -> Result<serde_json::Value, String> {
+        let host = host
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or("No active review store. Supply text instead.")?;
+        let file = host.store_bytes(&self.bytes)?;
+        Ok(serde_json::json!({"filename":self.filename,"file":file}))
+    }
+}
+
 /// Implement this for a stage's result type. Validate before mutating it.
 pub trait Commands: Debug + Send + 'static {
     fn help(&self) -> &str;
     /// # Errors
     /// Reject invalid arguments with the correction the agent should make.
     fn submit(&mut self, args: &[&str]) -> Result<(), String>;
+    /// Module-specific identifier, if the accepted item can be extended later.
+    fn receipt(&self, _args: &[&str]) -> Option<String> {
+        None
+    }
+    /// Whether a matching correction identifies one item without a retry ID.
+    fn identifiable(&self, _original: &[&str]) -> bool {
+        false
+    }
     /// Prefix for a correction receipt. Return None for an unknown verb.
     fn retry_target(&self, args: &[&str]) -> Option<String> {
         args.first().map(|cmd| (*cmd).to_owned())
@@ -41,7 +91,7 @@ impl Rejection {
 
 struct Filings<C> {
     items: C,
-    saved: BTreeMap<String, usize>,
+    saved: BTreeMap<triage_proto::keys::ContentHash, String>,
     rejected: BTreeMap<usize, Rejection>,
     next: usize,
     done: bool,
@@ -50,16 +100,31 @@ struct Filings<C> {
 
 impl<C: Commands> Filings<C> {
     fn apply(&mut self, args: &[&str]) -> Result<String, String> {
-        if args == ["done"] {
-            if let Some(todo) = self.rejects() {
-                return Err(format!("Not done. {todo} Then run triage done again."));
-            }
-            if let Some(todo) = self.items.pending() {
-                return Err(todo);
+        let (args, finish) = match args {
+            ["done"] => (&[][..], true),
+            [command @ .., "--done"] if !command.is_empty() => (command, true),
+            _ => (args, false),
+        };
+        let saved = if args.is_empty() {
+            String::new()
+        } else {
+            format!("Saved {}. ", self.file(args)?)
+        };
+        let pending = self.rejects().or_else(|| self.items.pending());
+        if finish {
+            if let Some(todo) = pending {
+                return Err(format!(
+                    "{saved}Not done. {todo} Then run triage done again."
+                ));
             }
             self.done = true;
-            return Ok("Completion requested.".into());
+            return Ok(format!("{saved}Completion requested."));
         }
+        let next = pending.unwrap_or_else(|| "File another item or run triage done.".into());
+        Ok(format!("{saved}{next}"))
+    }
+
+    fn file(&mut self, args: &[&str]) -> Result<String, String> {
         let (id, args) = if let ["retry", token, rest @ ..] = args {
             let id = token
                 .parse()
@@ -78,29 +143,33 @@ impl<C: Commands> Filings<C> {
             }
             (id, rest)
         } else {
-            // Only the rejected item itself is held for its retry. Other items file normally.
-            if let Some((id, item)) = self
+            let mut matches = self
                 .rejected
                 .iter()
-                .find(|(_, item)| item.matches(&self.items, args))
-            {
-                let target = &item.target;
-                return Err(format!(
-                    "This item is pending as rejected #{id}. Correct it with triage retry {id} {target} ..."
-                ));
+                .filter(|(_, item)| item.matches(&self.items, args));
+            if let Some((&id, item)) = matches.next() {
+                let original: Vec<_> = item.original.split('\0').collect();
+                if matches.next().is_some() || !self.items.identifiable(&original) {
+                    return Err(format!(
+                        "This may match rejected #{id}. Correct it with triage retry {id} {} ...",
+                        item.target
+                    ));
+                }
+                (id, args)
+            } else {
+                self.next = self.next.saturating_add(1);
+                (self.next, args)
             }
-            self.next = self.next.saturating_add(1);
-            (self.next, args)
         };
-        let identity = args.join("\0");
-        let saved = if let Some(&existing) = self.saved.get(&identity) {
+        let identity = triage_proto::keys::ContentHash::from_bytes(args.join("\0").as_bytes());
+        let saved = if let Some(existing) = self.saved.get(&identity) {
             if let Some(item) = self.rejected.get(&id) {
                 let target = &item.target;
                 return Err(format!(
-                    "Already saved as #{existing}. Rejected #{id} is still open. Correct it with triage retry {id} {target} ..."
+                    "Already saved as {existing}. Rejected #{id} is still open. Correct it with triage retry {id} {target} ..."
                 ));
             }
-            existing
+            existing.clone()
         } else {
             if let Err(reason) = self.items.submit(args) {
                 let Some(target) = self.items.retry_target(args) else {
@@ -108,21 +177,18 @@ impl<C: Commands> Filings<C> {
                 };
                 self.rejected.entry(id).or_insert_with(|| Rejection {
                     target: target.clone(),
-                    original: identity,
+                    original: args.join("\0"),
                 });
                 return Err(format!(
                     "Rejected #{id}. {reason} Correct with triage retry {id} {target} ..."
                 ));
             }
-            self.saved.insert(identity, id);
-            id
+            let saved = self.items.receipt(args).unwrap_or_else(|| format!("#{id}"));
+            self.saved.insert(identity, saved.clone());
+            saved
         };
         self.rejected.remove(&id);
-        let next = self
-            .rejects()
-            .or_else(|| self.items.pending())
-            .unwrap_or_else(|| "File another item or run triage done.".into());
-        Ok(format!("Saved #{saved}. {next}"))
+        Ok(saved)
     }
 
     /// Every open rejection with the retry that corrects it.
@@ -215,7 +281,11 @@ impl Channel {
                 }
                 let reply = match serde_json::from_slice::<Vec<String>>(&buf) {
                     Ok(args) => match handler.upgrade() {
-                        Some(handler) => handler.submit(&args),
+                        Some(handler) => tokio::task::spawn_blocking(move || handler.submit(&args))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err("The filing handler stopped. Retry the command.".into())
+                            }),
                         None => return,
                     },
                     Err(_) => Err("Invalid request. Use triage --help.".into()),
@@ -230,7 +300,7 @@ impl Channel {
 
 fn help(commands: &impl Commands) -> String {
     format!(
-        "{}\ndone\nUse triage COMMAND with quoted arguments. Use - as the last argument for stdin.",
+        "{}\ndone\nUse triage COMMAND with quoted arguments. End the last command with --done. Use - for a final value from stdin.",
         commands.help()
     )
 }
@@ -258,7 +328,7 @@ pub fn run<C: Commands>(
         failed: false,
     }));
     let prompt = format!(
-        "{prompt}\n\nSubmit via shell. triage is ready on PATH. The full syntax is below. Skip CLI discovery and help. Combine submissions in one shell command using && and end it with && triage done. Each command reports success or a correction immediately. On failure, fix the rejected item and submit any remaining items. For an empty review run triage done alone. Text replies cannot file results.\n{help}"
+        "{prompt}\n\nSubmit via shell. triage is ready on PATH. The full syntax is below. Skip CLI discovery and help. Combine submissions with && in one shell call. Put --done on the last submission. Each command reports success or a correction immediately. On failure, fix the rejected item and submit any remaining items. For an empty review run triage done alone. Text replies cannot file results.\n{help}"
     );
     let result = crate::agent::runtime::run_with_cli(
         client,

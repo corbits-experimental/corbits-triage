@@ -14,6 +14,7 @@ native = ["triage-git/native","triage-llm/native"]
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
 triage-git = { path = "../triage-git", default-features = false }
 triage-llm = { path = "../triage-llm", default-features = false }
 triage-proto = { path = "../triage-proto" }

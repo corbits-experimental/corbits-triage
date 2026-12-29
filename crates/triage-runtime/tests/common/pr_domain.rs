@@ -583,7 +583,7 @@ impl Analyzer<PrDomain> for PureStaticAnalyzer {
                             path: file.path.clone(),
                             line: line.line_number,
                         }),
-                        confidence_bps: 9_500,
+                        confidence_bps: Some(9_500),
                         ext: PrFindingExt {
                             severity: PrSeverity::Medium,
                             fixes: vec![CodeFix {
@@ -609,7 +609,7 @@ impl Analyzer<PrDomain> for PureStaticAnalyzer {
                             path: file.path.clone(),
                             line: line.line_number,
                         }),
-                        confidence_bps: 9_900,
+                        confidence_bps: Some(9_900),
                         ext: PrFindingExt {
                             severity: PrSeverity::Critical,
                             fixes: vec![CodeFix {
@@ -716,7 +716,7 @@ impl Analyzer<PrDomain> for SimulatedAgenticAnalyzer {
                             path: file.path.clone(),
                             line: line.line_number,
                         }),
-                        confidence_bps: 8_800,
+                        confidence_bps: Some(8_800),
                         ext: PrFindingExt {
                             severity: PrSeverity::High,
                             fixes: vec![CodeFix {
@@ -743,7 +743,7 @@ impl Analyzer<PrDomain> for SimulatedAgenticAnalyzer {
                     path: first_file.path.clone(),
                     line: 9999,
                 }),
-                confidence_bps: 7_500,
+                confidence_bps: Some(7_500),
                 ext: PrFindingExt {
                     severity: PrSeverity::Medium,
                     fixes: Vec::new(),

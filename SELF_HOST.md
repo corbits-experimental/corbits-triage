@@ -67,9 +67,33 @@ Use `--sandbox off` only for trusted reviews. Commands run with your account's f
 
 Run `triage-cli review` on the host. Each agent gets one tool, a shell in the selected environment. Build both executables once and keep them together when installing. The host puts `triage` on the shell’s path. The agent can use it on the first call. Run `triage --help` there to see the current module’s commands.
 
-An analyzer can inspect the mapped files and Git history, then submit findings individually. The verifier submits a decision for each candidate. The briefer submits its recommendation and any open questions. The CLI sends each command to the active module over a private Unix socket. A successful command prints a receipt. A rejection prints a correction to stderr and exits with a nonzero status, so `&&` stops the sequence. Retry the rejected item and submit any remaining commands. Run `triage done` to finish the stage. An interrupted stage keeps accepted work and records the interruption.
+An analyzer can inspect the mapped files and Git history, then submit findings individually. The verifier submits a decision for each candidate. The briefer submits its recommendation and any open questions. The CLI sends each command to the active module over a private Unix socket. A successful command prints a receipt. A rejection prints a correction to stderr and exits with a nonzero status, so `&&` stops the sequence. Resubmit a corrected finding or verdict directly when it identifies one rejected item. If the match is ambiguous, use the numbered `triage retry` command in the error. Finish with `--done` on the last submission or run `triage done` separately. A stage with unresolved rejections or missing verdicts cannot finish. An interrupted stage keeps accepted work and records the interruption.
 
 A module implements [Commands](crates/triage-llm/src/agent_cli.rs) to define its help, validation and completion rules. See the [verifier](crates/plugin-review-pack/src/verifier.rs) for an example. The host can still print the finished review with `--json`.
+
+### Evidence on a finding
+
+File the issue and its evidence together. The analyzer checks every field before saving the finding. Omit both location flags for a review-wide finding.
+
+```sh
+triage finding --path src/unit.rs --line 12 --kind defect --severity high \
+  --title 'Wait uses seconds' --impact 'The job waits 1000 times too long' \
+  --evidence 'wait_ms is passed to from_secs'
+```
+
+The receipt gives this agent an ID such as `F1`. Use it to add evidence before finishing. The same evidence is added only once. An append cannot change the original fields or another agent’s finding.
+
+```sh
+triage finding --append F1 \
+  --evidence-json timing '{"expected_ms":5,"observed_ms":5000}' \
+  --evidence-file trace ./trace.bin --done
+```
+
+You can include all evidence flags in the first command. The review pack assigns the analyzer’s `finding` rule unless you supply a specific rule such as `--rule wrong-unit`. Supply `--confidence 95` for a 95% estimate. Omit it to record unknown (`null`). For otherwise equal findings, an explicit estimate ranks ahead of an unknown one, even at zero.
+
+The GitHub planner includes only the first observation when it is plain text labeled `text`. Keep sensitive details out of public fields such as the title, impact and primary observation. The verifier receives text and JSON. It sees only filenames for binary attachments.
+
+The local JSON report stores `findings[].evidence` as a list of `{kind, data}` entries. The agent CLI reads a file inside its shell. Core stores the bytes once per review. Stage results and local JSON contain the filename and a Core reference with the blob ID, media type and size. Use the reference from the current run when reading a fork. Keep local reports private. Use `--evidence recommendation 'Use milliseconds'` for advice. Evidence never authorizes a GitHub code suggestion.
 
 ## Saved reviews
 
@@ -82,10 +106,10 @@ triage-cli show "$review_id" --json
 ```
 
 - Use `resume` after a process interruption. Keep the original checkout, PR inputs, executable and model settings available. The CLI loads the saved options and checks the inputs before resuming the workflow. A completed stage stays complete. If a tool was running when the process stopped, Core reports the interruption because that tool may already have acted.
-- `show` exits successfully when it reads a finished report, including a partial one. This works without the checkout, model credentials or agent CLI. No agents run.
+- `show` exits successfully when it reads a finished report, including a partial one. This works without the checkout, model credentials or agent CLI. No agents run. In JSON, `findings[].verification_reason` explains why the verifier kept an issue. A missing decision leaves the reason null. Dismissals appear under `ruled_out`.
 - Use `review --ephemeral` to keep the run in memory. Once the process exits, you cannot resume it or read it back.
 
-Keep the state directory private. It contains source material, prompts, commands and findings. Each review has its own SQLite database under `<directory>/<review-id>/reviews.sqlite3`. Multiple reviews can run at once. Only one process can own a given review.
+Keep the state directory private. It contains source material, prompts, commands, findings and attachments. Each review has its own SQLite database under `<directory>/<review-id>/reviews.sqlite3`. Multiple reviews can run at once. Only one process can own a given review.
 
 By default the directory is `$XDG_STATE_HOME/triage/reviews` when that variable specifies an absolute path. Otherwise it is `~/.local/state/triage/reviews` on Linux or `~/Library/Application Support/triage/reviews` on macOS. To override it, pass the same `--checkpoint-dir <directory>` outside the checkout to each command. If storage fails, Triage reports the error.
 

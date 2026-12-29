@@ -27,7 +27,7 @@ impl VerifierError {
 /// Decision emitted by a [`VerifierBackend`] for one finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifierDecision {
-    Keep,
+    Keep { reason: String },
     Dismiss { reason: String },
 }
 
@@ -114,6 +114,7 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
             output.verification = VerificationStatus::Verified {
                 kept: 0,
                 dismissed: 0,
+                kept_reasons: BTreeMap::new(),
             };
             return Ok(output);
         }
@@ -139,6 +140,14 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
                     v.fingerprint
                 );
                 return Ok(fallback(output, reason));
+            }
+            if let VerifierDecision::Keep { reason } = &v.decision
+                && reason.trim().is_empty()
+            {
+                return Ok(fallback(
+                    output,
+                    "verifier kept finding without justification",
+                ));
             }
             if self.reject_blank_dismissal
                 && let VerifierDecision::Dismiss { reason } = &v.decision
@@ -174,6 +183,7 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
 
         let mut kept = Vec::with_capacity(raw_count);
         let mut dismissed = 0usize;
+        let mut kept_reasons = BTreeMap::new();
         for finding in &output.findings {
             match verdict_map.get(&finding.fingerprint) {
                 Some(VerifierDecision::Dismiss { reason }) => {
@@ -184,7 +194,11 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
                         reason: reason.clone(),
                     });
                 }
-                Some(VerifierDecision::Keep) | None => kept.push(finding.clone()),
+                Some(VerifierDecision::Keep { reason }) => {
+                    kept_reasons.insert(finding.fingerprint.clone(), reason.clone());
+                    kept.push(finding.clone());
+                }
+                None => kept.push(finding.clone()),
             }
         }
 
@@ -192,6 +206,7 @@ impl<D: TriageDomain> PostHook<(), AnalyzeStageOutput<D>, ReadOnlyContext<D>>
         output.verification = VerificationStatus::Verified {
             kept: output.findings.len(),
             dismissed,
+            kept_reasons,
         };
         Ok(output)
     }

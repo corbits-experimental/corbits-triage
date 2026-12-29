@@ -1,10 +1,11 @@
 //! Data-driven Stage 3 [`Analyzer`] executing a KV-cache-preserving shell agent loop.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
-use triage_git::domain::{CodeAnchor, CodeFix, PrFindingExt};
+use triage_git::domain::{CodeAnchor, Evidence, PrFindingExt};
 use triage_llm::client::LlmClient;
 use triage_llm::error::LlmError;
 use triage_llm::{AgentLoopConfig, agent_cli};
@@ -20,31 +21,131 @@ use crate::specs::{AnalyzerSpec, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
 #[derive(Debug)]
-struct Filings(AnalyzerOutput<CodePrDomain>);
+struct Filings {
+    host: Option<std::sync::Weak<triage_llm::agent::ReviewHost>>,
+    output: AnalyzerOutput<CodePrDomain>,
+}
 
-// Command and required fields, excluding optional fix advice.
-const FINDING_ARITY: usize = 10;
+const FLAGS: [&str; 8] = [
+    "--path",
+    "--line",
+    "--kind",
+    "--severity",
+    "--confidence",
+    "--rule",
+    "--title",
+    "--impact",
+];
+
+enum Observation {
+    Value(Evidence),
+    File(String, agent_cli::Upload),
+}
+
+fn fields<'a>(
+    mut args: &'a [&str],
+) -> Result<(BTreeMap<&'a str, &'a str>, Vec<Observation>), String> {
+    let mut values = BTreeMap::new();
+    let mut evidence = Vec::new();
+    while let [flag, rest @ ..] = args {
+        match *flag {
+            "--evidence" if rest.get(1).is_none_or(|v| v.starts_with("--")) => {
+                let [text, tail @ ..] = rest else {
+                    return Err("Quote the observation after --evidence.".into());
+                };
+                if text.starts_with("--") {
+                    return Err("Include a value after --evidence.".into());
+                }
+                evidence.push(Observation::Value(Evidence {
+                    kind: "text".into(),
+                    data: (*text).into(),
+                }));
+                args = tail;
+            }
+            "--evidence" | "--evidence-json" | "--evidence-file" => {
+                let [kind, value, tail @ ..] = rest else {
+                    return Err(format!("Use {flag} KIND 'VALUE'."));
+                };
+                if kind.starts_with("--") || value.starts_with("--") {
+                    return Err(format!("Supply the kind and value after {flag}."));
+                }
+                if *flag != "--evidence" && *kind == "text" {
+                    return Err("Choose a label other than text for JSON or files.".into());
+                }
+                let kind = (*kind).to_owned();
+                if *flag == "--evidence-file" {
+                    evidence.push(Observation::File(kind, agent_cli::Upload::parse(value)?));
+                } else {
+                    let data = if *flag == "--evidence-json" {
+                        serde_json::from_str(value).map_err(|e| {
+                            format!(
+                                "Invalid JSON ({e}). Quote the JSON or use --evidence for text."
+                            )
+                        })?
+                    } else {
+                        (*value).into()
+                    };
+                    evidence.push(Observation::Value(Evidence { kind, data }));
+                }
+                args = tail;
+            }
+            flag if FLAGS.contains(&flag) => {
+                let [value, tail @ ..] = rest else {
+                    return Err(format!("Supply a value after {flag}."));
+                };
+                if value.starts_with("--") {
+                    return Err(format!("Supply a value after {flag}."));
+                }
+                if values.insert(flag, *value).is_some() {
+                    return Err(format!("Supply {flag} only once."));
+                }
+                args = tail;
+            }
+            _ => {
+                return Err(format!(
+                    "Unexpected argument {flag}. Use named flags and quote values. Run triage finding --help."
+                ));
+            }
+        }
+    }
+    if evidence.is_empty() {
+        return Err("Include --evidence 'OBSERVATION' or attach JSON or a file.".into());
+    }
+    Ok((values, evidence))
+}
 
 impl agent_cli::Commands for Filings {
     fn help(&self) -> &'static str {
-        "finding PATH LINE KIND SEVERITY CONFIDENCE_PERCENT RULE 'TITLE' 'IMPACT' 'EVIDENCE' ['HOW TO FIX' [--replace 'REPLACEMENT CODE']]...
+        "finding [--path PATH --line LINE] --kind KIND --severity SEVERITY [--confidence PERCENT] [--rule RULE] --title 'TITLE' --impact 'IMPACT' --evidence 'OBSERVATION'
+finding --append F1 EVIDENCE_FLAGS
+Repeat --evidence KIND 'TEXT', --evidence-json KIND 'JSON' or --evidence-file KIND PATH. Only the first observation, if labeled text, is published.
 ruled-out RULE [PATH LINE] 'REASON'
 note 'TEXT'"
     }
 
+    fn receipt(&self, args: &[&str]) -> Option<String> {
+        match args {
+            ["finding", "--append", id, ..] => Some((*id).to_owned()),
+            ["finding", ..] => Some(format!("F{}", self.output.findings.len())),
+            _ => None,
+        }
+    }
+
+    fn identifiable(&self, args: &[&str]) -> bool {
+        match args {
+            ["finding", "--append", id, ..] => self.index(id).is_ok(),
+            ["finding", ..] => matches!(self.key(args), [Some(_), Some(_), _, Some(_)]),
+            _ => false,
+        }
+    }
+
     fn retry_target(&self, args: &[&str]) -> Option<String> {
         match args {
-            ["finding", ..] if args.len() < FINDING_ARITY => Some("finding".into()),
-            ["finding", ..] => {
-                let [path, line, rule, title] = self.key(args);
-                Some(format!(
-                    "finding {} {} KIND SEVERITY CONFIDENCE_PERCENT {} '{}'",
-                    path.as_deref().unwrap_or("PATH"),
-                    line.as_deref().unwrap_or("LINE"),
-                    rule.as_deref().unwrap_or("RULE"),
-                    title.as_deref().unwrap_or("TITLE")
-                ))
+            ["finding", "--append", id, ..] if self.index(id).is_ok() => {
+                Some(format!("finding --append {id}"))
             }
+            ["finding", "--append", ..] => Some("finding --append".into()),
+            ["finding", ..] => Some("finding".into()),
             ["ruled-out", rule, ..] if !rule.trim().is_empty() => Some(match ruled_out_at(args) {
                 Some([path, line]) => format!("ruled-out {rule} {path} {line}"),
                 None => format!("ruled-out {rule}"),
@@ -57,16 +158,31 @@ note 'TEXT'"
         if original.first() != args.first() {
             return false;
         }
+        if let ["finding", "--append", rest @ ..] = original {
+            return matches!(args, ["finding", "--append", id, ..] if
+                rest.first().is_none_or(|old| self.index(old).is_err() || old == id));
+        }
+        // A duplicate filing can be corrected by adding evidence to that exact finding.
+        if let ["finding", "--append", id, ..] = args {
+            let Ok(index) = self.index(id) else {
+                return false;
+            };
+            let Some(saved) = self.output.findings.get(index) else {
+                return false;
+            };
+            let [path, line, rule, title] = self.key(original);
+            let anchor = match (path, line) {
+                (Some(path), Some(line)) => parse_anchor(&path, &line).ok(),
+                (None, None) if !original.contains(&"--path") && !original.contains(&"--line") => {
+                    Some(None)
+                }
+                _ => None,
+            };
+            return anchor.as_ref() == Some(&saved.anchor)
+                && title.as_ref() == Some(&saved.title)
+                && rule.as_deref() == Some(saved.rule_id.as_str());
+        }
         match original.first() {
-            // A missing positional field shifts everything after it. Accept
-            // insertion of the missing fields without substituting a new issue.
-            Some(&"finding") if original.len() < FINDING_ARITY => {
-                let mut corrected = args.iter().take(FINDING_ARITY);
-                original
-                    .iter()
-                    .filter(|arg| !arg.trim().is_empty())
-                    .all(|field| corrected.any(|value| value == field))
-            }
             Some(&"finding") => self
                 .key(original)
                 .into_iter()
@@ -82,119 +198,33 @@ note 'TEXT'"
         }
     }
     fn submit(&mut self, args: &[&str]) -> Result<(), String> {
-        use triage_git::domain::{PrSeverity, PrSignalKind};
         if args.iter().any(|arg| arg.trim().is_empty()) {
             return Err("Supply every field.".into());
         }
         match args {
-            [
-                "finding",
-                path,
-                line,
-                kind,
-                severity,
-                confidence,
-                rule,
-                title,
-                summary,
-                evidence,
-                fix @ ..,
-            ] => {
-                let anchor = parse_anchor(path, line)?;
-                let kind = match *kind {
-                    "defect" => PrSignalKind::Defect,
-                    "intent_drift" => PrSignalKind::IntentDrift,
-                    "product_risk" => PrSignalKind::ProductRisk,
-                    "churn_bloat" => PrSignalKind::ChurnBloat,
-                    _ => {
-                        return Err("Use defect, intent_drift, product_risk or churn_bloat.".into());
-                    }
-                };
-                let severity = match *severity {
-                    "info" => PrSeverity::Info,
-                    "low" => PrSeverity::Low,
-                    "medium" => PrSeverity::Medium,
-                    "high" => PrSeverity::High,
-                    "critical" => PrSeverity::Critical,
-                    _ => return Err("Use info, low, medium, high or critical.".into()),
-                };
-                let confidence_bps = confidence
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|n| *n <= 100)
-                    .map(|n| n.saturating_mul(100))
-                    .ok_or("Use a whole confidence percentage from 0 to 100.")?;
-                let rule_id =
-                    normalize_rule_id(&self.0.plugin_id, rule).map_err(|err| err.to_string())?;
-                let fingerprint = match &anchor {
-                    Some(at) => Fingerprint::derive(
-                        &rule_id,
-                        &at.path,
-                        &format!("{}..={}:{title}", at.start_line, at.end_line),
-                    ),
-                    None => Fingerprint::derive(&rule_id, "<unanchored>", title),
-                };
-                let fixes = parse_fixes(fix)?;
-                self.0.findings.push(Finding {
-                    rule_id,
-                    fingerprint,
-                    title: (*title).into(),
-                    summary: (*summary).into(),
-                    confidence_bps,
-                    anchor,
-                    ext: PrFindingExt {
-                        kind,
-                        severity,
-                        evidence: (*evidence).into(),
-                        fixes,
-                    },
-                });
+            ["finding", "--append", id, flags @ ..] => self.append(id, flags)?,
+            ["finding", "--append"] => {
+                return Err("Use triage finding --append F1 --evidence 'OBSERVATION'.".into());
             }
+            ["finding", flags @ ..] => self.file(flags)?,
             ["ruled-out", rule, at @ .., reason] => {
                 let anchor = match at {
                     [] => None,
                     [path, line] => parse_anchor(path, line)?,
                     _ => return Err(self.help().into()),
                 };
-                self.0.ruled_out.push(RuledOut {
-                    rule_id: normalize_rule_id(&self.0.plugin_id, rule)
+                self.output.ruled_out.push(RuledOut {
+                    rule_id: normalize_rule_id(&self.output.plugin_id, rule)
                         .map_err(|err| err.to_string())?,
                     anchor,
                     reason: (*reason).into(),
                 });
             }
-            ["note", text] => self.0.notes.push((*text).into()),
-            ["finding", ..] => {
-                return Err(format!(
-                    "Insert missing fields in order. Include the rule slug between confidence and title. Keep the evidence and fix in separate arguments.\n{}",
-                    self.help()
-                ));
-            }
+            ["note", text] => self.output.notes.push((*text).into()),
             _ => return Err(self.help().into()),
         }
         Ok(())
     }
-}
-
-fn parse_fixes(mut fields: &[&str]) -> Result<Vec<CodeFix>, &'static str> {
-    let mut fixes = Vec::new();
-    while let [description, rest @ ..] = fields {
-        if *description == "--replace" {
-            return Err(
-                "Missing fix description. After RULE supply four separate arguments: 'TITLE' 'IMPACT' 'EVIDENCE' 'HOW TO FIX' before --replace 'CODE'. Each additional edit needs its own description.",
-            );
-        }
-        let (replacement, remaining) = match rest {
-            ["--replace", text, tail @ ..] => (*text, tail),
-            _ => ("", rest),
-        };
-        fields = remaining;
-        fixes.push(CodeFix {
-            description: (*description).into(),
-            replacement: replacement.into(),
-        });
-    }
-    Ok(fixes)
 }
 
 fn repo_path(raw: &str) -> Option<&str> {
@@ -250,30 +280,168 @@ fn ruled_out_at(args: &[&str]) -> Option<[String; 2]> {
 }
 
 impl Filings {
+    fn file(&mut self, flags: &[&str]) -> Result<(), String> {
+        use triage_git::domain::{PrSeverity, PrSignalKind};
+        let (fields, evidence) = fields(flags)?;
+        let field = |name: &str| {
+            fields
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("Include {name} and its value."))
+        };
+        let anchor = match (fields.get("--path"), fields.get("--line")) {
+            (None, None) => None,
+            (Some(path), Some(line)) => parse_anchor(path, line)?,
+            _ => return Err("Supply --path and --line together or omit both.".into()),
+        };
+        let title = field("--title")?;
+        let summary = field("--impact")?;
+        let rule = fields.get("--rule").copied().unwrap_or(FALLBACK_RULE_NAME);
+        let kind = match field("--kind")? {
+            "defect" => PrSignalKind::Defect,
+            "intent_drift" => PrSignalKind::IntentDrift,
+            "product_risk" => PrSignalKind::ProductRisk,
+            "churn_bloat" => PrSignalKind::ChurnBloat,
+            _ => {
+                return Err("Use defect, intent_drift, product_risk or churn_bloat.".into());
+            }
+        };
+        let severity = match field("--severity")? {
+            "info" => PrSeverity::Info,
+            "low" => PrSeverity::Low,
+            "medium" => PrSeverity::Medium,
+            "high" => PrSeverity::High,
+            "critical" => PrSeverity::Critical,
+            _ => return Err("Use info, low, medium, high or critical.".into()),
+        };
+        let confidence_bps = fields
+            .get("--confidence")
+            .map(|confidence| {
+                confidence
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| *n <= 100)
+                    .map(|n| n.saturating_mul(100))
+                    .ok_or("Use a whole confidence percentage from 0 to 100.")
+            })
+            .transpose()?;
+        let rule_id =
+            normalize_rule_id(&self.output.plugin_id, rule).map_err(|err| err.to_string())?;
+        let fingerprint = match &anchor {
+            Some(at) => Fingerprint::derive(
+                &rule_id,
+                &at.path,
+                &format!("{}..={}:{title}", at.start_line, at.end_line),
+            ),
+            None => Fingerprint::derive(&rule_id, "<unanchored>", title),
+        };
+        if let Some(index) = self
+            .output
+            .findings
+            .iter()
+            .position(|item| item.fingerprint == fingerprint)
+        {
+            return Err(format!(
+                "Already filed. Add evidence with triage finding --append F{}.",
+                index.saturating_add(1)
+            ));
+        }
+        self.output.findings.push(Finding {
+            rule_id,
+            fingerprint,
+            title: title.into(),
+            summary: summary.into(),
+            confidence_bps,
+            anchor,
+            ext: PrFindingExt {
+                kind,
+                severity,
+                evidence: self.save(evidence)?,
+            },
+        });
+        Ok(())
+    }
+
+    fn index(&self, id: &str) -> Result<usize, String> {
+        id.strip_prefix('F')
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .filter(|i| *i < self.output.findings.len())
+            .ok_or_else(|| "Use a finding ID returned by this agent, such as F1.".into())
+    }
+
+    fn append(&mut self, id: &str, flags: &[&str]) -> Result<(), String> {
+        let index = self.index(id)?;
+        let (metadata, observations) = fields(flags)?;
+        if !metadata.is_empty() {
+            return Err("Append only evidence. The original finding stays unchanged.".into());
+        }
+        let evidence = self.save(observations)?;
+        let target = &mut self
+            .output
+            .findings
+            .get_mut(index)
+            .ok_or("Unknown finding.")?
+            .ext
+            .evidence;
+        for item in evidence {
+            if !target.contains(&item) {
+                target.push(item);
+            }
+        }
+        Ok(())
+    }
+
+    fn save(&self, items: Vec<Observation>) -> Result<Vec<Evidence>, String> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                Observation::Value(value) => Ok(value),
+                Observation::File(kind, file) => Ok(Evidence {
+                    kind,
+                    data: file.save(self.host.as_ref())?,
+                }),
+            })
+            .collect()
+    }
+
     // Match the same fields as the saved fingerprint. Absent or invalid
     // fields stay editable, e.g. line zero can be replaced by a real line.
     fn key(&self, args: &[&str]) -> [Option<String>; 4] {
-        let field = |i: usize| args.get(i).copied().filter(|s| !s.trim().is_empty());
-        let [path, line] = anchor_key(field(1).unwrap_or_default(), field(2).unwrap_or_default());
+        let field = |flag: &str| {
+            args.windows(2).find_map(|pair| match pair {
+                [name, value]
+                    if *name == flag && !value.starts_with("--") && !value.trim().is_empty() =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            })
+        };
+        let [path, line] = anchor_key(
+            field("--path").unwrap_or_default(),
+            field("--line").unwrap_or_default(),
+        );
         [
             path,
             line,
-            field(6)
-                .and_then(|s| normalize_rule_id(&self.0.plugin_id, s).ok())
-                .map(|r| r.to_string()),
-            field(7).map(str::to_owned),
+            normalize_rule_id(
+                &self.output.plugin_id,
+                field("--rule").unwrap_or(FALLBACK_RULE_NAME),
+            )
+            .ok()
+            .map(|r| r.to_string()),
+            field("--title").map(str::to_owned),
         ]
     }
 }
 
 const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "Review the numbered patch in the map. If absent, combine the map's git diff, relevant numbered source and caller search in the same shell command.
 Use your assigned lens. For a self-contained change, your first shell command should submit confirmed findings or run triage done if none apply. Investigate further whenever you can name missing evidence that could change that decision. Do not rediscover the checkout or repeat supplied checks.
-KIND is defect, intent_drift, product_risk or churn_bloat. SEVERITY is info, low, medium, high or critical. After the confidence number include a short RULE slug and four quoted arguments: 'TITLE' 'IMPACT' 'EVIDENCE' 'HOW TO FIX'. Evidence explains what proves the problem. Put the suggested action in HOW TO FIX, even for a prose-only fix.
-LINE is a number or START-END in the checked-out file. Use - - for no location. When the fix fits one contiguous span, include --replace with the exact indented lines to insert. This overwrites the entire span.
-If replacing line 12 alone, use 12. Leave enclosing declarations outside the edit.
-If rewriting a block on lines 12 through 18, use 12-18 even when the new block has a different length. Using 12 would leave lines 13 through 18 running again. Check the result with the untouched lines above and below. If unsure, describe the fix without --replace.
-Example for changing only line 12 inside a function:
-triage finding src/unit.rs 12 defect high 95 wrong-unit 'Wait uses seconds' 'The job waits 1000 times too long' 'wait_ms is passed to from_secs' 'Use milliseconds' --replace '    sleep(Duration::from_millis(wait_ms));' && triage done";
+KIND is defect, intent_drift, product_risk or churn_bloat. SEVERITY is info, low, medium, high or critical. LINE is a number or START-END in the checked-out file. Include the faulty operation itself in the range, even when it is outside the diff. Omit --path and --line for no location.
+File each issue once. Give concrete evidence. Skip patch generation.
+triage finding --path src/unit.rs --line 12 --kind defect --severity high --title 'Wait uses seconds' --impact 'The job waits 1000 times too long' --evidence 'wait_ms is passed to from_secs' --done
+Add any other evidence to the same command with --evidence KIND 'TEXT', --evidence-json KIND 'JSON' or --evidence-file KIND PATH. If new evidence arrives later use triage finding --append F1 --evidence 'OBSERVATION' with the saved ID.";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
     "Inspect the pull request diff and file confirmed findings with triage.";
@@ -393,22 +561,25 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         } else {
             format!("{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}")
         };
-        let (Filings(mut output), stopped) = agent_cli::run(
+        let (Filings { mut output, .. }, stopped) = agent_cli::run(
             Arc::clone(&self.client),
             Arc::clone(&self.isolation),
             &system_prompt,
             &user_prompt,
             &self.config,
-            Filings(AnalyzerOutput {
-                plugin_id: self.id(),
-                plugin_version: self.version(),
-                execution_mode: ExecutionMode::Agentic,
-                findings: Vec::new(),
-                ruled_out: Vec::new(),
-                notes: Vec::new(),
-                skipped: false,
-                incomplete: None,
-            }),
+            Filings {
+                host: self.config.host.clone(),
+                output: AnalyzerOutput {
+                    plugin_id: self.id(),
+                    plugin_version: self.version(),
+                    execution_mode: ExecutionMode::Agentic,
+                    findings: Vec::new(),
+                    ruled_out: Vec::new(),
+                    notes: Vec::new(),
+                    skipped: false,
+                    incomplete: None,
+                },
+            },
         )
         .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "CLI failed", &err))?;
         if let Some(error) = stopped {

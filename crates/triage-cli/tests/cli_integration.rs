@@ -51,7 +51,8 @@ struct ScriptedTestClient {
 impl ScriptedTestClient {
     fn new() -> Self {
         Self {
-            logic_content: "triage finding src/config.rs 2-4 defect medium 80 test-edge-case 'Verify boundary handling on modified path' 'Test logic analyzer flagged the changed hunk for verification.' 'return 0' 'Return default 30 seconds instead of 0.' --replace '    if raw.is_empty() { return 30; }' && triage ruled-out checked-non-empty src/config.rs 5 'Non-empty inputs parse with a bounded default.' && triage done".into(),
+            logic_content: r#"triage finding --path src/config.rs --line 2-4 --kind defect --severity medium --confidence 80 --rule test-edge-case --title 'Verify boundary handling on modified path' --impact 'Test logic analyzer flagged the changed hunk for verification.' --evidence text 'return 0' --evidence-json team.measurement '{"sample":[0,30],"id":"private-42"}' --evidence recommendation 'Return default 30 seconds instead of 0.' --evidence-file source src/config.rs &&
+                triage ruled-out checked-non-empty src/config.rs 5 'Non-empty inputs parse with a bounded default.' && triage done"#.into(),
             empty_content: "triage done".into(),
         }
     }
@@ -65,12 +66,14 @@ impl LlmClient for ScriptedTestClient {
 
         assert!(request.enable_shell_tool && !request.json_mode);
         if user.contains("### Skeptic Verifier Task") {
+            assert!(user.contains("team.measurement") && user.contains("private-42"));
             return Ok(reply(
                 "triage verdict 1 keep 'zero timeout' && triage done",
                 VERIFIER_USAGE,
             ));
         }
         if system.starts_with("You are the Triage Brief Synthesizer.") {
+            assert!(!user.contains("private-42"));
             return Ok(reply(
                 "triage summary 'Review completed across active analyzers with verified findings.' && triage done",
                 BRIEF_USAGE,
@@ -232,7 +235,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert!(output.report.analyze.per_analyzer.len() >= 4);
     assert!(matches!(
         output.report.analyze.verification,
-        VerificationStatus::Verified { kept, dismissed: 0 } if kept >= 1
+        VerificationStatus::Verified { kept, dismissed: 0,.. } if kept >= 1
     ));
 
     let brief = output.report.brief.as_ref().ok_or("missing brief")?;
@@ -253,7 +256,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert!(
         gate.emitted
             .iter()
-            .any(|a| matches!(a, PrOutboundAction::InlineComment { anchor, body, .. } if (anchor.start_line, anchor.end_line) == (2, 4) && body.contains("```suggestion\n    if raw.is_empty() { return 30; }\n```")))
+            .any(|a| matches!(a, PrOutboundAction::InlineComment { anchor, body, .. } if (anchor.start_line, anchor.end_line) == (2, 4) && body.contains("Evidence: return 0")))
     );
     assert!(
         gate.emitted
@@ -264,6 +267,13 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
         gate.emitted
             .iter()
             .any(|a| matches!(a, PrOutboundAction::CheckRun { .. }))
+    );
+
+    let outgoing = serde_json::to_string(&gate.emitted)?;
+    assert!(
+        !outgoing.contains("base64")
+            && !outgoing.contains("private-42")
+            && !outgoing.contains("```suggestion")
     );
 
     // Non-zero timings, LLM usage metrics, and rendered report contents.
@@ -435,6 +445,7 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     for (ptr, expected) in [
         ("/outcome", "AuthorFix"),
         ("/verification/status", "verified"),
+        ("/findings/0/verification_reason", "zero timeout"),
         ("/findings/0/kind", "defect"),
         ("/findings/0/rule", "triage.review.logic/test-edge-case"),
         ("/findings/0/plugin", "triage.review.logic"),
@@ -448,13 +459,13 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
             "Test logic analyzer flagged the changed hunk for verification.",
         ),
         ("/findings/0/path", "src/config.rs"),
+        ("/findings/0/evidence/0/data", "return 0"),
+        ("/findings/0/evidence/1/kind", "team.measurement"),
+        ("/findings/0/evidence/1/data/id", "private-42"),
+        ("/findings/0/evidence/2/kind", "recommendation"),
         (
-            "/findings/0/fixes/0/description",
+            "/findings/0/evidence/2/data",
             "Return default 30 seconds instead of 0.",
-        ),
-        (
-            "/findings/0/fixes/0/replacement",
-            "    if raw.is_empty() { return 30; }",
         ),
         ("/ruled_out/0/plugin", "triage.review.logic"),
         ("/ruled_out/0/rule", "triage.review.logic/checked-non-empty"),
@@ -465,6 +476,11 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     ] {
         assert_eq!(v.pointer(ptr).and_then(Value::as_str), Some(expected));
     }
+    assert_eq!(
+        v.pointer("/findings/0/evidence/1/data/sample"),
+        Some(&serde_json::json!([0, 30]))
+    );
+    assert!(v.pointer("/findings/0/fixes").is_none());
     assert_eq!(v.pointer("/blocking").and_then(Value::as_bool), Some(false));
     assert_eq!(
         v.pointer("/verification/kept").and_then(Value::as_u64),
@@ -558,13 +574,11 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
             .and_then(Value::as_f64)
             .is_some_and(|n| n > 0.0)
     );
-    for ptr in ["/summary", "/findings/0/evidence"] {
-        assert!(
-            v.pointer(ptr)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        );
-    }
+    assert!(
+        v.pointer("/summary")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    );
     for ptr in [
         "/findings/0/start_line",
         "/findings/0/end_line",
@@ -645,7 +659,11 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
     let (repo, _docs) = create_test_review_repo()?;
     let make_client = || -> Arc<dyn LlmClient> {
         let mut client = ScriptedTestClient::new();
-        client.logic_content = client.logic_content.replace("medium", "critical");
+        // Each review owns its blob IDs. Use inline evidence for the policy comparison.
+        client.logic_content = client
+            .logic_content
+            .replace("medium", "critical")
+            .replace(" --evidence-file source src/config.rs", "");
         Arc::new(client)
     };
     let saved = TempWorkspace::create("checkpoints")?;
@@ -693,6 +711,21 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
     Ok(())
 }
 
+fn invalid_filing_after_done() -> Result<ChatResponse, Box<dyn std::error::Error>> {
+    // A tool batch can place done before another shell call.
+    let mut batch = reply("triage done", ANALYZER_USAGE);
+    let mut filing = reply(
+        "git diff --no-ext-diff --no-textconv --end-of-options HEAD~1 HEAD -- src/config.rs | grep -q return && triage finding --path src/config.rs --line 3 --kind defect --severity high --confidence 95 --rule timeout --title 'Zero timeout' --impact 'Empty input disables timeout' --evidence text 'return 0' --evidence-json trace invalid && echo UNREACHABLE",
+        ANALYZER_USAGE,
+    )
+    .tool_calls
+    .pop()
+    .ok_or("missing shell command")?;
+    filing.id = "filing".into();
+    batch.tool_calls.push(filing);
+    Ok(batch)
+}
+
 #[test]
 fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestResult {
     let (repo, _docs) = create_test_review_repo()?;
@@ -702,26 +735,20 @@ fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestR
         ephemeral: true,
         ..ReviewConfig::default()
     };
-    // A tool batch can place done before another shell call.
-    let mut batch = reply("triage done", ANALYZER_USAGE);
-    let mut filing = reply(
-        "git diff --no-ext-diff --no-textconv --end-of-options HEAD~1 HEAD -- src/config.rs | grep -q return && triage finding src/config.rs 3 defect 95 timeout 'Zero timeout' 'Empty input disables timeout' 'return 0' && echo UNREACHABLE",
-        ANALYZER_USAGE,
-    )
-    .tool_calls
-    .pop()
-    .ok_or("missing shell command")?;
-    filing.id = "filing".into();
-    batch.tool_calls.push(filing);
+    let batch = invalid_filing_after_done()?;
     let client = Arc::new(triage_llm::MockLlmClient::new(vec![
         batch,
         reply(
-            "triage retry 1 finding other.rs 20 defect info 90 style Other Impact Evidence && triage done",
+            "triage retry 1 finding --path other.rs --line 20 --kind defect --severity info --confidence 90 --rule style --title Other --impact Impact --evidence text Evidence && triage done",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage retry 1 finding --path src/config.rs --line 3 --kind defect --severity high --confidence 95 --rule timeout --title 'Zero timeout' --impact Empty --evidence-file log missing.log; triage done",
             ANALYZER_USAGE,
         ),
         reply("triage note 'Read caller' && triage done", ANALYZER_USAGE),
         reply(
-            "printf 'return 0' | triage retry 1 finding src/config.rs 3 defect high 95 timeout 'Zero timeout' 'Empty input disables timeout' -",
+            "triage finding --title 'Zero timeout' --path src/config.rs --line 3 --kind defect --severity high --confidence 95 --rule timeout --impact 'Empty input disables timeout' --evidence 'return 0' | grep -q 'Saved F1'",
             ANALYZER_USAGE,
         ),
         // A corrected location can change the help text. It still belongs to the
@@ -738,13 +765,24 @@ fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestR
             "triage retry 3 ruled-out timeout src/config.rs 3 'no panic'",
             ANALYZER_USAGE,
         ),
-        reply("triage done", ANALYZER_USAGE),
         reply(
-            "grep 'return 0' src/config.rs && triage verdict 1 keep 'branch returns zero' && triage done",
+            "triage finding --title 'Zero timeout' --path src/config.rs --line 3 --kind defect --severity high --rule timeout --impact 'Duplicate' --evidence leak --done",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage finding --append F1 --evidence leak --evidence-json source invalid --done",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage finding --append F1 --evidence source src/config.rs && triage finding --append F1 --evidence source src/config.rs --evidence 'return 0' --done",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "grep 'return 0' src/config.rs && triage verdict 1 keep 'branch returns zero' --done",
             VERIFIER_USAGE,
         ),
         reply(
-            "triage route 'API owner' 'Confirm timeout policy' & triage question 'Allow no timeout?' & wait; triage summary 'Recheck empty input.' && triage done",
+            "triage route 'API owner' 'Confirm timeout policy' & triage question 'Allow no timeout?' & wait; triage summary 'Recheck empty input.' --done",
             BRIEF_USAGE,
         ),
     ]));
@@ -758,7 +796,13 @@ fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestR
     let finding = brief.findings.first().ok_or("missing saved finding")?;
     assert!(brief.failed_analyzers.is_empty());
     assert_eq!(brief.findings.len(), 1);
-    assert_eq!(finding.finding.ext.evidence, "return 0");
+    assert_eq!(
+        serde_json::to_value(&finding.finding.ext.evidence)?,
+        serde_json::json!([
+            {"kind":"text","data":"return 0"},
+            {"kind":"source","data":"src/config.rs"}
+        ])
+    );
     assert_eq!(brief.open_questions, ["Allow no timeout?"]);
     assert!(matches!(brief.outcome,PrOutcome::RouteToPerson{owner,..} if owner=="API owner"));
     assert_eq!(brief.summary, "Recheck empty input.");
@@ -772,7 +816,16 @@ fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestR
         .filter(|m| m.role == triage_llm::client::ChatRole::Tool)
         .map(|m| m.content.as_str())
         .collect::<String>();
-    assert!(response.contains("triage retry 1 finding"), "{response}");
+    assert!(
+        response.contains("Invalid JSON") && response.contains("triage retry 1 finding"),
+        "{response}"
+    );
+    assert!(
+        requests
+            .iter()
+            .flat_map(|r| &r.messages)
+            .any(|m| m.content.contains("readable regular file"))
+    );
     assert!(!response.contains("UNREACHABLE"), "{response}");
     Ok(())
 }
@@ -814,7 +867,7 @@ fn only_verified_advisories_allow_auto_merge() -> TestResult {
             ..ReviewConfig::default()
         };
         let mut replies = vec![Ok(reply(
-            "triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0 && triage done",
+            "triage finding --path src/config.rs --line 3 --kind defect --severity info --confidence 80 --rule timeout --title Zero --impact Empty --evidence text return0 && triage done",
             ANALYZER_USAGE,
         ))];
         replies.extend(verdicts);
@@ -878,7 +931,10 @@ fn interrupted_agent_keeps_accepted_work_without_claiming_completion() -> TestRe
     };
     let client = triage_llm::MockLlmClient::from_results(vec![
         Ok(reply(
-            "sh -c 'triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0; triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0'",
+            r#"triage note "Checked callers" &&
+            dd if=/dev/zero of=proof.bin bs=1048576 count=2 2>/dev/null &&
+            file() { triage finding --path src/config.rs --line 3 --kind defect --severity info --title Zero --impact Empty --evidence text return0 --evidence-json team.trace '{"observations":[false,12]}' --evidence-file sample proof.bin; }
+            file && file && rm proof.bin"#,
             ANALYZER_USAGE,
         )),
         Err(LlmError::ApiError {
@@ -911,6 +967,38 @@ fn interrupted_agent_keeps_accepted_work_without_claiming_completion() -> TestRe
     assert_eq!(replayed.metrics.calls, 0);
     assert_eq!(replayed.report, output.report);
     check_partial_report(saved.path(), output.report.run_id.as_str())?;
+    let restored = replayed
+        .report
+        .brief
+        .as_ref()
+        .and_then(|b| b.findings.first())
+        .ok_or("lost finding")?;
+    assert_eq!(restored.finding.confidence_bps, None);
+    assert_eq!(
+        restored.finding.rule_id.as_str(),
+        "triage.review.logic/finding"
+    );
+    let items = serde_json::to_value(&restored.finding.ext.evidence)?;
+    assert_eq!(
+        items.pointer("/0/data"),
+        Some(&serde_json::json!("return0"))
+    );
+    assert_eq!(
+        items.pointer("/1/data/observations"),
+        Some(&serde_json::json!([false, 12]))
+    );
+    assert_eq!(
+        items.pointer("/2/data/filename"),
+        Some(&serde_json::json!("proof.bin"))
+    );
+    assert!(!repo.path().join("proof.bin").exists());
+    let name = items
+        .pointer("/2/data/file/blob")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing attachment reference")?;
+    assert!(!replayed.rendered.contains("base64"));
+    assert!(!serde_json::to_string(&output.report.action_gate)?.contains(name));
+    check_saved_file(saved.path(), output.report.run_id.as_str(), name)?;
     let fresh = run_review_with_clients(
         &config,
         Arc::new(ScriptedTestClient::new()),
@@ -932,6 +1020,35 @@ fn interrupted_agent_keeps_accepted_work_without_claiming_completion() -> TestRe
             .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
     );
     Ok(())
+}
+
+fn check_saved_file(root: &Path, id: &str, name: &str) -> TestResult {
+    use corbits_core::{Id, blobs::store::BlobPart};
+    let stores = corbits_core_sqlite::open(&root.join(id).join("reviews.sqlite3"), "triage")?;
+    let blobs = stores.blobs.clone().ok_or("missing store")?;
+    let host = triage_llm::agent::ReviewHost::new(stores, Id::new(id)?)?;
+    host.block_on(async {
+        let run = host.runtime.open(id).await?;
+        let fork = run.fork(run.state().await?.head).await?;
+        for review in [run, fork] {
+            let result = review.report().await?.output.ok_or("missing report")?;
+            let reference = result
+                .pointer("/Ok/analyze/findings/0/ext/evidence/2/data/file/blob")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing reference")?;
+            if review.id().as_str() == id {
+                assert_eq!(reference, name);
+            }
+
+            let body = blobs
+                .get(review.id(), reference, BlobPart::Content)
+                .await?
+                .ok_or_else(|| format!("missing file for {} (original {})", review.id(), id))?;
+            assert!(body.bytes == vec![0; 2 * 1024 * 1024]);
+        }
+        host.runtime.shutdown().await;
+        Ok(())
+    })
 }
 
 #[test]
@@ -958,7 +1075,7 @@ fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult
             usage: ANALYZER_USAGE,
         },
         reply(
-            "triage finding - - defect high 95 timeout Zero Empty 'return 0' && triage done",
+            "triage finding --kind defect --severity high --confidence 95 --rule timeout --title Zero --impact Empty --evidence text 'return 0' && triage done",
             ANALYZER_USAGE,
         ),
         reply(
@@ -1048,7 +1165,7 @@ fn corrected_verdict_dismisses_false_alarm_but_unfinished_brief_cannot_clear_mer
             VERIFIER_USAGE,
         ),
         reply(
-            "triage retry 1 verdict 1 dismiss 'Caller handles zero' && triage done",
+            "triage verdict 1 dismiss 'Caller handles zero' --done",
             VERIFIER_USAGE,
         ),
         reply("triage summary 'Ready to merge'", BRIEF_USAGE),
@@ -1063,7 +1180,8 @@ fn corrected_verdict_dismisses_false_alarm_but_unfinished_brief_cannot_clear_mer
         output.report.analyze.verification,
         VerificationStatus::Verified {
             kept: 0,
-            dismissed: 1
+            dismissed: 1,
+            ..
         }
     ));
     let brief = output.report.brief.ok_or("missing brief")?;
@@ -1208,7 +1326,8 @@ fn native_shell_files_verifies_and_briefs() -> TestResult {
         output.report.analyze.verification,
         VerificationStatus::Verified {
             kept: 1,
-            dismissed: 0
+            dismissed: 0,
+            ..
         }
     ));
     assert_eq!(
