@@ -26,6 +26,7 @@ Pass `--json` for structured output. See [SELF_HOST.md](SELF_HOST.md) for local 
 ```text
 crates/
 ├── triage-proto/                       L0: 6-stage engine, ReviewSession, IsolationPolicy, Access
+├── corbits-core-sqlite/                L1: SQLite adapters for Core logs, blobs, leases and inbox
 ├── triage-git/                         L1: git diff parser and PR domain types
 ├── triage-llm/                         L1: synchronous OpenAI-compatible client and ShellAgentSession
 ├── triage-process/                     L1: bounded child-process runner for the isolation plugins

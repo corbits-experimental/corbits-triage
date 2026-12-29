@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/corbits-core-sqlite",
     "crates/triage-proto",
     "crates/triage-git",
     "crates/triage-llm",
@@ -25,6 +26,8 @@ rust-version = "1.91"
 version = "0.1.0"
 
 [workspace.dependencies]
+corbits-core = { git = "https://github.com/corbits-experimental/corbits-core.git", rev = "bd13cf1b7711b597198590f74392aaacd5f43d9c", default-features = false }
+tokio = { version = "1", features = ["rt", "macros"] }
 clap = { version = "4", features = ["derive"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
