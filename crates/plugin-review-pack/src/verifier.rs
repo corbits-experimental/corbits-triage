@@ -23,7 +23,6 @@ use triage_proto::isolation::Isolation;
 use triage_proto::keys::Fingerprint;
 use triage_proto::stages::ReadOnlyContext;
 
-use crate::SYSTEM_BASE_PROMPT;
 use crate::sections::build_full_system_prompt;
 
 /// Default line radius pre-loaded around every cited finding anchor (`+/- 25` lines).
@@ -125,7 +124,7 @@ impl LlmSkepticVerifierBackend {
             client,
             isolation,
             agent_config,
-            system_base: SYSTEM_BASE_PROMPT.to_owned(),
+            system_base: include_str!("context.txt").to_owned(),
             excerpt_radius: VERIFIER_EXCERPT_RADIUS,
             max_file_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
@@ -151,13 +150,14 @@ fn build_pass_a_instructions() -> String {
         "### Skeptic Verifier Task\n\
          You are acting as the Triage Skeptic Verifier.\n\
          Verify every candidate finding below against {sources}.\n\
-         Keep a finding when concrete code, diff, spec, or runtime evidence proves a realistic defect, intent drift, or product risk whose real-world impact justifies the fix complexity (`intent_drift` and `product_risk` findings do not require a runtime crash when verified against code, diff, or specs).\n\
+         Keep a demonstrated defect, regression or risk even if it is intentional, rare or costly to fix. State the trigger, consequence and uncertainty. Policy determines priority and blocking.\n\
+         For intent, compare the PR and commit messages (git log --format=%B BASE..HEAD using the supplied revisions) with the supplied decisions. A broad title cannot expand explicit scope. Keep a documented conflict as an open question unless evidence resolves it. Proposing a change does not itself supersede an earlier decision.\n\
          Keep verified defects on lines the pull request adds, rewrites, refactors, moves, or newly relies on, even if a similar bug also existed before; dismiss as pre-existing only when the buggy code is completely untouched and unrelated to the pull request's changes.\n\
          Never dismiss concrete SSRF, XSS, reachable nil or null dereferences, auth or permission gaps, or leaked or orphaned state solely because an admin configures the input, a background job might eventually clean it up, or current callers happen not to pass nil yet when the function signature or contract permits nullable input.\n\
          Dismiss a finding ONLY when:\n\
          1. Concrete evidence disproves the claim or proves the code path is impossible to reach, or the buggy code is completely untouched and unrelated to the pull request's changes.\n\
          2. It reports the exact same root cause in the same file or symbol as a stronger kept finding (keep the single strongest copy with the highest severity and most precise anchor and evidence, dismiss the duplicate with reason \"Duplicate of #<kept-id>: <same defect>\", never collapse distinct broken files into one coarse summary finding, and keep distinct root-cause mechanisms separate).\n\
-         3. It is speculative noise, a vanishingly narrow millisecond timing race between rare actions (except security-critical TOCTOU races on single-use tokens, credentials, or auth state), an unavoidable cross-service transaction boundary, or defensive boilerplate whose fix adds more complexity than real-world risk.\n\
+         3. The claim lacks supporting evidence. Identify the missing trigger, consequence or requirement. Explicitly check for a change to existing callers or defaults before dismissing it.\n\
          Before claiming a standard-library, runtime, or framework API does not exist or fails at runtime, check the repository's pinned runtime and lockfiles (such as `.python-version`, `pyproject.toml`, `package.json`, `Gemfile.lock`, `go.mod`, `Cargo.toml`) rather than assuming the sandbox's installed interpreter version matches the repo.\n\
          Before keeping a missing-guard, missing-auth, or wrong-order claim, check the enclosing function and file-level guards (such as controller filters, early returns, or feature flags) outside the pre-loaded 25-line excerpt.\n\
          When a candidate makes a claim about a framework adapter, feature flag, or sibling file, read that file to verify the claim before keeping.\n\
@@ -182,9 +182,9 @@ fn build_pass_b_instructions(kept_pass_a: &[String]) -> String {
     format!(
         "### Skeptic Verifier Task (Churn & Bloat Pass)\n\
          You are acting as the Triage Skeptic Verifier reviewing `churn_bloat` candidates.\n\
-         Verify each candidate on disk against {sources} and keep material maintenance drag (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding), including distinct high-risk churn or maintenance drag that touches the same file as a kept Pass A defect.\n\
+         Verify each candidate on disk against {sources} and keep evidence of a concrete maintenance burden (dead production exports or modules, verbatim multi-line duplicate logic, test-only production hooks, or unrequested scaffolding), including distinct high-risk churn or maintenance drag that touches the same file as a kept Pass A defect.\n\
          {kept_block}\
-         Dismiss a candidate when it is disproved on disk, duplicates the exact same defect already kept in Pass A (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or is minor constant repetition, unused imports or test requires, small style refactors, or subjective nitpicking.\n\
+         Dismiss a candidate when it is disproved on disk, duplicates the exact same defect already kept in Pass A (reason \"Overlaps kept core finding: <title>\"), duplicates a stronger kept churn candidate in this pass (reason \"Duplicate of #<kept-id>: <same issue>\"), or lacks a concrete maintenance consequence. State the evidence independently of the effort to fix it.\n\
          {SHELL_GUIDANCE}"
     )
 }

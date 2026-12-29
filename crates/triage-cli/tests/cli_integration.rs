@@ -74,6 +74,9 @@ impl LlmClient for ScriptedTestClient {
         }
         if system.starts_with("You are the Triage Brief Synthesizer.") {
             assert!(!user.contains("private-42"));
+            if user.contains("test-edge-case") {
+                assert!(user.contains("Verification: zero timeout"));
+            }
             return Ok(reply(
                 "triage summary 'Review completed across active analyzers with verified findings.' && triage done",
                 BRIEF_USAGE,
