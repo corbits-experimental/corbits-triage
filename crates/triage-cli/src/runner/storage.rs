@@ -1,6 +1,6 @@
 //! One Core store per review. Lock only that review, including across a restart.
 use super::{
-    CliError, CodePrDomain, ContentHash, OutputFormat, ReviewConfig, ReviewRunReport,
+    CliError, CodePrDomain, ContentHash, OutputFormat, ReviewConfig, ReviewRunReport, RunTelemetry,
     RuntimeWiring, SavedReview, StageError,
 };
 use corbits_core::{Id, Stores, blobs::store::BlobPart, node::drive::random_id};
@@ -10,7 +10,6 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use triage_llm::agent::ReviewHost;
-use triage_proto::Isolation as _;
 
 pub(super) fn failed(error: impl std::fmt::Display) -> CliError {
     CliError::Runtime(format!("review storage: {error}"))
@@ -169,11 +168,18 @@ impl Session {
         Ok(config)
     }
 
+    pub(super) fn telemetry(&self) -> RunTelemetry {
+        let usage = self.host.block_on(self.host.usage());
+        RunTelemetry {
+            duration: usage.duration,
+            metrics: usage.metrics,
+            executed_commands: usage.executed_commands,
+            host_commands: 0,
+        }
+    }
+
     // The router can hand the review directly to a person without starting any agents.
     pub(super) fn handoff(&self, report: &Report) -> Result<(), CliError> {
-        if self.lock.is_none() {
-            return Ok(());
-        }
         let job =
             corbits_core::Workflow::new("review/handoff", "1", |_, value: Report| async move {
                 Ok(Ok::<_, StageError>(value))

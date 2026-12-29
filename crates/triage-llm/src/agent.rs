@@ -5,6 +5,8 @@
 //! turn budget, tool validation, access policy and command formatting the runtime applies.
 
 mod recovery;
+mod usage;
+pub use usage::{InferenceMetrics, ReviewUsage};
 pub(crate) mod runtime;
 pub use runtime::{ReviewHost, run as run_shell_agent_loop};
 

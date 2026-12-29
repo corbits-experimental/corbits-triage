@@ -20,7 +20,6 @@ struct Trace {
     failure: Option<LlmError>,
     progress: TurnProgress,
     complete: bool,
-    correcting: bool,
     recovering: bool,
     gathered: Option<String>,
     // A reply without a tool can consume a model turn without adding a shell batch.
@@ -116,12 +115,13 @@ fn history(turns: &[Turn], config: &AgentLoopConfig) -> Result<Vec<ChatMessage>,
                         );
                     }
                 }
-                if tools {
-                    if idx.saturating_add(1) < turns.len() {
-                        append_next_turn_nudge(config, completed, &mut messages);
-                    }
-                } else {
-                    messages.push(ChatMessage::user(turn.text()));
+                if tools && idx.saturating_add(1) < turns.len() {
+                    append_next_turn_nudge(config, completed, &mut messages);
+                }
+                // Core may combine the correction and the preceding tool results.
+                let text = turn.text();
+                if !text.is_empty() {
+                    messages.push(ChatMessage::user(text));
                 }
             }
         }
@@ -134,7 +134,7 @@ fn history(turns: &[Turn], config: &AgentLoopConfig) -> Result<Vec<ChatMessage>,
 pub struct ReviewHost {
     pub runtime: LocalRuntime,
     pub review: Id,
-    blobs: Option<Arc<dyn corbits_core::blobs::store::BlobStore>>,
+    pub(super) stores: Stores,
     files: Mutex<HashMap<triage_proto::keys::ContentHash, String>>,
     executor: tokio::runtime::Runtime,
     provider: Provider,
@@ -178,17 +178,16 @@ impl ReviewHost {
             .build()
             .map_err(|err| LlmError::invalid_request(err.to_string()))?;
         let provider = Provider::default();
-        let blobs = stores.blobs.clone();
         let runtime = LocalRuntime::builder()
             .name("triage")
-            .stores(stores)
+            .stores(stores.clone())
             .inference(provider.clone())
             .build()
             .map_err(|err| LlmError::invalid_request(err.to_string()))?;
         Ok(Self {
             runtime,
             review,
-            blobs,
+            stores,
             files: Mutex::default(),
             executor,
             provider,
@@ -202,6 +201,7 @@ impl ReviewHost {
     /// Returns the store error before the filing is accepted.
     pub fn store_bytes(&self, bytes: &[u8]) -> Result<serde_json::Value, String> {
         let blobs = self
+            .stores
             .blobs
             .as_ref()
             .ok_or("The active store cannot save attachments.")?;
@@ -260,11 +260,15 @@ impl Inference for Provider {
                 // It is not a model turn: turn count and usage stay untouched.
                 trace.messages = messages;
                 drop(trace);
-                return Ok(inference_output(&ChatResponse {
+                let mut local = inference_output(&ChatResponse {
                     content: String::new(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
-                }));
+                });
+                local.served = Some(corbits_core::event::shapes::InferenceSourceRef::new(
+                    usage::LOCAL.into(),
+                ));
+                return Ok(local);
             }
             // Only the filing handler can attest to accepted work. A line
             // printed by a shell command is never proof of submission.
@@ -272,9 +276,6 @@ impl Inference for Provider {
                 && let Some(progress) = seat.cli.as_ref().and_then(|cli| cli.handler.progress())
             {
                 messages.push(ChatMessage::user(progress));
-            }
-            if trace.correcting {
-                messages.push(ChatMessage::user("Text cannot submit work. Use the shell to file missing items and run triage done. Check existing receipts first."));
             }
             (trace.turns.saturating_add(1), trace.progress)
         };
@@ -313,22 +314,12 @@ impl Inference for Provider {
         trace.turns = turn;
         add_usage(&mut trace.usage, response.usage);
         trace.messages = messages;
-        // Reuse Core's retry path for a missing CLI submission. A second
-        // text-only reply without intervening work is an incomplete stage.
-        if seat.cli.is_some()
-            && response.tool_calls.is_empty()
-            && !trace.correcting
-            && !seat.config.turns_exhausted(turn)
-        {
-            trace.correcting = true;
-            return Err(
-                Failure::new("missing_submission", "Agent stopped before triage done")
-                    .with_retryable(true),
-            );
-        }
-        trace.correcting = false;
         drop(trace);
-        Ok(inference_output(&response))
+        let mut output = inference_output(&response);
+        output.served = Some(corbits_core::event::shapes::InferenceSourceRef::new(
+            usage::PROVIDER.into(),
+        ));
+        Ok(output)
     }
 }
 
@@ -367,7 +358,10 @@ fn inference_output(response: &ChatResponse) -> InferenceOutput {
 /// Run a model turn as one ordered batch. A later command may read a file
 /// written by an earlier command. The cap and access policy apply before execution.
 #[tool]
-async fn shell(calls: Vec<ToolCall>, #[with] seat: Weak<Seat>) -> Result<String, Failure> {
+async fn shell(
+    calls: Vec<ToolCall>,
+    #[with] seat: Weak<Seat>,
+) -> Result<corbits_core::ToolAnswer, Failure> {
     let seat = seat
         .upgrade()
         .ok_or_else(|| Failure::new("review", "Agent finished"))?;
@@ -379,7 +373,7 @@ async fn shell(calls: Vec<ToolCall>, #[with] seat: Weak<Seat>) -> Result<String,
 }
 
 impl Seat {
-    fn execute(&self, calls: &[ToolCall]) -> Result<String, LlmError> {
+    fn execute(&self, calls: &[ToolCall]) -> Result<corbits_core::ToolAnswer, LlmError> {
         let seen = self
             .trace()
             .commands
@@ -391,6 +385,7 @@ impl Seat {
         let mut commands = plan.run_calls.into_iter();
         let mut results = Vec::with_capacity(calls.len());
         let mut elevated = plan.had_error;
+        let mut executed = 0_u64;
         for slot in plan.slots {
             match slot {
                 PendingToolSlot::Immediate(msg) => results.push((msg.tool_call_id, msg.content)),
@@ -413,6 +408,7 @@ impl Seat {
                         }
                         Err(err) => return Err(err.into()),
                     };
+                    executed = executed.saturating_add(1);
                     elevated |= output.exit_code != 0 || output.timed_out;
                     results.push((Some(id.clone()), format_shell_tool_result(&output)));
                     let mut trace = self.trace();
@@ -437,7 +433,10 @@ impl Seat {
                 feedback.push_str("\nThis batch had errors. The stage is still open. Resolve the errors and run triage done again.");
             }
         }
-        serde_json::to_string(&results).map_err(|e| LlmError::invalid_request(e.to_string()))
+        let text = serde_json::to_string(&results)
+            .map_err(|e| LlmError::invalid_request(e.to_string()))?;
+        Ok(corbits_core::ToolAnswer::from(text)
+            .with_detail(serde_json::json!({"executed":executed})))
     }
 }
 
@@ -498,7 +497,7 @@ pub(crate) fn run_with_cli(
         .tool(shell::tool(Arc::downgrade(&seat)))
         .retry(attempts, std::time::Duration::ZERO)
         .max_turns(core_turns);
-    let agent = recovery::Recovering::new(agent, config.gathered_from);
+    let agent = recovery::Recovering::new(agent, config, seat.cli.is_some());
     host.provider
         .seats()
         .insert(id.clone(), Arc::downgrade(&seat));

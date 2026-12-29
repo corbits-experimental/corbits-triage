@@ -25,6 +25,7 @@ pub(crate) struct RunTelemetry {
     pub(crate) duration: Duration,
     pub(crate) metrics: InferenceMetrics,
     pub(crate) executed_commands: u64,
+    pub(crate) host_commands: u64,
 }
 
 #[derive(Default, Serialize)]
@@ -211,7 +212,9 @@ fn render_markdown_report(
          ## Timing & Inference Metrics\n\
          - Wall-clock duration: {duration_ms} ms\n\
          - LLM calls: {}\n\
-         - Executed commands: {}\n\
+         - Retried requests: {}\n\
+         - Host checks this invocation: {}\n\
+         - Agent shell commands: {}\n\
          - Prompt tokens: {}\n\
          - Cached tokens: {} ({}.{}%)\n\
          - Completion tokens: {}",
@@ -220,6 +223,8 @@ fn render_markdown_report(
         actions.check_runs,
         actions.auto_merge,
         telemetry.metrics.calls,
+        telemetry.metrics.retries,
+        telemetry.host_commands,
         telemetry.executed_commands,
         telemetry.metrics.prompt_tokens,
         telemetry.metrics.cached_tokens,
@@ -227,6 +232,9 @@ fn render_markdown_report(
         hit_tenths % 10,
         telemetry.metrics.completion_tokens,
     );
+    if telemetry.metrics.incomplete {
+        out.push_str("\n\nSome usage records were unavailable. Totals are partial.");
+    }
     out.trim_end().to_owned()
 }
 
@@ -377,6 +385,9 @@ fn render_json_report(
         "metrics": {
             "duration_ms": u64::try_from(telemetry.duration.as_millis()).unwrap_or(u64::MAX),
             "llm_calls": telemetry.metrics.calls,
+            "incomplete": telemetry.metrics.incomplete,
+            "llm_retries": telemetry.metrics.retries,
+            "host_commands_this_invocation": telemetry.host_commands,
             "executed_commands": telemetry.executed_commands,
             "prompt_tokens": telemetry.metrics.prompt_tokens,
             "cached_tokens": telemetry.metrics.cached_tokens,
@@ -466,6 +477,7 @@ mod tests {
             duration: Duration::from_millis(50),
             metrics: InferenceMetrics::default(),
             executed_commands: 0,
+            host_commands: 0,
         };
         let md = render_markdown_report(&report, telemetry);
         assert!(md.contains("- Outcome: RouteToPerson (blocking: false)"));
@@ -593,6 +605,7 @@ mod tests {
             duration: Duration::from_millis(10),
             metrics: InferenceMetrics::default(),
             executed_commands: 0,
+            host_commands: 0,
         };
         let md = render_markdown_report(&report, telemetry);
         let idx_defects = md
