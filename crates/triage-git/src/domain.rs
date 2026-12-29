@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use triage_proto::domain::{PolicyError, RuleMode, TriageDomain};
+use triage_proto::domain::{Policy, PolicyError, RuleMode, TriageDomain};
 use triage_proto::keys::{RevisionKey, RuleId, RunId};
+use triage_proto::stages::{AnalyzerFailure, BriefStageInput, VerificationStatus};
 
 /// Domain marker implementing [`TriageDomain`] for code pull-request review plugins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +300,40 @@ pub enum PrDeliveryMode {
 pub struct PrVerdictFlags {
     pub has_actionable: bool,
     pub blocking: bool,
+}
+
+impl PrVerdictFlags {
+    /// Apply the same PR decision before the summary and before delivery.
+    #[must_use]
+    pub fn outcome(
+        self,
+        input: &BriefStageInput<CodePrDomain>,
+        policy: &Policy<CodePrDomain>,
+        failures: &[AnalyzerFailure],
+    ) -> PrOutcome {
+        let failed_ids: Vec<_> = failures.iter().map(|f| f.plugin_id.as_str()).collect();
+        let outcome = PrOutcome::default_for_run(self.has_actionable, &failed_ids);
+        // A custom summary can omit findings. Check visibility on the original input.
+        if outcome == PrOutcome::Pass
+            && matches!(
+                input.verification,
+                VerificationStatus::FallbackPreservedRaw { .. }
+            )
+            && input.findings.iter().any(|f| {
+                matches!(
+                    policy.effective_rule(&f.rule_id).mode,
+                    RuleMode::Block | RuleMode::Comment
+                )
+            })
+        {
+            return PrOutcome::RouteToPerson {
+                owner: "Code Reviewer".into(),
+                reason: "Verification failed. Check the retained findings or retry before merging."
+                    .into(),
+            };
+        }
+        outcome
+    }
 }
 
 /// Controls when findings escalate a review brief to blocking status.

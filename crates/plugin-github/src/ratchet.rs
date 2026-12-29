@@ -85,12 +85,7 @@ impl PostHook<BriefStageInput<CodePrDomain>, Brief<CodePrDomain>, ReadOnlyContex
         }
         brief.blocking = verdict_flags.blocking;
         if !matches!(brief.outcome, PrOutcome::RouteToPerson { .. }) {
-            let failed_ids: Vec<&str> = brief
-                .failed_analyzers
-                .iter()
-                .map(|f| f.plugin_id.as_str())
-                .collect();
-            brief.outcome = PrOutcome::default_for_run(verdict_flags.has_actionable, &failed_ids);
+            brief.outcome = verdict_flags.outcome(input, policy, &brief.failed_analyzers);
         }
         Ok(brief)
     }

@@ -1691,3 +1691,67 @@ fn partial_review_with_author_fix_keeps_action_required_check_run() -> TestResul
     )));
     Ok(())
 }
+
+#[test]
+fn missing_verdict_requires_review_instead_of_auto_merge() -> TestResult {
+    use triage_proto::builtin::verifier::{
+        FindingVerdict, SkepticVerifierPostHook, VerifierBackend, VerifierError,
+    };
+    struct Missing;
+    impl VerifierBackend<CodePrDomain> for Missing {
+        fn verify(
+            &self,
+            _: &[Finding<CodePrDomain>],
+            _: &ReadOnlyContext<CodePrDomain>,
+        ) -> Result<Vec<FindingVerdict>, VerifierError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let policy = Policy::<CodePrDomain>::new(GateMode::Active).with_ext(PrPolicyExt {
+        emit_ci_check: true,
+        auto_merge_on_clean: true,
+        ..PrPolicyExt::default()
+    });
+    let mut engine = build_engine(
+        vec![make_finding(
+            "triage.lint/advisory",
+            "Advisory",
+            PrSeverity::Info,
+            Some(CodeAnchor::single_line("src/lib.rs", 4)),
+        )?],
+        false,
+        StubSynthesizer::pass(),
+        GitHubPluginPack::new(),
+    )?;
+    engine
+        .analyze_hooks
+        .add_post(SkepticVerifierPostHook::new(Missing));
+    let rep = engine.handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("missing-verdict")?)),
+        &policy,
+    )?;
+    let review = rep.reviews.first().ok_or("missing review")?;
+    let brief = review.brief.as_ref().ok_or("missing brief")?;
+    assert_eq!(brief.findings.len(), 1);
+    assert!(matches!(
+        review.analyze.verification,
+        triage_proto::stages::VerificationStatus::FallbackPreservedRaw { .. }
+    ));
+    let actions = &review.action_gate.as_ref().ok_or("missing gate")?.emitted;
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. })),
+        "{actions:?}"
+    );
+    assert!(matches!(brief.outcome, PrOutcome::RouteToPerson { .. }));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        PrOutboundAction::CheckRun {
+            conclusion: CiConclusion::ActionRequired,
+            ..
+        }
+    )));
+    Ok(())
+}

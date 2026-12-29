@@ -151,12 +151,7 @@ impl BriefSynthesizer<CodePrDomain> for LlmBriefSynthesizer {
                         bf.finding.ext.kind,
                     )
                 }));
-        let failed_ids: Vec<&str> = input
-            .failed_analyzers
-            .iter()
-            .map(|f| f.plugin_id.as_str())
-            .collect();
-        let default_outcome = PrOutcome::default_for_run(verdict_flags.has_actionable, &failed_ids);
+        let default_outcome = verdict_flags.outcome(input, policy, &input.failed_analyzers);
 
         let prompt_ctx = BriefPromptContext {
             findings: &brief_findings,
