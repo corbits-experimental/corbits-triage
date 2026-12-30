@@ -1,4 +1,4 @@
-//! Declarative analyzer specifications, security path matching, and the 7 default review lenses.
+//! Declarative analyzer specifications, security path matching, and built-in review lenses.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,12 +24,7 @@ const SECURITY_PATH_SEGMENTS: &str = "acl auth authn authz cookie cookies cors c
     permission permissions perms pii privacy rbac redact redaction sandbox sandboxing sanitize \
     sanitizer secret secrets security session sessions sql ssl tls token tokens webhook webhooks";
 
-const INTENT_INSTRUCTIONS: &str = "\
-### Intent, Necessity & Scope
-Review the pull request through this lens using the shared diff, linked documents, and workspace checkout:
-1. Extract each promise and exception from the PR and linked documents. Trace each through the implementation. Compare documented dependency outcomes, including failure cases, to what the caller actually does.
-2. Use supplied observations and inspect missing code or history when needed to confirm concrete functional defects where code fails to meet stated requirements (`defect`), intent or spec drift (`intent_drift`), or user-facing behavioral regressions (`product_risk`).
-3. Place minor scope observations, cosmetic notes, or documentation remarks in `notes`, and reserve `findings` for concrete behavioral, requirement, or intent issues.";
+const INTENT_INSTRUCTIONS: &str = "Intent and design. What did the author promise, what had the team already decided, and what does this change actually deliver? Identify missing work, extra behavior or a change in who owns a rule or state. Cite the requirement, decision or existing boundary and check for a later exception. Ask about unresolved conflicts.";
 
 const ARCHITECTURE_INSTRUCTIONS: &str = "\
 ### Architecture, Patterns & Ownership Boundaries
@@ -38,20 +33,9 @@ Review the pull request through this lens using the shared diff, linked document
 2. Report concrete defects or risks (`defect` or `product_risk`) such as logic placed in the wrong layer, duplicated control paths, breaking migrations, broken public exports, leaky abstractions, or resource teardown bugs.
 3. Report code changes that leave documented invariants, schemas, or module contracts stale (`intent_drift`).";
 
-const LOGIC_INSTRUCTIONS: &str = "\
-### Line-by-Line Logic & Edge-Case Audit
-Review changed production code line by line for concrete correctness defects (`kind: \"defect\"`):
-1. Check changed functions and relevant callers for null, empty, zero, and boundary handling on realistic inputs, including falsy-zero guards (truthiness checks where `0` or `0.0` is a valid value).
-2. Verify loop bounds, arithmetic, operators, variable references, branch conditions, parsing or validation coercions, asymmetric case normalization or duplicate handling on allowlist, blacklist, or token lookups, and reachability.
-3. Verify error propagation, partial failure recovery, and resource cleanup paths, using concise read-only runtime checks via `shell` when helpful to confirm behavior.
-4. Focus strictly on concrete correctness defects in `findings`.";
+const LOGIC_INSTRUCTIONS: &str = "Correctness. Which changed operation can produce the wrong result? Trace a realistic input to its observed output or failure. Check the other paths through the change for independent failures. A library call depends on what the library actually does.";
 
-const CONTRACTS_INSTRUCTIONS: &str = "\
-### Cross-File Contracts, State & Concurrency
-Review changed code for concrete cross-file contract, state-transition, and concurrency defects (`kind: \"defect\"`):
-1. For affected contracts, inspect callers, callees, sibling modules and tests to verify signatures, types, serialization formats, and shared invariants across modules.
-2. Verify state-machine transitions, call-ordering assumptions, idempotency, caching, and retry behavior.
-3. Verify shared mutable state, lock ordering, transaction atomicity, and concurrent execution safety.";
+const CONTRACTS_INSTRUCTIONS: &str = "Regressions. What worked before that stops working for an existing user, caller or stored record? Follow the same scenario through both versions. Look across operations and time, including interactions between old and new behavior. Check that replacements still do the work their callers rely on.";
 
 const SECURITY_INSTRUCTIONS: &str = "\
 ### Systems & Security Audit
@@ -139,16 +123,29 @@ pub fn has_security_sensitive_paths(diff: &DiffArtifact) -> bool {
     })
 }
 
-/// Returns the 7 default review analyzer specifications.
+/// The built-in lenses enabled unless the caller selects a different set.
+pub const DEFAULT_LENSES: [&str; 3] = [PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_CONTRACTS];
+
+/// Returns the default review analyzers.
+///
+/// # Errors
+/// Returns [`KeyError`] if a static artifact key fails validation.
+pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
+    let mut specs = available_analyzer_specs()?;
+    specs.retain(|spec| DEFAULT_LENSES.contains(&spec.plugin_id));
+    Ok(specs)
+}
+
+/// Returns all built-in review analyzers, including opt-in specialists.
 ///
 /// # Errors
 /// Returns [`KeyError`] if any static artifact key fails validation.
-pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
+pub fn available_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
     let (diff, files) = (DiffArtifact::key()?, ChangedFilesArtifact::key()?);
     Ok(vec![
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_INTENT,
-            name: "Intent, Necessity & Scope",
+            name: "Intent and design",
             scope: ContextScope::Full,
             instructions: INTENT_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
@@ -164,7 +161,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_LOGIC,
-            name: "Line-by-Line Logic & Edge Cases",
+            name: "Correctness",
             scope: ContextScope::LeanOnly,
             instructions: LOGIC_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
@@ -172,7 +169,7 @@ pub fn default_analyzer_specs() -> Result<Vec<AnalyzerSpec>, KeyError> {
         },
         AnalyzerSpec {
             plugin_id: PLUGIN_ID_CONTRACTS,
-            name: "Cross-File Contracts, State & Concurrency",
+            name: "Regressions",
             scope: ContextScope::LeanOnly,
             instructions: CONTRACTS_INSTRUCTIONS,
             requires: vec![diff.clone(), files.clone()],
@@ -284,7 +281,7 @@ mod tests {
     fn filter_analyzer_specs_supports_short_names_full_ids_and_exclusions()
     -> Result<(), Box<dyn std::error::Error>> {
         let included = filter_analyzer_specs(
-            default_analyzer_specs()?,
+            available_analyzer_specs()?,
             Some(&to_strings(&["logic", "contracts", "security"])),
             &[],
         )?;
@@ -295,7 +292,7 @@ mod tests {
         );
 
         let full_and_mixed_case = filter_analyzer_specs(
-            default_analyzer_specs()?,
+            available_analyzer_specs()?,
             Some(&to_strings(&["SECURITY", "Triage.Review.Logic"])),
             &[],
         )?;
@@ -306,7 +303,7 @@ mod tests {
         assert_eq!(mixed_ids, vec![PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY]);
 
         let excluded = filter_analyzer_specs(
-            default_analyzer_specs()?,
+            available_analyzer_specs()?,
             None,
             &to_strings(&["simplicity", "busywork"]),
         )?;
@@ -328,7 +325,7 @@ mod tests {
     fn filter_analyzer_specs_rejects_unknown_lens_and_empty_selection()
     -> Result<(), Box<dyn std::error::Error>> {
         let unknown = filter_analyzer_specs(
-            default_analyzer_specs()?,
+            available_analyzer_specs()?,
             Some(&to_strings(&["logic", "nonexistent"])),
             &[],
         );
@@ -338,20 +335,20 @@ mod tests {
         ));
 
         let unknown_exclude =
-            filter_analyzer_specs(default_analyzer_specs()?, None, &to_strings(&["bogus"]));
+            filter_analyzer_specs(available_analyzer_specs()?, None, &to_strings(&["bogus"]));
         assert!(matches!(
             unknown_exclude,
             Err(msg) if msg.contains("bogus") && msg.contains("logic")
         ));
 
-        let empty_include = filter_analyzer_specs(default_analyzer_specs()?, Some(&[]), &[]);
+        let empty_include = filter_analyzer_specs(available_analyzer_specs()?, Some(&[]), &[]);
         assert_eq!(
             empty_include,
             Err("at least one review lens must remain enabled".to_owned())
         );
 
         let cancelled_out = filter_analyzer_specs(
-            default_analyzer_specs()?,
+            available_analyzer_specs()?,
             Some(&to_strings(&["logic"])),
             &to_strings(&["triage.review.logic"]),
         );

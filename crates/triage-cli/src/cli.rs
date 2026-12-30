@@ -6,7 +6,8 @@ use clap::builder::{BoolValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand};
 use plugin_review_pack::{
-    AnalyzerSpec, ReasoningStrategy, default_analyzer_specs, filter_analyzer_specs,
+    AnalyzerSpec, DEFAULT_LENSES, ReasoningStrategy, available_analyzer_specs,
+    filter_analyzer_specs,
 };
 use triage_git::domain::{PrBlockingPolicy, PrDeliveryMode};
 use triage_llm::client::ReasoningEffort;
@@ -128,10 +129,10 @@ pub struct ReviewConfig {
     /// Disable Stage 3 Skeptic Verifier post-hook.
     #[arg(long = "no-verifier", action = ArgAction::SetFalse)]
     pub enable_verifier: bool,
-    /// Comma-separated review lenses to enable (e.g. `logic,contracts,security`).
+    /// Replace the default `intent,logic,contracts` lenses with this comma-separated list.
     #[arg(long = "lenses", value_name = "LIST", value_delimiter = ',')]
     pub lenses: Option<Vec<String>>,
-    /// Comma-separated review lenses to disable (e.g. `simplicity,busywork`).
+    /// Remove lenses from the selected set (e.g. `intent`).
     #[arg(long = "disable-lenses", value_name = "LIST", value_delimiter = ',')]
     pub disable_lenses: Option<Vec<String>>,
     /// Optional Stage 2 gather-pack toggles (`dep-delta`, `code-graph`).
@@ -398,8 +399,10 @@ pub(crate) fn resolve_analyzer_specs(
     let include = resolve_lens_list(config.lenses.as_deref(), env_lenses);
     let exclude =
         resolve_lens_list(config.disable_lenses.as_deref(), env_disable_lenses).unwrap_or_default();
-    let specs = default_analyzer_specs()?;
-    filter_analyzer_specs(specs, include.as_deref(), &exclude).map_err(CliError::Config)
+    let include =
+        include.unwrap_or_else(|| DEFAULT_LENSES.into_iter().map(str::to_owned).collect());
+    filter_analyzer_specs(available_analyzer_specs()?, Some(&include), &exclude)
+        .map_err(CliError::Config)
 }
 
 pub(crate) fn parse_turn_override(
@@ -564,7 +567,7 @@ mod tests {
             return Err("expected Review command".into());
         };
         let excluded = resolve_analyzer_specs(&disable_cfg, None, Some("intent"))?;
-        assert_eq!(excluded.len(), 5);
+        assert_eq!(excluded.len(), 3);
         assert!(excluded.iter().all(|spec| {
             spec.plugin_id != plugin_review_pack::PLUGIN_ID_SIMPLICITY
                 && spec.plugin_id != plugin_review_pack::PLUGIN_ID_BUSYWORK

@@ -436,12 +436,8 @@ impl Filings {
     }
 }
 
-const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "Review the numbered patch in the map. If absent, combine the map's git diff, relevant numbered source and caller search in the same shell command.
-Use your assigned lens. For a self-contained change, your first shell command should submit confirmed findings or run triage done if none apply. Investigate further whenever you can name missing evidence that could change that decision. Do not rediscover the checkout or repeat supplied checks.
-KIND is defect, intent_drift, product_risk or churn_bloat. SEVERITY is info, low, medium, high or critical. LINE is a number or START-END in the checked-out file. Include the faulty operation itself in the range, even when it is outside the diff. Omit --path and --line for no location.
-File each issue once. Give concrete evidence. Skip patch generation.
-triage finding --path src/unit.rs --line 12 --kind defect --severity high --title 'Wait uses seconds' --impact 'The job waits 1000 times too long' --evidence 'wait_ms is passed to from_secs' --done
-Add any other evidence to the same command with --evidence KIND 'TEXT', --evidence-json KIND 'JSON' or --evidence-file KIND PATH. If new evidence arrives later use triage finding --append F1 --evidence 'OBSERVATION' with the saved ID.";
+const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "Use triage finding to record each supported issue. Describe the consequence in --impact and supply concrete evidence. When pointing to code use head line numbers.
+KIND is defect, intent_drift, product_risk or churn_bloat. SEVERITY is info, low, medium, high or critical. Use triage note for open questions or evidence gaps.";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
     "Inspect the pull request diff and file confirmed findings with triage.";

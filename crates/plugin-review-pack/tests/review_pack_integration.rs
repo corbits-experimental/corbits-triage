@@ -16,7 +16,7 @@ use plugin_github::GitHubPluginPack;
 mod shell_fixture;
 use plugin_review_pack::{
     AnalyzerSpec, PLUGIN_ID_INTENT, PLUGIN_ID_LOGIC, PLUGIN_ID_SECURITY, ReviewPluginPack,
-    default_analyzer_specs,
+    available_analyzer_specs,
 };
 use serde::{Deserialize, Serialize};
 use shell_fixture::{FixtureShell, reply};
@@ -166,7 +166,7 @@ fn build_verifier_fixture_repo(label: &str) -> Result<VerifierFixture, Box<dyn s
 }
 
 fn find_spec(plugin_id: &str) -> Result<AnalyzerSpec, Box<dyn std::error::Error>> {
-    default_analyzer_specs()?
+    available_analyzer_specs()?
         .into_iter()
         .find(|s| s.plugin_id == plugin_id)
         .ok_or_else(|| format!("missing spec {plugin_id}").into())
@@ -460,7 +460,7 @@ fn followup_review_round_appends_user_prompt_focus_without_mutating_system_prefi
         .filter(|req| {
             req.messages
                 .get(1)
-                .is_some_and(|m| m.content.contains("Line-by-Line Logic"))
+                .is_some_and(|m| m.content.contains("Correctness."))
         })
         .collect();
     assert_eq!(analyzer_reqs.len(), 2);

@@ -124,7 +124,9 @@ Use CLI flags to control review rounds, PR context, comment delivery, and report
 - `--review-round <N>`: Current pull request review round (default `1`, minimum `1`).
 - `--max-review-rounds <N>` hands the review to a person after the specified round. The default permits any number of rounds.
 - `--max-turns <N>` and `--verifier-max-turns <N>` set optional turn limits. Use `--steer-turn` and `--wrap-up-turn` to schedule reminders.
-- `--lenses <LIST>` and `--disable-lenses <LIST>`: Enable or skip comma-separated review lenses (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`, or full `triage.review.<lens>` IDs); overrides `TRIAGE_LENSES` and `TRIAGE_DISABLE_LENSES`.
+- Reviews run `logic` for correctness, `contracts` for regressions and `intent` for product and design drift. Only `intent` receives linked documents by default.
+- `--lenses <LIST>` replaces that selection. For example, `--lenses intent,logic,contracts,architecture` adds a dedicated architecture review. To run the previous seven, use `--lenses intent,architecture,logic,contracts,security,simplicity,busywork`.
+- `--disable-lenses <LIST>` removes lenses from the selected set. Both flags accept short names or full plugin IDs and override their corresponding environment variables.
 - `--json`: Emit a structured JSON report instead of Markdown.
 - `--delivery <MODE>`: Select comment delivery mode (`both`, `inline`, `summary`, or `none`; default `both`).
 - `--docs-dir <DIR>` includes local Markdown and text documents as evidence. Links must resolve inside that directory.
@@ -147,7 +149,7 @@ Run `cargo run -p triage-cli -- review --help` to inspect all flags, including `
 | `TRIAGE_WRAP_UP_TURN` | None | Derived from an explicit limit | Reminder to finish the review. |
 | `TRIAGE_VERIFIER_MAX_TURNS` | None | Inherits the analyzer setting | Optional verifier turn limit. |
 | `TRIAGE_REASONING_EFFORT` | None | `adaptive` | Reasoning effort mode (`adaptive`, `low`, `medium`, `high`, `xhigh`, or `default`). Overridden by `--reasoning-effort`. |
-| `TRIAGE_LENSES` | None | All 7 lenses | Comma-separated review lenses to enable (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--lenses`. |
+| `TRIAGE_LENSES` | None | `intent,logic,contracts` | Comma-separated review lenses to enable (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--lenses`. |
 | `TRIAGE_DISABLE_LENSES` | None | None | Comma-separated review lenses to skip (`intent`, `architecture`, `logic`, `contracts`, `security`, `simplicity`, `busywork`). Overridden by `--disable-lenses`. |
 
 ## Verification
