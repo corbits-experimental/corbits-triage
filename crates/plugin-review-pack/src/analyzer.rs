@@ -568,6 +568,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             &user_prompt,
             &AgentLoopConfig {
                 gathered_from: Some(self.system_base.trim_end_matches('\n').len()),
+                map_details: self.config.render_map_details(artifacts)?,
                 ..self.config.clone()
             },
             Filings {

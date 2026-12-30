@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use crate::{CalleeDef, CallerEdge, CodeGraphArtifact, FileSymbolSummary};
 
 const CALLEES_HEADING: &str = "\n### Referenced Callee & Type Definitions\n\n| Symbol | Defined In | Line | Signature |\n| --- | --- | --- | --- |\n";
-const CALLERS_HEADING: &str = "\n### 1-Hop Callers\n\n| Symbol | Defined In | Caller | Line | Snippet |\n| --- | --- | --- | --- | --- |\n";
+const CALLERS_HEADING: &str = "\n### Possible references by name\n\n| Symbol | Defined In | File | Line | Snippet |\n| --- | --- | --- | --- | --- |\n";
+const REFERENCE_GUIDE: &str = "\n### Possible references by name\nA match alone does not establish a call. Snippets cover changed files and files beside the definition. For all locations use `triage context map | grep -F -- \"| SYMBOL |\"`.\n";
 const SYMBOLS_HEADING: &str = "\n### Changed Symbols\n";
 const TRUNCATION_NOTICE: &str = "\n... (code graph truncated to budget)\n";
 
@@ -39,23 +40,75 @@ impl CodeGraphArtifact {
             };
         }
         let mut out = String::from("## Code Graph\n\n");
-        self.write_markdown_body(&mut out, max_bytes);
+        self.write_markdown_body(&mut out, max_bytes, &self.callers);
         match max_bytes {
             Some(lim) => truncate_markdown_to_budget(out, lim),
             None => out,
         }
     }
 
-    pub(crate) fn render_markdown_body(&self, max_bytes: Option<usize>) -> String {
+    /// All gathered name matches for the agent shell, including non-local references.
+    #[must_use]
+    pub fn reference_rows(&self) -> String {
+        render_section_to_string(CALLERS_HEADING, &self.callers, None, write_caller_row)
+    }
+
+    pub(crate) fn render_markdown_body(
+        &self,
+        max_bytes: Option<usize>,
+        paths: &[String],
+    ) -> String {
         let mut out = String::new();
-        self.write_markdown_body(&mut out, max_bytes);
+        self.write_markdown_body(&mut out, max_bytes, &[]);
+        if !self.callers.is_empty() {
+            // Keep the lookup visible when a caller opts into a short prompt.
+            if let Some(limit) = max_bytes
+                && limit.saturating_sub(out.len())
+                    < REFERENCE_GUIDE
+                        .len()
+                        .saturating_add(TRUNCATION_NOTICE.len())
+            {
+                out.insert_str(0, "Name matches: `triage context map`\n");
+                return truncate_markdown_to_budget(out, limit);
+            }
+            out.push_str(REFERENCE_GUIDE);
+            let changed = paths.iter().collect::<std::collections::BTreeSet<_>>();
+            // Gather emits all matches for each ranked symbol together.
+            for rows in self.callers.chunk_by(|a, b| a.symbol == b.symbol) {
+                let Some(first) = rows.first() else { continue };
+                let _ = writeln!(
+                    out,
+                    "- {} ({} matches)",
+                    sanitize_md(&first.symbol),
+                    rows.len()
+                );
+                for row in rows {
+                    if changed.contains(&row.caller_path)
+                        || crate::parent_dir(&row.caller_path) == crate::parent_dir(&row.defined_in)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "  - {}:{} `{}`",
+                            sanitize_md(&row.caller_path),
+                            row.caller_line,
+                            sanitize_md(&row.snippet)
+                        );
+                    }
+                }
+            }
+        }
         match max_bytes {
             Some(lim) => truncate_markdown_to_budget(out, lim),
             None => out,
         }
     }
 
-    fn write_markdown_body(&self, out: &mut String, max_bytes: Option<usize>) {
+    fn write_markdown_body(
+        &self,
+        out: &mut String,
+        max_bytes: Option<usize>,
+        callers: &[CallerEdge],
+    ) {
         let _ = writeln!(
             out,
             "Languages loaded: {}",
@@ -66,7 +119,7 @@ impl CodeGraphArtifact {
             }
         );
         let callers_full =
-            render_section_to_string(CALLERS_HEADING, &self.callers, max_bytes, write_caller_row);
+            render_section_to_string(CALLERS_HEADING, callers, max_bytes, write_caller_row);
         let callee_defs_full =
             render_section_to_string(CALLEES_HEADING, &self.callees, max_bytes, write_callee_row);
         let has_symbols = !self.files.is_empty();
@@ -123,7 +176,7 @@ impl CodeGraphArtifact {
                     limit,
                     &SectionSpec {
                         heading: CALLERS_HEADING,
-                        items: &self.callers,
+                        items: callers,
                         write_item: write_caller_row,
                         omitted: Some(("", "caller", "callers")),
                     },

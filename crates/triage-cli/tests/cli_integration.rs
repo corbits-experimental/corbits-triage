@@ -172,6 +172,10 @@ fn create_test_review_repo() -> Result<(TempWorkspace, TempWorkspace), Box<dyn s
         "web/package.json",
         "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"react\": \"^18.2.0\"\n  }\n}\n",
     )?;
+    repo.write_file(
+        "lib/remote.rs",
+        "fn remote() { config::timeout_secs(\"20\"); }\n",
+    )?;
     repo.git(&["add", "-A"])?;
     repo.git(&["commit", "-m", "base commit"])?;
 
@@ -1309,16 +1313,20 @@ fn native_shell_reads_history_and_blocks_workspace_writes_and_network() -> TestR
 #[test]
 #[ignore = "requires native sandbox permissions"]
 fn native_shell_files_verifies_and_briefs() -> TestResult {
-    let (repo, _docs) = create_test_review_repo()?;
+    let (repo, docs) = create_test_review_repo()?;
     let config = ReviewConfig {
         repo_root: repo.path().to_owned(),
         lenses: Some(vec!["logic".into()]),
+        docs_dir: Some(docs.path().to_owned()),
         ephemeral: true,
         ..ReviewConfig::default()
     };
     let mut client = ScriptedTestClient::new();
     client.logic_content = format!(
-        "git diff HEAD~1 HEAD -- src/config.rs | grep -q 'return 0' && {}",
+        "git diff HEAD~1 HEAD -- src/config.rs | grep -q 'return 0' && \
+         map=$(triage context map) && \
+         echo \"$map\" | grep -Fq '| timeout_secs | src/config.rs | lib/remote.rs |' && \
+         ! echo \"$map\" | grep -q 'Timeout Policy' && {}",
         client.logic_content
     );
     let output = run_review_with_clients(
