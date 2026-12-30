@@ -430,7 +430,7 @@ impl Seat {
             trace.complete = cli.handler.finish(!elevated);
             drop(trace);
             if elevated && let Some((_, feedback)) = results.last_mut() {
-                feedback.push_str("\nThis batch had errors. The stage is still open. Resolve the errors and run triage done again.");
+                feedback.push_str("\nThis batch had errors. The stage is still open. Check the failed commands. Continue any unfinished work before requesting completion.");
             }
         }
         let text = serde_json::to_string(&results)

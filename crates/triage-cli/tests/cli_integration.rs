@@ -1076,9 +1076,10 @@ fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult
             usage: ANALYZER_USAGE,
         },
         reply(
-            "triage finding --kind defect --severity high --confidence 95 --rule timeout --title Zero --impact Empty --evidence text 'return 0' && triage done",
+            "triage finding --kind defect --severity high --confidence 95 --rule timeout --title Zero --impact Empty --evidence text 'return 0' && triage done --done",
             ANALYZER_USAGE,
         ),
+        reply("triage done", ANALYZER_USAGE),
         reply(
             "triage verdict 1 keep observed && triage done",
             VERIFIER_USAGE,
@@ -1094,10 +1095,10 @@ fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult
         Arc::new(FixtureShell(repo.path().to_owned())),
         TEST_MODEL_NAME,
     )?;
-    assert_eq!(output.metrics.calls, 5);
-    assert_eq!(output.metrics.prompt_tokens, 5100);
-    assert_eq!(output.metrics.cached_tokens, 3780);
-    assert_eq!(output.metrics.completion_tokens, 500);
+    assert_eq!(output.metrics.calls, 6);
+    assert_eq!(output.metrics.prompt_tokens, 6300);
+    assert_eq!(output.metrics.cached_tokens, 4740);
+    assert_eq!(output.metrics.completion_tokens, 620);
     let requests = client.recorded_requests();
     assert!(requests.get(1).is_some_and(|r| {
         r.messages
@@ -1108,6 +1109,11 @@ fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult
         r.messages
             .iter()
             .any(|m| m.content.contains("Text cannot submit work"))
+    }));
+    assert!(requests.get(3).is_some_and(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("Run triage done with no flags"))
     }));
     let brief = output.report.brief.ok_or("missing brief")?;
     assert_eq!(brief.outcome, PrOutcome::AuthorFix);
