@@ -966,16 +966,14 @@ fn interrupted_agent_keeps_accepted_work_without_claiming_completion() -> TestRe
         checkpoint_dir: config.checkpoint_dir.clone(),
         json: true,
     })?;
-    assert_eq!(replayed.executed_commands, 0);
-    assert_eq!(replayed.metrics.calls, 0);
+    assert_eq!(replayed.host_commands, 0);
+    assert_eq!(replayed.executed_commands, output.executed_commands);
+    assert_eq!(replayed.metrics, output.metrics);
+    assert_eq!(replayed.duration, output.duration);
     assert_eq!(replayed.report, output.report);
     check_partial_report(saved.path(), output.report.run_id.as_str())?;
-    let restored = replayed
-        .report
-        .brief
-        .as_ref()
-        .and_then(|b| b.findings.first())
-        .ok_or("lost finding")?;
+    let brief = replayed.report.brief.as_ref().ok_or("missing brief")?;
+    let restored = brief.findings.first().ok_or("lost finding")?;
     assert_eq!(restored.finding.confidence_bps, None);
     assert_eq!(
         restored.finding.rule_id.as_str(),
@@ -1096,6 +1094,10 @@ fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult
         Arc::new(FixtureShell(repo.path().to_owned())),
         TEST_MODEL_NAME,
     )?;
+    assert_eq!(output.metrics.calls, 5);
+    assert_eq!(output.metrics.prompt_tokens, 5100);
+    assert_eq!(output.metrics.cached_tokens, 3780);
+    assert_eq!(output.metrics.completion_tokens, 500);
     let requests = client.recorded_requests();
     assert!(requests.get(1).is_some_and(|r| {
         r.messages
@@ -1322,7 +1324,8 @@ fn native_shell_files_verifies_and_briefs() -> TestResult {
         TEST_MODEL_NAME,
     )?;
     assert_eq!(
-        output.executed_commands, 4,
+        output.executed_commands + output.host_commands,
+        4,
         "one preflight plus three actual model calls"
     );
     assert!(matches!(
@@ -1420,6 +1423,11 @@ fn native_shell_continues_after_overflow_without_refiling() -> TestResult {
             &format!("triage context map | grep -q 'src/config.rs' && {save}"),
             ANALYZER_USAGE,
         )),
+        Ok(ChatResponse {
+            content: "I need one more check.".into(),
+            tool_calls: vec![],
+            usage: ANALYZER_USAGE,
+        }),
         Ok(reply("printf '%4096s\\n' previous-output", ANALYZER_USAGE)),
         overflow(),
         Ok(reply(
@@ -1445,11 +1453,15 @@ fn native_shell_continues_after_overflow_without_refiling() -> TestResult {
             .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?,
         TEST_MODEL_NAME,
     )?;
-    assert_eq!(output.executed_commands, 7);
+    assert_eq!(output.executed_commands, 6);
+    assert_eq!(output.host_commands, 1);
+    assert_eq!(output.metrics.retries, 3);
+    assert_eq!(output.metrics.calls, 7);
     let requests = client.recorded_requests();
     let [
         original,
         retry,
+        _,
         _,
         full,
         continued,

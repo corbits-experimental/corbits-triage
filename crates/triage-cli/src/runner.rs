@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage::{Session, failed};
 
 use plugin_code_graph::CodeGraphPluginPack;
@@ -31,9 +31,7 @@ use triage_llm::client::{
 use triage_llm::error::LlmError;
 use triage_proto::domain::{GateMode, Policy};
 use triage_proto::hooks::StageError;
-use triage_proto::isolation::{
-    IsolatedCommand, IsolatedOutput, Isolation, IsolationError, IsolationPolicy,
-};
+use triage_proto::isolation::{IsolatedCommand, Isolation};
 use triage_proto::keys::{ContentHash, KeyError, PolicyHash, RevisionKey, RunId};
 use triage_proto::registry::{PluginRegistry, ReviewRunReport};
 use triage_proto::stages::{
@@ -52,41 +50,21 @@ pub use crate::cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
 };
 
-/// Aggregated LLM call and token usage counters collected across one review run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InferenceMetrics {
-    /// Completed LLM inference requests.
-    pub calls: u64,
-    /// Total prompt/input tokens processed (including cached tokens).
-    pub prompt_tokens: u64,
-    /// Prompt tokens served from the provider KV cache.
-    pub cached_tokens: u64,
-    /// Completion/output tokens generated.
-    pub completion_tokens: u64,
-}
-
-impl InferenceMetrics {
-    /// Returns the KV-cache hit percentage in tenths (`800` = `80.0%`).
-    #[must_use]
-    pub fn cache_hit_tenths_pct(self) -> u64 {
-        u128::from(self.cached_tokens)
-            .saturating_mul(1_000)
-            .checked_div(u128::from(self.prompt_tokens))
-            .map_or(0, |scaled| u64::try_from(scaled).unwrap_or(1_000))
-    }
-}
+pub use triage_llm::agent::InferenceMetrics;
 
 /// Full result returned by [`run_review`].
 #[derive(Debug)]
 pub struct CliReviewOutput {
     /// Complete Stage 2-5 report produced by [`PluginRegistry`].
     pub report: ReviewRunReport<CodePrDomain>,
-    /// Total wall-clock elapsed duration for the review run.
+    /// Elapsed time between the first and last review events, including pauses.
     pub duration: Duration,
     /// Aggregated LLM call and KV-cache metrics.
     pub metrics: InferenceMetrics,
     /// Total isolated shell commands executed across all analyzers and the skeptic verifier.
     pub executed_commands: u64,
+    /// Sandbox preflight checks performed by this invocation.
+    pub host_commands: u64,
     /// Formatted Markdown or JSON report ready for stdout.
     pub rendered: String,
 }
@@ -151,6 +129,8 @@ impl CountingLlmClient {
     pub fn snapshot(&self) -> InferenceMetrics {
         InferenceMetrics {
             calls: self.calls.load(Ordering::Relaxed),
+            retries: 0,
+            incomplete: false,
             prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
             cached_tokens: self.cached_tokens.load(Ordering::Relaxed),
             completion_tokens: self.completion_tokens.load(Ordering::Relaxed),
@@ -169,24 +149,6 @@ impl LlmClient for CountingLlmClient {
         self.completion_tokens
             .fetch_add(response.usage.output_tokens, Ordering::Relaxed);
         Ok(response)
-    }
-}
-
-#[derive(Debug)]
-struct CountingIsolation {
-    inner: Arc<dyn Isolation>,
-    executed_commands: AtomicU64,
-}
-
-impl Isolation for CountingIsolation {
-    fn policy(&self) -> IsolationPolicy {
-        self.inner.policy()
-    }
-
-    fn exec(&self, request: &IsolatedCommand) -> Result<IsolatedOutput, IsolationError> {
-        let output = self.inner.exec(request)?;
-        self.executed_commands.fetch_add(1, Ordering::Relaxed);
-        Ok(output)
     }
 }
 
@@ -217,8 +179,8 @@ struct TurnBudgetEnv<'a> {
 }
 
 struct RuntimeWiring {
-    llm: Arc<CountingLlmClient>,
-    isolation: Arc<CountingIsolation>,
+    llm: Arc<dyn LlmClient>,
+    isolation: Arc<dyn Isolation>,
     model: String,
     turn_budget: TurnBudget,
     reasoning: ReasoningStrategy,
@@ -234,11 +196,8 @@ impl RuntimeWiring {
         reasoning: ReasoningStrategy,
     ) -> Self {
         Self {
-            llm: Arc::new(CountingLlmClient::new(client)),
-            isolation: Arc::new(CountingIsolation {
-                inner: isolation,
-                executed_commands: AtomicU64::new(0),
-            }),
+            llm: client,
+            isolation,
             model,
             turn_budget: TurnBudget::default(),
             reasoning,
@@ -255,10 +214,6 @@ impl RuntimeWiring {
     fn with_analyzer_specs(mut self, specs: Vec<AnalyzerSpec>) -> Self {
         self.analyzer_specs = Some(specs);
         self
-    }
-
-    fn executed_commands(&self) -> u64 {
-        self.isolation.executed_commands.load(Ordering::Relaxed)
     }
 }
 
@@ -319,18 +274,16 @@ pub(crate) fn exit_code_for_review(allow_partial: bool, output: &CliReviewOutput
 /// Returns [`CliError`] if repository paths, git refs, docs files, environment
 /// variables, OS isolation setup, or pipeline execution fail.
 pub fn run_review(config: &ReviewConfig) -> Result<CliReviewOutput, CliError> {
-    let started = Instant::now();
     let repo_root = prepare_review(config)?;
     let session = Session::fresh(config, &repo_root)?;
-    drive(config, &session, &repo_root, started, build_runtime)
+    drive(config, &session, &repo_root, build_runtime)
 }
 
 fn resume(saved: &SavedReview) -> Result<(CliReviewOutput, bool), CliError> {
-    let started = Instant::now();
     let session = Session::existing(saved)?;
     let config = session.config(saved)?;
     let repo_root = prepare_review(&config)?;
-    let output = drive(&config, &session, &repo_root, started, build_runtime)?;
+    let output = drive(&config, &session, &repo_root, build_runtime)?;
     Ok((output, config.allow_partial))
 }
 
@@ -339,7 +292,6 @@ fn resume(saved: &SavedReview) -> Result<(CliReviewOutput, bool), CliError> {
 /// # Errors
 /// Returns an error if the review is missing, unfinished or unreadable.
 pub fn show(saved: &SavedReview) -> Result<CliReviewOutput, CliError> {
-    let started = Instant::now();
     let session = Session::existing(saved)?;
     let run = session.run()?;
     let report = session.host.block_on(run.report()).map_err(failed)?;
@@ -355,11 +307,7 @@ pub fn show(saved: &SavedReview) -> Result<CliReviewOutput, CliError> {
             OutputFormat::Markdown
         },
         report,
-        RunTelemetry {
-            duration: started.elapsed(),
-            metrics: InferenceMetrics::default(),
-            executed_commands: 0,
-        },
+        session.telemetry(),
     )
 }
 
@@ -367,7 +315,6 @@ fn drive(
     config: &ReviewConfig,
     session: &Session,
     repo_root: &Path,
-    started: Instant,
     make_runtime: impl FnOnce(&ReviewConfig, &Path) -> Result<RuntimeWiring, CliError>,
 ) -> Result<CliReviewOutput, CliError> {
     let trigger = build_trigger(config, repo_root.to_owned(), session)?;
@@ -385,18 +332,10 @@ fn drive(
             dispatch.direct_shadowed,
         )?;
         session.handoff(&report)?;
-        return finalize_review_output(
-            config.output_format,
-            report,
-            RunTelemetry {
-                duration: started.elapsed(),
-                metrics: InferenceMetrics::default(),
-                executed_commands: 0,
-            },
-        );
+        return finalize_review_output(config.output_format, report, session.telemetry());
     }
     let runtime = make_runtime(config, repo_root)?;
-    execute_review(config, &trigger, &policy, &runtime, started, session)
+    execute_review(config, &trigger, &policy, &runtime, session)
 }
 
 /// Executes a local PR review using caller-supplied [`LlmClient`] and [`Isolation`] adapters.
@@ -411,10 +350,9 @@ pub fn run_review_with_clients(
     isolation: Arc<dyn Isolation>,
     model: impl Into<String>,
 ) -> Result<CliReviewOutput, CliError> {
-    let started = Instant::now();
     let repo_root = prepare_review(config)?;
     let session = Session::fresh(config, &repo_root)?;
-    drive(config, &session, &repo_root, started, |config, _| {
+    drive(config, &session, &repo_root, |config, _| {
         let reasoning = config
             .reasoning_effort
             .unwrap_or(ReasoningStrategy::Adaptive);
@@ -492,6 +430,7 @@ fn finalize_review_output(
         duration: telemetry.duration,
         metrics: telemetry.metrics,
         executed_commands: telemetry.executed_commands,
+        host_commands: telemetry.host_commands,
         rendered,
     })
 }
@@ -501,7 +440,6 @@ fn execute_review(
     trigger: &PrTrigger,
     policy: &Policy<CodePrDomain>,
     runtime: &RuntimeWiring,
-    started: Instant,
     session: &Session,
 ) -> Result<CliReviewOutput, CliError> {
     // Verify both commits are available from inside the selected shell.
@@ -532,12 +470,16 @@ fn execute_review(
         policy,
         start,
     ));
+    let mut telemetry = session.telemetry();
+    // The Git preflight above belongs to this invocation, outside the agent runs.
+    telemetry.host_commands = 1;
     let dispatch = dispatch.map_err(|err| {
-        let metrics = runtime.llm.snapshot();
-        let executed_commands = runtime.executed_commands();
+        if telemetry.metrics.incomplete {
+            return CliError::Runtime(format!("review pipeline failed: {err}"));
+        }
         CliError::Runtime(format!(
-            "review pipeline failed (llm_calls={}, executed_commands={executed_commands}): {err}",
-            metrics.calls
+            "review pipeline failed (llm_calls={}, agent_commands={}): {err}",
+            telemetry.metrics.calls, telemetry.executed_commands
         ))
     })?;
     let report = dispatch
@@ -546,15 +488,7 @@ fn execute_review(
         .next()
         .ok_or_else(|| CliError::Runtime("Expected a review from the PR router.".into()))?;
 
-    finalize_review_output(
-        config.output_format,
-        report,
-        RunTelemetry {
-            duration: started.elapsed(),
-            metrics: runtime.llm.snapshot(),
-            executed_commands: runtime.executed_commands(),
-        },
-    )
+    finalize_review_output(config.output_format, report, telemetry)
 }
 
 impl SandboxBackend {
@@ -666,8 +600,8 @@ fn build_engine(
     let mut agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
     agent_config.host = Some(Arc::downgrade(host));
     let mut review_pack = ReviewPluginPack::new(
-        Arc::clone(&runtime.llm) as Arc<dyn LlmClient>,
-        Arc::clone(&runtime.isolation) as Arc<dyn Isolation>,
+        Arc::clone(&runtime.llm),
+        Arc::clone(&runtime.isolation),
         runtime.model.clone(),
     )
     .with_allow_network(config.sandbox == SandboxBackend::Off)
@@ -856,7 +790,6 @@ fn env_non_empty(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use triage_llm::shell::MockIsolation;
 
     use super::*;
 
@@ -1018,19 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn counting_isolation_forwards_inner_policy() {
-        let custom = IsolationPolicy {
-            writable_scratch: true,
-            network: triage_proto::isolation::NetworkPolicy::PublicNoPrivateIps,
-        };
-        let counting = CountingIsolation {
-            inner: Arc::new(MockIsolation::new(Vec::new()).with_policy(custom.clone())),
-            executed_commands: AtomicU64::new(0),
-        };
-        assert_eq!(counting.policy(), custom);
-    }
-
-    #[test]
     fn exit_code_for_review_fails_closed_on_partial_analyzers_unless_allowed()
     -> Result<(), Box<dyn std::error::Error>> {
         use triage_proto::keys::{PluginId, SubjectKey};
@@ -1073,6 +993,7 @@ mod tests {
             duration: Duration::from_millis(10),
             metrics: InferenceMetrics::default(),
             executed_commands: 0,
+            host_commands: 0,
             rendered: "# Partial".to_owned(),
         };
 

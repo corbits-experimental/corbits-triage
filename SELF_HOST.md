@@ -109,6 +109,8 @@ triage-cli show "$review_id" --json
 - `show` exits successfully when it reads a finished report, including a partial one. This works without the checkout, model credentials or agent CLI. No agents run. In JSON, `findings[].verification_reason` explains why the verifier kept an issue. A missing decision leaves the reason null. Dismissals appear under `ruled_out`.
 - Use `review --ephemeral` to keep the run in memory. Once the process exits, you cannot resume it or read it back.
 
+The CLI totals model usage across the saved review. `duration_ms` spans the first to last workflow event, including time paused. `llm_calls` counts successful model responses. `llm_retries` counts requests following a failed inference, so a successful retry contributes to both. `executed_commands` counts agent shell commands. The Git preflight is separate in `host_commands_this_invocation` and is zero for `show`. If `metrics.incomplete` is true, some measurements were unavailable and the totals are partial.
+
 Keep the state directory private. It contains source material, prompts, commands, findings and attachments. Each review has its own SQLite database under `<directory>/<review-id>/reviews.sqlite3`. Multiple reviews can run at once. Only one process can own a given review.
 
 By default the directory is `$XDG_STATE_HOME/triage/reviews` when that variable specifies an absolute path. Otherwise it is `~/.local/state/triage/reviews` on Linux or `~/Library/Application Support/triage/reviews` on macOS. To override it, pass the same `--checkpoint-dir <directory>` outside the checkout to each command. If storage fails, Triage reports the error.

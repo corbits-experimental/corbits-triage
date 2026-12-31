@@ -23,15 +23,26 @@ pub(super) struct Recovering {
     agent: Agent,
     hash: String,
     gathered_from: Option<usize>,
+    filing_turns: u64,
 }
 
 impl Recovering {
-    pub(super) fn new(agent: Agent, gathered_from: Option<usize>) -> Self {
-        let hash = format!("triage-context-1/{gathered_from:?}/{}", agent.hash());
+    pub(super) fn new(agent: Agent, config: &super::AgentLoopConfig, filing: bool) -> Self {
+        let gathered_from = config.gathered_from;
+        let filing_turns = if filing {
+            config.max_turns.map_or(u64::MAX, |n| n as u64)
+        } else {
+            0
+        };
+        let hash = format!(
+            "triage-context-2/{gathered_from:?}/{filing_turns}/{}",
+            agent.hash()
+        );
         Self {
             agent,
             hash,
             gathered_from,
+            filing_turns,
         }
     }
 }
@@ -55,15 +66,35 @@ impl Director for Recovering {
 
     fn decide(&self, state: &RunState, cause: &Cause) -> Result<Vec<Command>, DirectorError> {
         let mut run = Draft::new(state, cause);
-        if !matches!(run.on(), On::ModelReply(Err(ref error)) if error.code() == Some(OVERFLOW)) {
-            return self.agent.decide(state, cause);
-        }
         let Some((intent, _)) = cause.outcome() else {
             return self.agent.decide(state, cause);
         };
         let Call::Kernel(Issued::InferenceComplete(ask)) = &intent.call else {
             return self.agent.decide(state, cause);
         };
+        match run.on() {
+            // A text-only provider reply still incurred usage. Let Core record it
+            // and attach the correction to the next request only.
+            On::ModelReply(Ok(output))
+                if state.usage.inferences < self.filing_turns
+                    && output
+                        .served
+                        .as_ref()
+                        .is_some_and(|s| s.source_id == super::usage::PROVIDER)
+                    && output.stop_reason == corbits_core::ports::driven::StopReason::End
+                    && ask.turns.is_none() =>
+            {
+                let mut next = ask.clone();
+                next.turns = Some(vec![Turn::user(
+                    "Text cannot submit work. Use the shell to file missing items and run triage done. Check existing receipts first.",
+                    run.now().clone(),
+                )]);
+                run.infer(next);
+                return run.finish();
+            }
+            On::ModelReply(Err(error)) if error.code() == Some(OVERFLOW) => {}
+            _ => return self.agent.decide(state, cause),
+        }
         // Preserve the diff and the cached prefix if moving command output is enough.
         for role in [Role::User, Role::System] {
             let mut batch = 0usize;
