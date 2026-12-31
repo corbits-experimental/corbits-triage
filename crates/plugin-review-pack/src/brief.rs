@@ -17,7 +17,7 @@ use triage_proto::stages::{
 
 const BRIEF_SYSTEM_PROMPT: &str = "\
 You are the Triage Brief Synthesizer.
-Summarize the supplied review in plain English. Use the given outcome, findings and coverage. Do not investigate the repository again.
+Summarize the supplied review in plain English. Use the given outcome, findings and coverage. Preserve verifier qualifications. Separate observed behavior from unresolved intent. Do not investigate the repository again.
 If the review found nothing, state what the review covered. Never infer that every behavior is safe.
 Your first shell call should submit the brief directly. Use triage summary 'recommended action and evidence' --done. Include any triage question for unresolved questions before done.
 Run triage route only when the review requires a human decision. Do not claim that an action has already happened.";
@@ -257,12 +257,13 @@ fn build_brief_prompt(ctx: &BriefPromptContext<'_>) -> String {
     } else {
         out.push_str("\n## Verified Visible Findings\n");
     }
-    append_visible_findings_section(&mut out, ctx.findings);
+    append_visible_findings_section(&mut out, ctx);
     out
 }
 
-fn append_visible_findings_section(out: &mut String, findings: &[BriefFinding<CodePrDomain>]) {
-    let visible: Vec<&BriefFinding<CodePrDomain>> = findings
+fn append_visible_findings_section(out: &mut String, ctx: &BriefPromptContext<'_>) {
+    let visible: Vec<&BriefFinding<CodePrDomain>> = ctx
+        .findings
         .iter()
         .filter(|bf| matches!(bf.effective_mode, RuleMode::Comment | RuleMode::Block))
         .collect();
@@ -296,6 +297,12 @@ fn append_visible_findings_section(out: &mut String, findings: &[BriefFinding<Co
                 bf.finding.title,
                 bf.finding.summary
             );
+            if let VerificationStatus::Verified { kept_reasons, .. } = ctx.verification
+                && let Some(reason) = kept_reasons.get(&bf.finding.fingerprint)
+            {
+                let reason = reason.replace(['\r', '\n'], " ");
+                let _ = writeln!(out, "  Verification: {reason}");
+            }
         }
     }
 }
