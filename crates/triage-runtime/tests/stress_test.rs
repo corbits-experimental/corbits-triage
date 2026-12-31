@@ -2693,10 +2693,26 @@ fn test_16_hardening_short_circuit_dup_keys_ratchet_and_packs() -> TestResult {
     Ok(())
 }
 
+fn interrupt_verification(path: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
+    // Damage the stored evidence at the analysis boundary. Even a valid
+    // JSON payload with the wrong hash must never reach verification.
+    let db = rusqlite::Connection::open(path)?;
+    db.execute_batch(
+        "CREATE TABLE backup AS SELECT * FROM blobs WHERE 0;
+            CREATE TRIGGER interrupt AFTER INSERT ON events
+            WHEN json_extract(NEW.json, '$.kind') = 'input.signal' BEGIN
+              INSERT INTO backup SELECT * FROM blobs;
+              UPDATE blobs SET bytes = CAST(zeroblob(16) || x'7B7D' AS BLOB);
+            END;",
+    )?;
+    Ok(db)
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn verification_branch_reuses_recorded_evidence_and_analysis() -> TestResult {
+async fn resume_and_fork_reuse_analysis_after_evidence_repair() -> TestResult {
     use corbits_core::LocalRuntime;
-    use triage_proto::{registry::ReviewRunReport, stages::RouteCommand};
+    use triage_proto::registry::ReviewRunReport;
+    use triage_runtime::{Start, dispatch};
     type Output = Result<ReviewRunReport<PrDomain>, StageError>;
     let gathered = Arc::new(AtomicUsize::new(0));
     let analyzed = Arc::new(AtomicUsize::new(0));
@@ -2711,7 +2727,7 @@ async fn verification_branch_reuses_recorded_evidence_and_analysis() -> TestResu
     original
         .analyze_hooks
         .add_post(SkepticVerifierPostHook::new(FailingVerifier));
-    let policy = Policy::<PrDomain>::new(GateMode::Active).snapshot();
+    let policy = Policy::<PrDomain>::new(GateMode::Active);
     let mut trigger = sample_pr_trigger("branch", "sha1")?;
     if let PrTrigger::PullRequestSynchronized { files, .. } = &mut trigger {
         files.first_mut().ok_or("file")?.added_lines.push(DiffLine {
@@ -2719,29 +2735,46 @@ async fn verification_branch_reuses_recorded_evidence_and_analysis() -> TestResu
             content: "evidence".repeat(16384),
         });
     }
-    let route = registry.router.route(&trigger, &policy)?;
-    let Some(RouteCommand::RunReview(plan)) = route.commands.into_iter().next() else {
-        return Err("no review".into());
-    };
     let dir = std::env::temp_dir().join(format!("triage-branch-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let open = || corbits_core_sqlite::open(&dir.join("review.db"), "branch");
-    let id = {
-        let runtime = LocalRuntime::builder()
+    let revision = ContentHash::from_bytes(b"branch");
+    let host = || -> Result<LocalRuntime, Box<dyn std::error::Error>> {
+        Ok(LocalRuntime::builder()
             .name("branch")
             .stores(open()?)
-            .build()?;
-        let job = triage_runtime::review("review", &Arc::new(original));
-        let run = runtime
-            .start(&job, RunMeta::from_plan(plan, policy))
-            .await?;
-        let report = triage_runtime::finish::<PrDomain>(&run).await?;
+            .build()?)
+    };
+    let id = {
+        let runtime = host()?;
+        let db = interrupt_verification(&dir.join("review.db"))?;
+        let start = Start::Record {
+            revision: revision.clone(),
+            settings: "test".into(),
+        };
+        let error = dispatch(&runtime, &original, &trigger, &policy, start)
+            .await
+            .err()
+            .ok_or("accepted corrupt evidence")?;
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot read evidence for verify")
+                && error.to_string().contains("corrupt"),
+            "{error}"
+        );
+        runtime.shutdown().await;
+        db.execute_batch("DROP TRIGGER interrupt; REPLACE INTO blobs SELECT * FROM backup;")?;
+        let runtime = host()?;
+        let resume = Start::Resume { revision };
+        let resumed = dispatch(&runtime, &original, &trigger, &policy, resume).await?;
+        let report = at(&resumed.reviews, 0)?;
         assert!(matches!(
             report.analyze.verification,
             VerificationStatus::FallbackPreservedRaw { raw_count: 2, .. }
         ));
         runtime.shutdown().await;
-        run.id().to_string()
+        report.run_id.to_string()
     };
     let mut revised = registry;
     revised
@@ -2749,7 +2782,7 @@ async fn verification_branch_reuses_recorded_evidence_and_analysis() -> TestResu
         .add_post(SkepticVerifierPostHook::new(SelectiveSkepticVerifier {
             dismiss_rule: RuleId::parse("triage.static-lint/no-unwrap")?,
         }));
-    let job = triage_runtime::review("review", &Arc::new(revised));
+    let job = triage_runtime::review(&format!("review/{id}"), &Arc::new(revised));
     let runtime = LocalRuntime::builder()
         .name("branch")
         .stores(open()?)

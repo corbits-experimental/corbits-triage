@@ -3,14 +3,16 @@
 use std::sync::Arc;
 
 use corbits_core::{
-    Failure, Flow, LocalRuntime, Shape, Shaped, Tool, ToolName, Workflow, workflow::at_most,
+    Failure, Flow, Gate, GateAnswer, LocalRuntime, Shape, Shaped, Tool, ToolName, ToolUse,
+    Workflow, ports::driven::Bytes, workflow::at_most,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use triage_proto::{
     artifact::{ArtifactBundle, TypedBlobStore},
     domain::{AnalyzerOutput, OutcomeEvent, Policy, TriageDomain},
     hooks::{PreHookControl, StageError},
-    keys::{CacheKey, ContentHash},
+    keys::{CacheKey, ContentHash, PluginId},
     registry::{PluginRegistry, ReviewRunReport, validate_gather_contract},
     stages::{
         AnalyzeStageOutput, Brief, GatherCallOutput, GatherStageOutput, ImproveOutput,
@@ -37,7 +39,7 @@ fn failure(error: impl std::fmt::Display) -> Failure {
 // the Core executor, including when several analyzers run at once.
 fn plugin<I, O>(
     name: &'static str,
-    apply: impl Fn(I) -> Result<O, StageError> + Send + Sync + 'static,
+    apply: impl Fn(I, &Bytes) -> Result<O, ReviewError> + Send + Sync + 'static,
 ) -> Tool
 where
     I: Send + DeserializeOwned + 'static,
@@ -47,29 +49,32 @@ where
     Tool::new(
         ToolName::<Input<I>, Result<O, StageError>>::new(name),
         name,
-        move |input: Input<I>| {
+        move |input: Input<I>, given: ToolUse| {
             let apply = Arc::clone(&apply);
             async move {
-                tokio::task::spawn_blocking(move || apply(input.data))
-                    .await
-                    .map_err(failure)
+                tokio::task::spawn_blocking(move || {
+                    core_result(apply(input.data, &given.context.bytes))
+                })
+                .await
+                .map_err(failure)?
             }
         },
     )
 }
 
-// Keep typed values at the workflow boundary. Core stores large arguments
-// and results in its blob store and rehomes them when a review is forked.
+// Keep the bundle in the run's blob store. Core carries its descriptor
+// through the workflow and rehomes it on a fork.
 #[derive(Clone, Serialize, Deserialize)]
 struct Evidence {
     call: GatherCallOutput,
-    bundle: ArtifactBundle,
+    bundle: Value,
 }
 
 fn gather<D: TriageDomain>(
     registry: &PluginRegistry<D>,
     meta: &RunMeta<D>,
     idx: usize,
+    bytes: &Bytes,
 ) -> Result<Evidence, StageError> {
     let source = registry
         .gather_plugins
@@ -117,27 +122,53 @@ fn gather<D: TriageDomain>(
             produced,
             from_cache,
         },
-        bundle,
+        bundle: save(bytes, &bundle)?,
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "D::ReviewContext: Serialize",
-    deserialize = "D::ReviewContext: DeserializeOwned"
-))]
-struct ReviewInput<D: TriageDomain> {
-    meta: RunMeta<D>,
-    evidence: Vec<Evidence>,
+fn artifact_error(error: impl std::fmt::Display) -> StageError {
+    StageError::fatal("evidence", error.to_string())
 }
 
-impl<D: TriageDomain> ReviewInput<D> {
-    fn context(&self) -> Result<ReadOnlyContext<D>, StageError> {
+fn save(bytes: &Bytes, value: &impl Serialize) -> Result<Value, StageError> {
+    Ok(bytes.hand(
+        serde_json::to_vec(value).map_err(artifact_error)?,
+        "application/json",
+    ))
+}
+
+fn load<T: DeserializeOwned>(bytes: &Bytes, descriptor: &Value) -> Result<T, ReviewError> {
+    let blob = descriptor["blob"]
+        .as_str()
+        .ok_or_else(|| artifact_error("missing artifact reference"))?;
+    let data = tokio::runtime::Handle::current()
+        .block_on(bytes.open(blob, None))
+        .map_err(|e| match e.code() {
+            Some("port-error") => ReviewError::Core(Failure::new(READ_ERROR, e.message)),
+            _ => ReviewError::Rejected(artifact_error(e)),
+        })?;
+    Ok(serde_json::from_slice(&data).map_err(artifact_error)?)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReviewInput {
+    meta: Value,
+    bundles: Vec<(PluginId, Value)>,
+}
+
+impl ReviewInput {
+    fn context<D: TriageDomain>(&self, bytes: &Bytes) -> Result<ReadOnlyContext<D>, ReviewError>
+    where
+        D::ReviewContext: DeserializeOwned,
+    {
         let mut store = TypedBlobStore::new();
-        for e in &self.evidence {
-            store.import_bundle(&e.bundle, Some(&e.call.plugin_id))?;
+        for (producer, descriptor) in &self.bundles {
+            let bundle: ArtifactBundle = load(bytes, descriptor)?;
+            store
+                .import_bundle(&bundle, Some(producer))
+                .map_err(artifact_error)?;
         }
-        Ok(ReadOnlyContext::new(self.meta.clone(), store))
+        Ok(ReadOnlyContext::new(load(bytes, &self.meta)?, store))
     }
 }
 
@@ -161,6 +192,16 @@ where
     if report.waiting_on == Some(corbits_core::WaitingOn::Signal) {
         run.signal(VERIFY, ()).await.map_err(runtime_error)?;
         report = run.settled().await.map_err(runtime_error)?;
+    }
+    if let Some(reason) = report
+        .gates
+        .iter()
+        .find_map(|g| read_failure(g.request.as_ref()))
+    {
+        return Err(runtime_error(format!(
+            "{reason}. Restore evidence access. Resume review {} if it has a saved input fingerprint, otherwise start a new review.",
+            run.id()
+        )));
     }
     if let Some(waiting) = report.waiting_on {
         return Err(runtime_error(format!(
@@ -190,49 +231,60 @@ where
     let brief = Arc::clone(registry);
     let planner = Arc::clone(registry);
     let modules = Arc::clone(registry);
-    Workflow::new(name, "1", move |flow, meta| {
+    Workflow::new(name, "2", move |flow, meta| {
         let modules = Arc::clone(&modules);
-        async move {
-            match pipeline(flow, meta, modules).await {
-                Ok(report) => Ok(Ok(report)),
-                Err(ReviewError::Rejected(reason)) => Ok(Err(reason)),
-                Err(ReviewError::Core(error)) => Err(error),
-            }
-        }
+        async move { core_result(pipeline(flow, meta, modules).await) }
     })
-    .tool(plugin("gather", move |(meta, idx)| {
-        gather(&sources, &meta, idx)
+    .tool(plugin("snapshot", |meta: RunMeta<D>, bytes| {
+        save(bytes, &meta).map_err(Into::into)
     }))
-    .tool(plugin("prepare", move |input: ReviewInput<D>| {
-        pre.analyze_hooks.run_pre(&mut (), &input.context()?)
+    .tool(plugin(
+        "gather",
+        move |(meta, idx): (Value, usize), bytes| {
+            gather(&sources, &load(bytes, &meta)?, idx, bytes).map_err(Into::into)
+        },
+    ))
+    .tool(plugin("prepare", move |input: ReviewInput, bytes| {
+        pre.analyze_hooks
+            .run_pre(&mut (), &input.context(bytes)?)
+            .map_err(Into::into)
     }))
     .tool(plugin(
         "analyze",
-        move |(input, idx): (ReviewInput<D>, usize)| {
+        move |(input, idx): (ReviewInput, usize), bytes| {
             let analyzer = analyzers
                 .analyzers
                 .get(idx)
                 .ok_or_else(|| StageError::fatal("analyze", "unknown analyzer"))?;
-            let context = input.context()?;
-            analyzer.analyze(context.meta(), context.view(analyzer.context_scope()))
+            let context = input.context(bytes)?;
+            analyzer
+                .analyze(context.meta(), context.view(analyzer.context_scope()))
+                .map_err(Into::into)
         },
     ))
     .tool(plugin(
         "verify",
-        move |(input, raw): (ReviewInput<D>, AnalyzeStageOutput<D>)| {
-            verifier.analyze_hooks.run_post(&(), raw, &input.context()?)
+        move |(input, raw): (ReviewInput, AnalyzeStageOutput<D>), bytes| {
+            verifier
+                .analyze_hooks
+                .run_post(&(), raw, &input.context(bytes)?)
+                .map_err(Into::into)
         },
     ))
     .tool(plugin(
         "brief",
-        move |(input, findings): (ReviewInput<D>, AnalyzeStageOutput<D>)| {
-            brief.synthesize_brief(&findings, &input.context()?)
+        move |(input, findings): (ReviewInput, AnalyzeStageOutput<D>), bytes| {
+            brief
+                .synthesize_brief(&findings, &input.context(bytes)?)
+                .map_err(Into::into)
         },
     ))
     .tool(plugin(
         "plan",
-        move |(input, summary): (ReviewInput<D>, Option<Brief<D>>)| {
-            planner.plan_actions(summary.as_ref(), &input.context()?)
+        move |(input, summary): (ReviewInput, Option<Brief<D>>), bytes| {
+            planner
+                .plan_actions(summary.as_ref(), &input.context(bytes)?)
+                .map_err(Into::into)
         },
     ))
 }
@@ -252,6 +304,45 @@ impl From<Failure> for ReviewError {
     }
 }
 
+fn core_result<T>(result: Result<T, ReviewError>) -> Result<Result<T, StageError>, Failure> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(ReviewError::Rejected(reason)) => Ok(Err(reason)),
+        Err(ReviewError::Core(error)) => Err(error),
+    }
+}
+
+const READ_ERROR: &str = "evidence-read";
+
+fn read_failure(request: Option<&Value>) -> Option<&str> {
+    request?.get(READ_ERROR)?.as_str()
+}
+
+// Only load() can return READ_ERROR, before the plugin has run. Each blocked
+// reader waits for an explicit resume. Core replays completed siblings.
+async fn call<O: DeserializeOwned>(
+    flow: &Flow,
+    name: &'static str,
+    plugin: Option<PluginId>,
+    data: impl Serialize,
+) -> Result<Result<O, StageError>, Failure> {
+    let input = Input { data };
+    let step = plugin.map_or_else(|| name.to_owned(), |id| format!("{name}/{id}"));
+    loop {
+        match flow.call_tool(name, &input).named(&step).await {
+            Err(e) if e.code() == Some(READ_ERROR) => {
+                let reason = format!("Cannot read evidence for {step}: {}", e.message);
+                flow.ask(
+                    Gate::approval(READ_ERROR).request(serde_json::json!({(READ_ERROR):reason})),
+                )
+                .approved()
+                .await?;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn pipeline<D>(
     flow: Flow,
     meta: RunMeta<D>,
@@ -263,31 +354,41 @@ where
     D::BriefOutcome: Serialize + DeserializeOwned,
     D::OutboundAction: Serialize + DeserializeOwned,
 {
+    let snapshot: Value = flow
+        .call_tool::<_, Result<_, StageError>>("snapshot", &Input { data: &meta })
+        .await??;
     let sources = modules
         .gather_plugins
         .iter()
         .enumerate()
-        .map(|(i, source)| {
-            flow.call_tool("gather", &Input { data: (&meta, i) })
-                .named(format!("gather/{}", source.id()))
-        });
-    let evidence = at_most(sources.len(), sources)
+        .map(|(i, source)| call(&flow, "gather", Some(source.id()), (&snapshot, i)));
+    let evidence: Vec<_> = at_most(sources.len(), sources)
         .await
         .into_iter()
         .collect::<Result<Vec<Result<Evidence, StageError>>, _>>()?
         .into_iter()
         .collect::<Result<_, _>>()?;
-    let input = ReviewInput { meta, evidence };
-    let prepared: PreHookControl<AnalyzeStageOutput<D>> = flow
-        .call_tool::<_, Result<_, StageError>>("prepare", &Input { data: &input })
-        .await??;
+    let (calls, bundles): (Vec<_>, Vec<_>) = evidence
+        .into_iter()
+        .map(|e| {
+            let producer = e.call.plugin_id.clone();
+            (e.call, (producer, e.bundle))
+        })
+        .unzip();
+    let input = ReviewInput {
+        meta: snapshot,
+        bundles,
+    };
+    let prepared: PreHookControl<AnalyzeStageOutput<D>> =
+        call(&flow, "prepare", None, &input).await??;
     let skip_verify = matches!(prepared, PreHookControl::ShortCircuitSkipPost(_));
     let raw = match prepared {
         PreHookControl::Continue => {
-            let tasks = modules.analyzers.iter().enumerate().map(|(i, lens)| {
-                flow.call_tool("analyze", &Input { data: (&input, i) })
-                    .named(format!("analyze/{}", lens.id()))
-            });
+            let tasks = modules
+                .analyzers
+                .iter()
+                .enumerate()
+                .map(|(i, lens)| call(&flow, "analyze", Some(lens.id()), (&input, i)));
             let results: Vec<Result<Result<AnalyzerOutput<D>, StageError>, _>> =
                 at_most(tasks.len(), tasks).await;
             let outputs = results
@@ -303,44 +404,21 @@ where
     let analyze = if skip_verify {
         raw
     } else {
-        flow.call_tool::<_, Result<_, StageError>>(
-            "verify",
-            &Input {
-                data: (&input, raw),
-            },
-        )
-        .await??
+        call(&flow, "verify", None, (&input, raw)).await??
     };
-    let brief = flow
-        .call_tool::<_, Result<_, StageError>>(
-            "brief",
-            &Input {
-                data: (&input, &analyze),
-            },
-        )
-        .await??;
-    let action_gate = flow
-        .call_tool::<_, Result<_, StageError>>(
-            "plan",
-            &Input {
-                data: (&input, &brief),
-            },
-        )
-        .await??;
-    let mut artifacts: Vec<_> = input
-        .evidence
+    let brief = call(&flow, "brief", None, (&input, &analyze)).await??;
+    let action_gate = call(&flow, "plan", None, (&input, &brief)).await??;
+    let mut artifacts: Vec<_> = calls
         .iter()
-        .flat_map(|e| e.call.produced.iter().cloned())
+        .flat_map(|e| e.produced.iter().cloned())
         .collect();
     artifacts.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(ReviewRunReport {
-        run_id: input.meta.run_id,
-        subject: input.meta.subject,
-        revision: input.meta.revision,
-        policy_hash: input.meta.policy.hash,
-        gather: GatherStageOutput {
-            calls: input.evidence.into_iter().map(|e| e.call).collect(),
-        },
+        run_id: meta.run_id,
+        subject: meta.subject,
+        revision: meta.revision,
+        policy_hash: meta.policy.hash,
+        gather: GatherStageOutput { calls },
         analyze,
         brief,
         action_gate,
@@ -377,11 +455,12 @@ where
     )
     .tool(plugin(
         "improve",
-        move |(outcomes, policy): (Vec<OutcomeEvent>, Policy<D>)| {
+        move |(outcomes, policy): (Vec<OutcomeEvent>, Policy<D>), _| {
             improver
                 .as_ref()
                 .ok_or_else(|| StageError::execution("improve", "no Improver registered"))?
                 .propose(&outcomes, &policy.snapshot())
+                .map_err(Into::into)
         },
     ))
 }
@@ -569,6 +648,13 @@ where
                             ));
                         }
                         runtime.serving().director(job).map_err(runtime_error)?;
+                        for gate in state.gates.iter().map(|g| &g.gate) {
+                            if read_failure(gate.request.as_ref()).is_some() {
+                                run.answer(gate.gate_id.as_str(), GateAnswer::approved())
+                                    .await
+                                    .map_err(runtime_error)?;
+                            }
+                        }
                         run
                     }
                 };
