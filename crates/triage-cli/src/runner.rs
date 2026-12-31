@@ -599,6 +599,14 @@ fn build_engine(
 ) -> Result<PluginRegistry<CodePrDomain>, CliError> {
     let mut agent_config = runtime.turn_budget.into_agent_config(runtime.model.clone());
     agent_config.host = Some(Arc::downgrade(host));
+    if config.gather_packs.code_graph {
+        agent_config.render_map = Some(|reader| {
+            Ok(reader
+                .get::<plugin_code_graph::CodeGraphArtifact>()?
+                .map(|graph| graph.payload.reference_rows().into())
+                .unwrap_or_default())
+        });
+    }
     let mut review_pack = ReviewPluginPack::new(
         Arc::clone(&runtime.llm),
         Arc::clone(&runtime.isolation),

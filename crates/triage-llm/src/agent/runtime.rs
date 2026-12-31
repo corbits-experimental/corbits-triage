@@ -42,10 +42,16 @@ impl Seat {
     fn recall(&self, key: &str) -> Result<String, String> {
         let trace = self.trace();
         if key == "map" {
-            return trace
+            let start = self.config.gathered_from.ok_or("No map for this stage.")?;
+            let map = trace
                 .gathered
-                .clone()
-                .ok_or_else(|| "No gathered context was moved out of this prompt.".into());
+                .as_deref()
+                .or_else(|| trace.messages.first()?.content.get(start..))
+                .ok_or("No gathered context for this stage.")?;
+            if self.config.map_details.is_empty() {
+                return Ok(map.to_owned());
+            }
+            return Ok(format!("{map}\n{}", self.config.map_details));
         }
         let turn = key
             .parse::<usize>()

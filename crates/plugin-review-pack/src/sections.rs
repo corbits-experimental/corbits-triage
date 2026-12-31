@@ -117,7 +117,7 @@ pub fn render_lean_sections(
     let head = shell_quote(&diff.head_ref);
     let directions = format!(
         "- Repository checkout: full read-only git repository at `{}` compared against `{}` (inspect full files, callers, `git log`, `rg`/`grep`, and read-only runtime checks via `shell`).\n\
-         - Inspect the patch with `git diff --no-ext-diff --no-textconv --end-of-options {base} {head} --`. Append quoted paths to inspect individual files. For a change summary use the same two revisions with `git diff --stat`. Avoid git show HEAD in a shallow checkout. It can print the entire repository.\n",
+         - Patch available via `git diff --no-ext-diff --no-textconv --end-of-options {base} {head} --`. Append quoted paths to inspect individual files. For a change summary use the same two revisions with `git diff --stat`. Avoid git show HEAD in a shallow checkout. It can print the entire repository.\n",
         diff.head_ref, diff.base_ref,
     );
     let mut resource_map = inline_patch(diff, &directions).unwrap_or(directions);

@@ -354,6 +354,7 @@ impl LlmSkepticVerifierBackend {
     fn run_pass(
         &self,
         system_prompt: &str,
+        map_details: &Arc<str>,
         user_prompt: &str,
         candidates: &[(usize, &Finding<CodePrDomain>)],
     ) -> Result<Vec<FindingVerdict>, VerifierError> {
@@ -372,6 +373,7 @@ impl LlmSkepticVerifierBackend {
             user_prompt,
             &AgentLoopConfig {
                 gathered_from: Some(self.system_base.trim_end_matches('\n').len()),
+                map_details: Arc::clone(map_details),
                 ..self.agent_config.clone()
             },
             commands,
@@ -395,6 +397,10 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
             return Ok(Vec::new());
         }
         let reader = ctx.view(ContextScope::Full);
+        let details = self
+            .agent_config
+            .render_map_details(reader)
+            .map_err(|err| VerifierError::new(err.to_string()))?;
         let system_prompt = if let Ok(diff) = reader.get_required::<DiffArtifact>() {
             build_full_system_prompt(&self.system_base, &diff.payload, reader).map_err(|err| {
                 VerifierError::new(format!("failed to build verifier context: {err}"))
@@ -421,7 +427,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         if !core_candidates.is_empty() {
             let evidence = render_verifier_evidence_pack(&source, &core_candidates);
             let prompt = format!("{}\n\n{evidence}", build_pass_a_instructions());
-            let pass_a = self.run_pass(&system_prompt, &prompt, &core_candidates)?;
+            let pass_a = self.run_pass(&system_prompt, &details, &prompt, &core_candidates)?;
             kept_pass_a = format_kept_core_findings(&core_candidates, &pass_a);
             all_verdicts.extend(pass_a);
         }
@@ -429,7 +435,7 @@ impl VerifierBackend<CodePrDomain> for LlmSkepticVerifierBackend {
         if !churn_candidates.is_empty() {
             let evidence = render_verifier_evidence_pack(&source, &churn_candidates);
             let prompt = format!("{}\n\n{evidence}", build_pass_b_instructions(&kept_pass_a));
-            let pass_b = self.run_pass(&system_prompt, &prompt, &churn_candidates)?;
+            let pass_b = self.run_pass(&system_prompt, &details, &prompt, &churn_candidates)?;
             all_verdicts.extend(pass_b);
         }
 

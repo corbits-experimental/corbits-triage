@@ -404,6 +404,7 @@ fn assert_capped_code_graph(
         .first()
         .ok_or("missing capped code graph section")?;
     assert!(capped_sec.body.len() <= 180);
+    assert!(capped_sec.body.contains("triage context map"));
     Ok(())
 }
 
@@ -1193,7 +1194,7 @@ fn budget_cap_preserves_callers_and_callees() {
     let bounded = artifact.render_markdown_bounded(Some(budget));
     assert!(bounded.len() <= budget);
     assert!(bounded.contains("### Changed Symbols"));
-    assert!(bounded.contains("### 1-Hop Callers"));
+    assert!(bounded.contains("### Possible references by name"));
     assert!(bounded.contains("app/router_01.py"));
     assert!(bounded.contains("### Referenced Callee & Type Definitions"));
     assert!(bounded.contains("InvoiceRecord01"));

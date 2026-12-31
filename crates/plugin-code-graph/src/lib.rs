@@ -37,7 +37,7 @@ pub const PLUGIN_ID: &str = "triage.code_graph";
 /// Semantic version reported by [`CodeGraphGatherer`].
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v11";
+const CACHE_INPUT_DOMAIN: &[u8] = b"plugin-code-graph:gather:v12";
 /// Byte limit passed to git helpers that require one: gather coverage is never capped here.
 pub(crate) const NO_BYTE_LIMIT: usize = usize::MAX;
 
@@ -209,7 +209,7 @@ impl GatherPlugin<CodePrDomain> for CodeGraphGatherer {
                 &artifact,
                 ContextSection::new(
                     "Code Graph",
-                    artifact.render_markdown_body(self.max_markdown_bytes),
+                    artifact.render_markdown_body(self.max_markdown_bytes, &paths),
                 ),
             )?;
         }

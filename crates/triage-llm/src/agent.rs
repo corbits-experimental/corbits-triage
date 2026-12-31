@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use triage_proto::artifact::{ArtifactReader, StoreError};
 use triage_proto::isolation::{
     Access, AccessDecision, IsolatedCommand, IsolatedOutput, Isolation, IsolationError,
 };
@@ -33,6 +34,9 @@ pub const FINAL_TURN_WRAP_UP_PROMPT: &str = "This is your final turn. File outst
 /// Trailing user check-in appended once at [`AgentLoopConfig::soft_steer_turn`].
 pub const SOFT_STEER_PROMPT: &str = "Check-in: verify you have covered all high-priority targets for your task instead of looping on one item. If your evidence has converged and no concrete leads remain, file outstanding results and run triage done; otherwise keep investigating.";
 
+/// Render a shell view from the artifacts available to this stage.
+pub type MapRenderer = fn(ArtifactReader<'_>) -> Result<Arc<str>, StoreError>;
+
 /// Configuration for [`run_shell_agent_loop`].
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
@@ -40,6 +44,10 @@ pub struct AgentLoopConfig {
     pub host: Option<std::sync::Weak<ReviewHost>>,
     /// The module may expose gathered data after its protected instructions.
     pub gathered_from: Option<usize>,
+    /// The host selects how to render shell-only evidence from scoped artifacts.
+    pub render_map: Option<MapRenderer>,
+    /// Additional gathered evidence available only through the shell.
+    pub map_details: Arc<str>,
     pub role: String,
     pub model: String,
     pub max_turns: Option<usize>,
@@ -56,12 +64,23 @@ pub struct AgentLoopConfig {
 }
 
 impl AgentLoopConfig {
+    /// Build the optional shell view without persisting a second copy of the artifact.
+    ///
+    /// # Errors
+    /// Returns the scoped reader's error if the requested artifact is unavailable or corrupt.
+    pub fn render_map_details(&self, reader: ArtifactReader<'_>) -> Result<Arc<str>, StoreError> {
+        self.render_map
+            .map_or_else(|| Ok(Arc::default()), |render| render(reader))
+    }
+
     /// Creates an [`AgentLoopConfig`] with deterministic defaults.
     #[must_use]
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             host: None,
             gathered_from: None,
+            render_map: None,
+            map_details: Arc::default(),
             role: "agent".into(),
             model: model.into(),
             max_turns: None,
@@ -603,6 +622,8 @@ mod tests {
         let config = AgentLoopConfig {
             host: None,
             gathered_from: None,
+            render_map: None,
+            map_details: Arc::default(),
             role: "agent".into(),
             model: "qwen2.5-coder-32b".to_owned(),
             max_turns: None,
