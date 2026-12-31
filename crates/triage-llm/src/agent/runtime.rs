@@ -104,6 +104,8 @@ fn history(turns: &[Turn], config: &AgentLoopConfig) -> Result<Vec<ChatMessage>,
 pub struct ReviewHost {
     pub runtime: LocalRuntime,
     pub review: Id,
+    blobs: Option<Arc<dyn corbits_core::blobs::store::BlobStore>>,
+    files: Mutex<HashMap<triage_proto::keys::ContentHash, String>>,
     executor: tokio::runtime::Runtime,
     provider: Provider,
     sockets: Sockets,
@@ -146,6 +148,7 @@ impl ReviewHost {
             .build()
             .map_err(|err| LlmError::invalid_request(err.to_string()))?;
         let provider = Provider::default();
+        let blobs = stores.blobs.clone();
         let runtime = LocalRuntime::builder()
             .name("triage")
             .stores(stores)
@@ -155,10 +158,39 @@ impl ReviewHost {
         Ok(Self {
             runtime,
             review,
+            blobs,
+            files: Mutex::default(),
             executor,
             provider,
             sockets,
         })
+    }
+
+    /// Store bytes once in this review and return a Core byte descriptor.
+    ///
+    /// # Errors
+    /// Returns the store error before the filing is accepted.
+    pub fn store_bytes(&self, bytes: &[u8]) -> Result<serde_json::Value, String> {
+        let blobs = self
+            .blobs
+            .as_ref()
+            .ok_or("The active store cannot save attachments.")?;
+        let key = triage_proto::keys::ContentHash::from_bytes(bytes);
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let blob = match files.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let put = self
+                    .block_on(blobs.put(&self.review, None, bytes))
+                    .map_err(|e| format!("Cannot save attachment: {e}"))?;
+                entry.insert(put.blob)
+            }
+        }
+        .clone();
+        drop(files);
+        Ok(
+            serde_json::json!({"blob":blob,"mediaType":"application/octet-stream","size":bytes.len()}),
+        )
     }
 
     pub fn block_on<F: Future>(&self, f: F) -> F::Output {

@@ -110,7 +110,9 @@ impl VerifierBackend<PrDomain> for SelectiveSkepticVerifier {
                 } else {
                     FindingVerdict {
                         fingerprint: f.fingerprint.clone(),
-                        decision: VerifierDecision::Keep,
+                        decision: VerifierDecision::Keep {
+                            reason: "Confirmed against source".into(),
+                        },
                     }
                 }
             })
@@ -174,14 +176,18 @@ impl VerifierBackend<PrDomain> for HallucinatedFpVerifier {
             .iter()
             .map(|f| FindingVerdict {
                 fingerprint: f.fingerprint.clone(),
-                decision: VerifierDecision::Keep,
+                decision: VerifierDecision::Keep {
+                    reason: "Confirmed against source".into(),
+                },
             })
             .collect();
         let fake_rule = RuleId::parse("triage.fake/hallucinated")
             .map_err(|e| VerifierError::new(e.to_string()))?;
         out.push(FindingVerdict {
             fingerprint: Fingerprint::derive(&fake_rule, "ghost.rs", "1"),
-            decision: VerifierDecision::Keep,
+            decision: VerifierDecision::Keep {
+                reason: "Confirmed against source".into(),
+            },
         });
         Ok(out)
     }
@@ -199,7 +205,9 @@ impl VerifierBackend<PrDomain> for DuplicateVerdictVerifier {
         for f in findings {
             out.push(FindingVerdict {
                 fingerprint: f.fingerprint.clone(),
-                decision: VerifierDecision::Keep,
+                decision: VerifierDecision::Keep {
+                    reason: "Confirmed against source".into(),
+                },
             });
         }
         if let Some(first) = findings.first() {
@@ -229,7 +237,9 @@ impl VerifierBackend<PrDomain> for PartialCoverageVerifier {
             .take(count)
             .map(|f| FindingVerdict {
                 fingerprint: f.fingerprint.clone(),
-                decision: VerifierDecision::Keep,
+                decision: VerifierDecision::Keep {
+                    reason: "Confirmed against source".into(),
+                },
             })
             .collect())
     }
@@ -370,13 +380,14 @@ fn test_01_full_pr_review_pipeline() -> TestResult {
     let brief = review.brief.as_ref().ok_or("expected brief")?;
     let action_gate = review.action_gate.as_ref().ok_or("expected action_gate")?;
 
-    assert_eq!(
-        review.analyze.verification,
+    assert!(matches!(
+        &review.analyze.verification,
         VerificationStatus::Verified {
             kept: 3,
-            dismissed: 1
-        }
-    );
+            dismissed: 1,
+            kept_reasons
+        } if kept_reasons.len() == 3
+    ));
     assert_eq!(review.analyze.findings.len(), 3);
     assert_eq!(review.analyze.ruled_out.len(), 1);
     assert_eq!(at(&review.analyze.ruled_out, 0)?.rule_id, dismiss_rule);
@@ -635,12 +646,8 @@ fn test_03_verifier_collapse_fallback() -> TestResult {
         engine_allow_blank.handle_trigger(sample_pr_trigger("run-03d", "sha3d")?, &policy)?;
     let review_d = at(&rep_d.reviews, 0)?;
     assert_eq!(review_d.analyze.findings.len(), 0);
-    assert_eq!(
-        review_d.analyze.verification,
-        VerificationStatus::Verified {
-            kept: 0,
-            dismissed: 2
-        }
+    assert!(
+        matches!(review_d.analyze.verification, VerificationStatus::Verified {kept:0,dismissed:2,ref kept_reasons} if kept_reasons.is_empty())
     );
     Ok(())
 }
@@ -1697,7 +1704,7 @@ impl Analyzer<PrDomain> for BarrierAnalyzer {
                 title: format!("parallel finding from {}", self.plugin_id),
                 summary: "executed concurrently".to_owned(),
                 anchor: None,
-                confidence_bps: 9_000,
+                confidence_bps: Some(9_000),
                 ext: PrFindingExt {
                     severity: PrSeverity::Info,
                     fixes: Vec::new(),
@@ -1842,7 +1849,7 @@ impl Analyzer<PrDomain> for SpoofingRuleAnalyzer {
                     path: "a.rs".to_owned(),
                     line: 1,
                 }),
-                confidence_bps: 9_000,
+                confidence_bps: Some(9_000),
                 ext: PrFindingExt {
                     severity: PrSeverity::High,
                     fixes: Vec::new(),

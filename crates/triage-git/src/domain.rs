@@ -153,11 +153,11 @@ impl PrSeverity {
     }
 }
 
-/// Suggested code replacement attached to a finding.
+/// One observation attached to a finding. Modules define their own kinds and payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeFix {
-    pub description: String,
-    pub replacement: String,
+pub struct Evidence {
+    pub kind: String,
+    pub data: serde_json::Value,
 }
 
 /// Priority-ordered signal classification attached to pull-request review findings.
@@ -203,8 +203,7 @@ pub struct PrFindingExt {
     #[serde(default)]
     pub kind: PrSignalKind,
     pub severity: PrSeverity,
-    pub evidence: String,
-    pub fixes: Vec<CodeFix>,
+    pub evidence: Vec<Evidence>,
 }
 
 /// High-level review verdict synthesized in Stage 4 Brief.

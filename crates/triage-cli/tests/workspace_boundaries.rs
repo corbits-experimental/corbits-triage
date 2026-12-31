@@ -80,7 +80,7 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
         Layer::L0 => matches!(dep_name, "serde" | "serde_json" | "sha2" | "thiserror"),
         Layer::L1 => {
             matches!(dep_name, "serde" | "serde_json" | "thiserror")
-                || (pkg_name == "triage-llm" && dep_name == "ureq")
+                || (pkg_name == "triage-llm" && matches!(dep_name, "ureq" | "base64"))
                 || (pkg_name == "corbits-core-sqlite"
                     && matches!(dep_name, "rusqlite" | "corbits-core" | "tokio"))
                 || (matches!(pkg_name, "triage-runtime" | "triage-llm")
@@ -95,7 +95,7 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
         }
         Layer::L3 => matches!(
             dep_name,
-            "corbits-core" | "tokio" | "clap" | "serde" | "serde_json" | "thiserror"
+            "base64" | "corbits-core" | "tokio" | "clap" | "serde" | "serde_json" | "thiserror"
         ),
     }
 }

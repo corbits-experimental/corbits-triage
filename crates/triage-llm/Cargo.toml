@@ -10,9 +10,10 @@ description = "L1 synchronous OpenAI-compatible LLM client and shell agent loop 
 
 [features]
 default = ["native"]
-native = ["dep:ureq", "dep:corbits-core", "dep:tokio"]
+native = ["dep:base64", "dep:ureq", "dep:corbits-core", "dep:tokio"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
 corbits-core = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["net", "io-util"] }
 serde = { workspace = true }

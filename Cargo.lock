@@ -637,6 +637,7 @@ dependencies = [
  "plugin-git",
  "plugin-github",
  "serde",
+ "serde_json",
  "triage-git",
  "triage-llm",
  "triage-proto",
@@ -1073,6 +1074,7 @@ dependencies = [
 name = "triage-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "corbits-core",
  "corbits-core-sqlite",
@@ -1107,6 +1109,7 @@ dependencies = [
 name = "triage-llm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "corbits-core",
  "serde",
  "serde_json",

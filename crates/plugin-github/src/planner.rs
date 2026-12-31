@@ -87,24 +87,12 @@ fn format_inline_body(bf: &BriefFinding<CodePrDomain>) -> String {
         f.rule_id,
         f.summary
     );
-    if !f.ext.evidence.is_empty() {
-        let _ = write!(out, "\n\nEvidence: {}", f.ext.evidence);
-    }
-    for fix in &f.ext.fixes {
-        // A GitHub `suggestion` block with no content proposes deleting the anchored
-        // lines, so a fix without replacement text is rendered as prose instead.
-        if fix.replacement.trim().is_empty() {
-            let description = fix.description.trim();
-            if !description.is_empty() {
-                let _ = write!(out, "\n\nSuggested fix: {description}");
-            }
-        } else {
-            let _ = write!(
-                out,
-                "\n\nSuggested fix ({}):\n```suggestion\n{}\n```",
-                fix.description, fix.replacement
-            );
-        }
+    // Only the primary observation is public. Attachments can contain private data.
+    if let Some(primary) = f.ext.evidence.first()
+        && primary.kind == "text"
+        && let Some(text) = primary.data.as_str()
+    {
+        let _ = write!(out, "\n\nEvidence: {text}");
     }
     out
 }

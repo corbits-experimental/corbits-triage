@@ -19,7 +19,7 @@ const BRIEF_SYSTEM_PROMPT: &str = "\
 You are the Triage Brief Synthesizer.
 Summarize the supplied review in plain English. Use the given outcome, findings and coverage. Do not investigate the repository again.
 If the review found nothing, state what the review covered. Never infer that every behavior is safe.
-Your first shell call should submit the brief directly. Use triage summary 'recommended action and evidence' && triage done. Include any triage question for unresolved questions before done.
+Your first shell call should submit the brief directly. Use triage summary 'recommended action and evidence' --done. Include any triage question for unresolved questions before done.
 Run triage route only when the review requires a human decision. Do not claim that an action has already happened.";
 const SIGNAL_KIND_ORDER: [PrSignalKind; 4] = [
     PrSignalKind::Defect,
@@ -323,12 +323,11 @@ mod tests {
                         title: title.to_owned(),
                         summary: format!("summary for {title}"),
                         anchor: None,
-                        confidence_bps: 8_500,
+                        confidence_bps: Some(8_500),
                         ext: PrFindingExt {
                             kind,
                             severity: PrSeverity::Medium,
-                            evidence: String::new(),
-                            fixes: Vec::new(),
+                            evidence: Vec::new(),
                         },
                     },
                     effective_mode: RuleMode::Comment,
@@ -363,6 +362,7 @@ mod tests {
             verification: &VerificationStatus::Verified {
                 kept: 4,
                 dismissed: 0,
+                kept_reasons: std::collections::BTreeMap::new(),
             },
             failed_analyzers: &[],
             blocking: false,

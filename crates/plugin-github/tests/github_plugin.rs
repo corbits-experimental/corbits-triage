@@ -9,7 +9,7 @@ use triage_git::CodePrDomain;
 use triage_git::artifacts::{DiffArtifact, FlowchartArtifact};
 use triage_git::diff::parse_unified_diff;
 use triage_git::domain::{
-    ChatMentionEvent, CiConclusion, CodeAnchor, CodeFix, CronTickEvent, PrBlockingPolicy,
+    ChatMentionEvent, CiConclusion, CodeAnchor, CronTickEvent, Evidence, PrBlockingPolicy,
     PrDeliveryMode, PrEvent, PrFindingExt, PrOutboundAction, PrOutcome, PrPolicyExt,
     PrReviewContext, PrSeverity, PrSignalKind, PrTrigger, PrWorkflowRequest, ReviewCommentEvent,
 };
@@ -334,14 +334,13 @@ fn make_finding(
         title: title.to_owned(),
         summary: format!("Details for {title}"),
         anchor,
-        confidence_bps: 9_000,
+        confidence_bps: Some(9_000),
         ext: PrFindingExt {
             kind: PrSignalKind::Defect,
             severity,
-            evidence: format!("evidence:{title}"),
-            fixes: vec![CodeFix {
-                description: "Replace line".to_owned(),
-                replacement: "fn fixed() {}".to_owned(),
+            evidence: vec![Evidence {
+                kind: "text".into(),
+                data: format!("evidence:{title}").into(),
             }],
         },
     })

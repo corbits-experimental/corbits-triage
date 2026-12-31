@@ -12,7 +12,7 @@ use triage_git::artifacts::{
 };
 use triage_git::diff::{DiffHunk, DiffLineKind, FileStatus, ParsedDiff, parse_unified_diff};
 use triage_git::domain::{
-    CodeAnchor, CodeFix, LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrFindingExt, PrOutcome,
+    CodeAnchor, Evidence, LinkedDoc, PrBlockingPolicy, PrDeliveryMode, PrFindingExt, PrOutcome,
     PrPolicyExt, PrPolicyPatch, PrSeverity, PrSignalKind, apply_pr_policy_patch,
 };
 use triage_git::git::{
@@ -305,10 +305,9 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
     let ext = PrFindingExt {
         kind: PrSignalKind::ProductRisk,
         severity: PrSeverity::High,
-        evidence: "unverified JWT signature".to_owned(),
-        fixes: vec![CodeFix {
-            description: "Verify signature before decoding claims".to_owned(),
-            replacement: "verify_jwt(&token, &key)?;".to_owned(),
+        evidence: vec![Evidence {
+            kind: "text".into(),
+            data: "unverified JWT signature".into(),
         }],
     };
     assert_eq!(
@@ -319,9 +318,8 @@ fn domain_codecs_and_policy_patches_round_trip() -> TestResult {
     assert!(PrSignalKind::IntentDrift < PrSignalKind::ProductRisk);
     assert!(PrSignalKind::ProductRisk < PrSignalKind::ChurnBloat);
     // Omitted `kind` defaults to `PrSignalKind::Defect`.
-    let legacy_ext: PrFindingExt =
-        serde_json::from_str(r#"{"severity":"Low","evidence":"legacy","fixes":[]}"#)?;
-    assert_eq!(legacy_ext.kind, PrSignalKind::Defect);
+    let default_kind: PrFindingExt = serde_json::from_str(r#"{"severity":"Low","evidence":[]}"#)?;
+    assert_eq!(default_kind.kind, PrSignalKind::Defect);
 
     let outcome = PrOutcome::RouteToPerson {
         owner: "@sec-team".to_owned(),
