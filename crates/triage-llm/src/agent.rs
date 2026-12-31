@@ -4,6 +4,7 @@
 //! Core drives the loop in the `runtime` submodule. This module holds the configuration,
 //! turn budget, tool validation, access policy and command formatting the runtime applies.
 
+mod recovery;
 pub(crate) mod runtime;
 pub use runtime::{ReviewHost, run as run_shell_agent_loop};
 
@@ -35,6 +36,8 @@ pub const SOFT_STEER_PROMPT: &str = "Check-in: verify you have covered all high-
 pub struct AgentLoopConfig {
     /// All agents in a review use one Core runtime and event store.
     pub host: Option<std::sync::Weak<ReviewHost>>,
+    /// The module may expose gathered data after its protected instructions.
+    pub gathered_from: Option<usize>,
     pub role: String,
     pub model: String,
     pub max_turns: Option<usize>,
@@ -56,6 +59,7 @@ impl AgentLoopConfig {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             host: None,
+            gathered_from: None,
             role: "agent".into(),
             model: model.into(),
             max_turns: None,
@@ -596,6 +600,7 @@ mod tests {
 
         let config = AgentLoopConfig {
             host: None,
+            gathered_from: None,
             role: "agent".into(),
             model: "qwen2.5-coder-32b".to_owned(),
             max_turns: None,

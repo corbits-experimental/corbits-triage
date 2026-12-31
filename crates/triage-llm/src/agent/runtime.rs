@@ -21,6 +21,10 @@ struct Trace {
     progress: TurnProgress,
     complete: bool,
     correcting: bool,
+    recovering: bool,
+    gathered: Option<String>,
+    // A reply without a tool can consume a model turn without adding a shell batch.
+    batch_turns: Vec<usize>,
 }
 
 struct Seat {
@@ -34,6 +38,32 @@ struct Seat {
 impl Seat {
     fn trace(&self) -> MutexGuard<'_, Trace> {
         self.trace.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn recall(&self, key: &str) -> Result<String, String> {
+        let trace = self.trace();
+        if key == "map" {
+            return trace
+                .gathered
+                .clone()
+                .ok_or_else(|| "No gathered context was moved out of this prompt.".into());
+        }
+        let turn = key
+            .parse::<usize>()
+            .ok()
+            .and_then(|batch| batch.checked_sub(1))
+            .and_then(|index| trace.batch_turns.get(index))
+            .copied()
+            .ok_or("Use triage context map or the output number from a completed command.")?;
+        let mut result = String::new();
+        for command in trace.commands.iter().filter(|c| c.turn == turn) {
+            result.push_str(&format_shell_tool_result(&command.output));
+        }
+        drop(trace);
+        if result.is_empty() {
+            return Err("No saved output for this turn.".into());
+        }
+        Ok(result)
     }
 
     fn fail(&self, error: LlmError) -> Failure {
@@ -236,6 +266,13 @@ impl Inference for Provider {
                     usage: TokenUsage::default(),
                 }));
             }
+            // Only the filing handler can attest to accepted work. A line
+            // printed by a shell command is never proof of submission.
+            if trace.recovering
+                && let Some(progress) = seat.cli.as_ref().and_then(|cli| cli.handler.progress())
+            {
+                messages.push(ChatMessage::user(progress));
+            }
             if trace.correcting {
                 messages.push(ChatMessage::user("Text cannot submit work. Use the shell to file missing items and run triage done. Check existing receipts first."));
             }
@@ -248,7 +285,21 @@ impl Inference for Provider {
             .await
             .map_err(|_| Failure::new("inference", "Provider task stopped"))?
             .or_else(|err| {
-                if is_empty_sse_stream_error(&err) {
+                if seat.cli.is_some() && recovery::overflow(&err) {
+                    let mut trace = seat.trace();
+                    trace.recovering = true;
+                    if trace.gathered.is_none()
+                        && let Some(start) = seat.config.gathered_from
+                        && let Some(system) = messages.first()
+                    {
+                        trace.gathered = system.content.get(start..).map(str::to_owned);
+                    }
+                    drop(trace);
+                    Err(Failure::new(
+                        recovery::OVERFLOW,
+                        LlmError::ContextOverflow.to_string(),
+                    ))
+                } else if is_empty_sse_stream_error(&err) {
                     Ok(ChatResponse {
                         content: String::new(),
                         tool_calls: Vec::new(),
@@ -376,6 +427,8 @@ impl Seat {
             }
         }
         let mut trace = self.trace();
+        let turn = trace.turns;
+        trace.batch_turns.push(turn);
         trace.progress.had_error = elevated;
         if let Some(cli) = &self.cli {
             trace.complete = cli.handler.finish(!elevated);
@@ -445,6 +498,7 @@ pub(crate) fn run_with_cli(
         .tool(shell::tool(Arc::downgrade(&seat)))
         .retry(attempts, std::time::Duration::ZERO)
         .max_turns(core_turns);
+    let agent = recovery::Recovering::new(agent, config.gathered_from);
     host.provider
         .seats()
         .insert(id.clone(), Arc::downgrade(&seat));
@@ -468,9 +522,11 @@ pub(crate) fn run_with_cli(
             return review.await;
         };
         let listener = tokio::net::UnixListener::bind(&cli.path).map_err(|err| cli_error(&err))?;
+        let weak = Arc::downgrade(&seat);
+        let recall = move |key: &str| weak.upgrade().ok_or("Agent finished.")?.recall(key);
         tokio::select! {
             outcome = review => outcome,
-            err = cli.serve(listener) => Err(cli_error(&err)),
+            err = cli.serve(listener,recall) => Err(cli_error(&err)),
         }
     });
     host.provider.seats().remove(&id);
@@ -483,6 +539,9 @@ pub(crate) fn run_with_cli(
         return Err(error);
     }
     if let Some(error) = report.error {
+        if error.code() == Some(recovery::OVERFLOW) {
+            return Err(LlmError::ContextOverflow);
+        }
         return Err(LlmError::invalid_request(error.to_string()));
     }
     Ok(AgentRunResult {

@@ -214,12 +214,27 @@ pub fn socket() -> Option<PathBuf> {
 }
 
 pub(crate) trait Handler: Send + Sync {
+    fn progress(&self) -> Option<String>;
     fn start(&self);
     fn submit(&self, args: &[String]) -> Result<String, String>;
     fn finish(&self, success: bool) -> bool;
 }
 
 impl<C: Commands> Handler for Mutex<Filings<C>> {
+    fn progress(&self) -> Option<String> {
+        let state = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = state.saved.values().cloned().collect::<Vec<_>>().join(", ");
+        let pending = state.rejects().or_else(|| state.items.pending());
+        drop(state);
+        if saved.is_empty() {
+            return pending;
+        }
+        Some(format!(
+            "Already saved: {saved}. {}",
+            pending.unwrap_or_default()
+        ))
+    }
+
     fn start(&self) {
         self.lock().unwrap_or_else(PoisonError::into_inner).done = false;
     }
@@ -260,7 +275,11 @@ impl Channel {
         SOCKET.sync_scope(self.path.clone(), f)
     }
 
-    pub(crate) async fn serve(&self, listener: tokio::net::UnixListener) -> std::io::Error {
+    pub(crate) async fn serve(
+        &self,
+        listener: tokio::net::UnixListener,
+        recall: impl Fn(&str) -> Result<String, String> + Send + Clone + 'static,
+    ) -> std::io::Error {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         // A pipeline may open several clients before any of them finishes.
         let mut clients = tokio::task::JoinSet::new();
@@ -274,6 +293,7 @@ impl Channel {
                 Err(err) => return err,
             };
             let handler = Arc::downgrade(&self.handler);
+            let recall = recall.clone();
             clients.spawn(async move {
                 let mut buf = Vec::new();
                 if stream.read_to_end(&mut buf).await.is_err() {
@@ -281,11 +301,16 @@ impl Channel {
                 }
                 let reply = match serde_json::from_slice::<Vec<String>>(&buf) {
                     Ok(args) => match handler.upgrade() {
-                        Some(handler) => tokio::task::spawn_blocking(move || handler.submit(&args))
+                        Some(handler) => {
+                            tokio::task::spawn_blocking(move || match args.as_slice() {
+                                [cmd, key] if cmd == "context" => recall(key),
+                                _ => handler.submit(&args),
+                            })
                             .await
                             .unwrap_or_else(|_| {
                                 Err("The filing handler stopped. Retry the command.".into())
-                            }),
+                            })
+                        }
                         None => return,
                     },
                     Err(_) => Err("Invalid request. Use triage --help.".into()),

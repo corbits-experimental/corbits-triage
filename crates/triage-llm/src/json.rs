@@ -284,6 +284,9 @@ impl SseStreamDecoder {
         if let Some(err_val) = env.error
             && env.choices.is_none()
         {
+            if LlmError::context_rejected(&err_val) {
+                return Err(LlmError::ContextOverflow);
+            }
             return Err(LlmError::ApiError {
                 status_code: None,
                 body: extract_api_error_message(&err_val),
@@ -492,6 +495,9 @@ pub fn decode_chat_response(raw: &str) -> Result<ChatResponse, LlmError> {
     if let Some(err_val) = env.error
         && env.choices.is_none()
     {
+        if LlmError::context_rejected(&err_val) {
+            return Err(LlmError::ContextOverflow);
+        }
         return Err(LlmError::ApiError {
             status_code: None,
             body: extract_api_error_message(&err_val),

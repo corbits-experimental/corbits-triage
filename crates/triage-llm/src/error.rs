@@ -42,6 +42,10 @@ pub enum LlmError {
     SandboxUnavailable { reason: String },
     #[error("human approval required: {reason}")]
     ApprovalRequired { reason: String },
+    #[error(
+        "The remaining task exceeds the model context window. Use a larger window or narrow the input."
+    )]
+    ContextOverflow,
     #[error("agent loop exceeded maximum of {max_turns} turns")]
     MaxTurnsExceeded { max_turns: usize },
     #[error("{context}: {source}")]
@@ -53,6 +57,23 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    // The same error can arrive as HTTP JSON or inside a successful stream.
+    pub(crate) fn context_rejected(error: &serde_json::Value) -> bool {
+        let error = error.get("error").unwrap_or(error);
+        if let Some(code) = error["code"].as_str() {
+            return code == "context_length_exceeded";
+        }
+        if error["type"] == "context_length_exceeded" {
+            return true;
+        }
+        // Muse reports only a numeric HTTP code.
+        error["message"].as_str().is_some_and(|message| {
+            message.starts_with("Input length (")
+                && message.contains("exceeds the maximum allowed length")
+                && message.contains("maximum context length")
+        })
+    }
+
     #[cfg(feature = "native")]
     pub(crate) fn invalid_endpoint(url: &str, reason: &'static str) -> Self {
         Self::InvalidEndpoint {

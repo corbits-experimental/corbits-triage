@@ -566,7 +566,10 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
             Arc::clone(&self.isolation),
             &system_prompt,
             &user_prompt,
-            &self.config,
+            &AgentLoopConfig {
+                gathered_from: Some(self.system_base.trim_end_matches('\n').len()),
+                ..self.config.clone()
+            },
             Filings {
                 host: self.config.host.clone(),
                 output: AnalyzerOutput {

@@ -1391,3 +1391,95 @@ fn native_shell_parallel_modules_receive_only_their_own_filings() -> TestResult 
         Ok(())
     })
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires native sandbox permissions"]
+fn native_shell_continues_after_overflow_without_refiling() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    let overflow = || {
+        Err(LlmError::ApiError {
+            status_code: Some(400),
+            body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
+        })
+    };
+    let filing = ScriptedTestClient::new().logic_content;
+    let save = filing.split(" &&").next().ok_or("no filing")?;
+    let client = Arc::new(triage_llm::MockLlmClient::from_results(vec![
+        overflow(),
+        Ok(reply(
+            &format!("triage context map | grep -q 'src/config.rs' && {save}"),
+            ANALYZER_USAGE,
+        )),
+        Ok(reply("printf '%4096s\\n' previous-output", ANALYZER_USAGE)),
+        overflow(),
+        Ok(reply(
+            "triage context 2 | grep -q previous-output && triage finding --append F1 --evidence text recovered --done",
+            ANALYZER_USAGE,
+        )),
+        Ok(reply(
+            "triage verdict 1 keep 'zero timeout' --done",
+            VERIFIER_USAGE,
+        )),
+        Ok(reply(
+            "triage question 'Expected behavior?' && printf '%4096s\\n' details",
+            BRIEF_USAGE,
+        )),
+        overflow(),
+        Ok(reply("triage summary 'Checked' --done", BRIEF_USAGE)),
+    ]));
+    let output = run_review_with_clients(
+        &config,
+        Arc::<triage_llm::MockLlmClient>::clone(&client),
+        config
+            .sandbox
+            .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?,
+        TEST_MODEL_NAME,
+    )?;
+    assert_eq!(output.executed_commands, 7);
+    let requests = client.recorded_requests();
+    let [
+        original,
+        retry,
+        _,
+        full,
+        continued,
+        verifier,
+        _,
+        _,
+        resumed_brief,
+    ] = requests.as_slice()
+    else {
+        return Err("unexpected requests".into());
+    };
+    assert_eq!(original.messages.get(1), retry.messages.get(1));
+    let contains = |request: &ChatRequest, text: &str| {
+        request.messages.iter().any(|m| m.content.contains(text))
+    };
+    assert!(contains(retry, "triage context map"));
+    assert!(contains(full, "previous-output"));
+    assert_eq!(full.messages.first(), continued.messages.first());
+    assert!(contains(
+        continued,
+        "Inspect saved output with `triage context 2 |"
+    ));
+    assert!(contains(continued, "Already saved: F1"));
+    assert!(contains(resumed_brief, "Already saved: #1"));
+    assert!(
+        verifier
+            .messages
+            .iter()
+            .any(|m| m.content.contains("recovered") && m.content.contains("private-42"))
+    );
+    assert!(matches!(
+        output.report.analyze.verification,
+        VerificationStatus::Verified { kept: 1, .. }
+    ));
+    Ok(())
+}

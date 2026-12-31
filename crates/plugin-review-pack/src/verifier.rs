@@ -370,7 +370,10 @@ impl LlmSkepticVerifierBackend {
             Arc::clone(&self.isolation),
             system_prompt,
             user_prompt,
-            &self.agent_config,
+            &AgentLoopConfig {
+                gathered_from: Some(self.system_base.trim_end_matches('\n').len()),
+                ..self.agent_config.clone()
+            },
             commands,
         )
         .map_err(|e| VerifierError::new(e.to_string()))?;
