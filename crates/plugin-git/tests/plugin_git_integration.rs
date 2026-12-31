@@ -22,12 +22,13 @@ use triage_proto::artifact::{
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{
     ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
 };
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{Analyzer, EventRouter, ReviewPlan, RouteCommand, RouteOutput, RunMeta};
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -154,6 +155,7 @@ impl Analyzer<CodePrDomain> for AudienceProbeAnalyzer {
                 flowchart_note,
             ],
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -303,7 +305,7 @@ fn engine_gather_emits_three_artifacts_and_enforces_audience() -> TestResult {
     let tmp = TempDir::new("plugin-git-audience")?;
     let (base_sha, head_sha) = setup_sample_repo(tmp.path())?;
 
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(GitPluginPack::new())?;
     engine.add_analyzer(AudienceProbeAnalyzer::new(
         "test.lean-probe",
@@ -355,7 +357,7 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
     let (base_sha, head_sha) = setup_sample_repo(tmp.path())?;
 
     let cache_store = InMemoryGatherCache::new();
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(GitPluginPack::new())?;
     engine.set_gather_cache(cache_store.clone());
 
@@ -404,7 +406,7 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
     assert_eq!(cache_store.hits(), 1);
 
     // Changing a GitGatherConfig limit produces a distinct cache key and misses cache.
-    let mut engine_capped = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine_capped = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     let capped_cfg = GitGatherConfig::new().with_max_flowchart_nodes(Some(2));
     engine_capped.add_gather_plugin(GitContextGatherPlugin::new()?.with_config(capped_cfg));
     engine_capped.set_gather_cache(cache_store.clone());
@@ -422,7 +424,7 @@ fn gather_cache_hashes_only_git_inputs_and_enforces_diff_limit() -> TestResult {
 
     // Tiny max_diff_bytes degrades gracefully via numstat/name-status instead of hard-failing Stage 2.
     let captured_fallback: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
-    let mut engine_tiny_diff = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine_tiny_diff = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     let tiny_cfg = GitGatherConfig::new().with_max_diff_bytes(Some(16));
     engine_tiny_diff.register_pack(GitPluginPack::new().with_config(tiny_cfg))?;
     engine_tiny_diff.add_analyzer(GatherSnapshotProbe {
@@ -534,6 +536,7 @@ impl Analyzer<CodePrDomain> for LineageProbeAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -591,7 +594,7 @@ fn gather_lineage_via_engine(
     head_ref: &str,
 ) -> Result<(LineageArtifact, ContextSection), Box<dyn std::error::Error>> {
     let captured: CapturedLineage = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(GitPluginPack::new())?;
     engine.add_analyzer(LineageProbeAnalyzer {
         id: PluginId::parse("test.lineage-probe")?,
@@ -740,6 +743,7 @@ impl Analyzer<CodePrDomain> for GatherSnapshotProbe {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -750,7 +754,7 @@ fn gather_snapshot_via_engine(
     head_ref: &str,
 ) -> Result<(DiffArtifact, ChangedFilesArtifact, Vec<ContextSection>), Box<dyn std::error::Error>> {
     let captured: CapturedGatherSnapshot = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(GitPluginPack::new())?;
     engine.add_analyzer(GatherSnapshotProbe {
         id: PluginId::parse("test.snapshot-probe")?,
@@ -791,7 +795,7 @@ fn diverged_base_commits_do_not_pollute_diff_or_changed_files() -> TestResult {
 }
 
 #[test]
-fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overflow() -> TestResult {
+fn change_clusters_section_emits_deterministically_with_churn_sorting() -> TestResult {
     let tmp = TempDir::new("plugin-git-clusters")?;
     let repo = tmp.path();
     run_git(repo, &["init", "-q", "-b", "main"])?;
@@ -865,10 +869,7 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
             .body
             .contains("`crates/big/src/f04.rs` (+5/-0)")
     );
-    assert!(!large_clusters.body.contains("f03.rs"));
-    assert!(large_clusters.body.ends_with(", +4 more\n"));
-
-    // >24 distinct clusters are capped at 24 with an explicit overflow note.
+    assert!(large_clusters.body.contains("f00.rs"));
     run_git(repo, &["checkout", "-q", "-b", "many-clusters", &base_sha])?;
     for idx in 0..27_usize {
         let dir = repo.join(format!("mod_{idx:02}"));
@@ -879,17 +880,11 @@ fn change_clusters_section_emits_deterministically_with_churn_sorting_and_overfl
     run_git(repo, &["commit", "-q", "-m", "27 clusters"])?;
     let many_clusters_sha = git_rev_parse(repo, "HEAD")?;
     let (_, _, many_sections) = gather_snapshot_via_engine(repo, &base_sha, &many_clusters_sha)?;
-    let capped_clusters = many_sections
+    let clusters = many_sections
         .iter()
         .find(|s| s.heading == "Change Clusters")
         .ok_or("expected Change Clusters section for 27 clusters")?;
-    assert_eq!(capped_clusters.body.lines().count(), 25);
-    assert!(
-        capped_clusters
-            .body
-            .ends_with("- ... and 3 more change cluster(s)\n")
-    );
-
+    assert_eq!(clusters.body.lines().count(), 27);
     Ok(())
 }
 
@@ -943,7 +938,7 @@ fn small_pr_diff_includes_wide_ten_line_context() -> TestResult {
 }
 
 #[test]
-fn oversized_wide_diff_falls_back_to_three_line_context() -> TestResult {
+fn large_diff_retains_the_same_context_as_a_small_diff() -> TestResult {
     let tmp = TempDir::new("plugin-git-wide-fallback")?;
     let repo = tmp.path();
     run_git(repo, &["init", "-q", "-b", "main"])?;
@@ -984,18 +979,6 @@ fn oversized_wide_diff_falls_back_to_three_line_context() -> TestResult {
         .ok_or("expected one diff file for src/big.rs")?;
     assert_eq!(file.hunks.len(), 20);
     let first_hunk = file.hunks.first().ok_or("expected first hunk")?;
-    assert_eq!(first_hunk.new_line_range(), Some((12, 18)));
-    assert!(
-        first_hunk
-            .lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Context && l.new_line == Some(12))
-    );
-    assert!(
-        first_hunk
-            .lines
-            .iter()
-            .all(|l| l.new_line != Some(11) && l.new_line != Some(19))
-    );
+    assert_eq!(first_hunk.new_line_range(), Some((5, 25)));
     Ok(())
 }

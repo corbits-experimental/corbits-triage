@@ -3,7 +3,7 @@
 //! Wires L2 plugin packs (`plugin-git`, `plugin-docs`, `plugin-dep-delta`,
 //! `plugin-code-graph`, `plugin-review-pack`, `plugin-github`,
 //! `plugin-isolation-seatbelt`, `plugin-isolation-shell`) into
-//! [`triage_proto::engine::TriageEngine`] with synchronous OpenAI-compatible
+//! [`triage_proto::registry::PluginRegistry`] with synchronous OpenAI-compatible
 //! inference and isolated command execution.
 #![expect(
     clippy::print_stderr,
@@ -17,7 +17,8 @@ mod report;
 pub mod runner;
 
 pub use cli::{
-    CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, parse_args,
+    CliCommand, GatherPacksConfig, OutputFormat, ReviewConfig, SandboxBackend, SavedReview,
+    parse_args,
 };
 pub use plugin_isolation_seatbelt::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SHELL_TIMEOUT, MacOsSeatbeltIsolation,
@@ -26,5 +27,5 @@ pub use plugin_isolation_shell::Shell;
 pub use plugin_review_pack::ReasoningStrategy;
 pub use runner::{
     CliError, CliReviewOutput, CountingLlmClient, InferenceMetrics, run_from_env, run_review,
-    run_review_with_clients,
+    run_review_with_clients, show,
 };

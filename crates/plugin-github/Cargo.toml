@@ -13,6 +13,7 @@ triage-git = { path = "../triage-git", default-features = false }
 triage-proto = { path = "../triage-proto" }
 
 [dev-dependencies]
+triage-runtime = { path = "../triage-runtime" }
 serde = { workspace = true }
 
 [lints]

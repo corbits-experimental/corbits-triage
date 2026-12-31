@@ -1,4 +1,4 @@
-//! 1-hop caller/callee ranking, bounded `git grep` resolution, and strict declaration matching.
+//! 1-hop caller/callee ranking, `git grep` resolution, and strict declaration matching.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -8,7 +8,7 @@ use triage_proto::hooks::StageError;
 
 use crate::extract::CalleeTier;
 use crate::{
-    CalleeDef, CallerEdge, CallerLimits, FileSymbolSummary, MAX_SOURCE_BYTES, RepoRef, gather_err,
+    CalleeDef, CallerEdge, CallerLimits, FileSymbolSummary, NO_BYTE_LIMIT, RepoRef, gather_err,
 };
 
 const BUILTIN_TYPES: &str = "any arc array arraylist bigint bool boolean box btreemap byte \
@@ -41,14 +41,9 @@ const GREP_EXCLUDED_PATHSPECS: &[&str] = &[
     ":(exclude)*pnpm-lock.yaml",
     ":(exclude)*yarn.lock",
 ];
-const MAX_CALLEE_BLOB_CACHE_ENTRIES: usize = 32;
-const MAX_CALLEE_DEFS: usize = 32;
-const MAX_CALLEE_GREP_INVOCATIONS: usize = 48;
-const MAX_CALLEE_MATCHES_PER_FILE: usize = 16;
+// Display-only snippet shaping; none of these drop gathered edges or definitions.
 const MAX_CALLEE_SNIPPET_CHARS: usize = 240;
 const MAX_CALLEE_SNIPPET_LINES: usize = 4;
-const MAX_GREP_BYTES_PER_SYMBOL: usize = 256 * 1024;
-const MAX_GREP_INVOCATIONS: usize = 48;
 const MAX_SNIPPET_CHARS: usize = 120;
 const MIN_CALLER_SYMBOL_LEN: usize = 4;
 
@@ -82,16 +77,14 @@ pub(crate) fn is_eligible_callee_symbol(name: &str) -> bool {
 }
 
 pub(crate) fn rank_caller_symbols<'a>(
-    files: &'a [FileSymbolSummary],
+    touched: &'a [(&'a str, BTreeSet<String>)],
     churn: &BTreeMap<String, u64>,
 ) -> Vec<(&'a str, BTreeSet<&'a str>)> {
     let mut origins: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
-    for file in files {
-        for def in &file.definitions {
-            if def.name.chars().count() >= MIN_CALLER_SYMBOL_LEN
-                && !is_generic_caller_symbol(&def.name)
-            {
-                origins.entry(&def.name).or_default().insert(&file.path);
+    for (path, names) in touched {
+        for name in names {
+            if name.chars().count() >= MIN_CALLER_SYMBOL_LEN && !is_generic_caller_symbol(name) {
+                origins.entry(name).or_default().insert(path);
             }
         }
     }
@@ -176,21 +169,15 @@ pub(crate) fn collect_callers(
         return Ok(Vec::new());
     }
     let prefix = format!("{}:", repo.head_sha);
-    let (mut callers, mut seen, mut grep_calls) = (Vec::new(), BTreeSet::new(), 0_usize);
+    let (mut callers, mut seen) = (Vec::new(), BTreeSet::new());
     for (symbol, sym_origins) in ranked_symbols {
-        if grep_calls >= MAX_GREP_INVOCATIONS
-            || limits.callers.is_some_and(|lim| callers.len() >= lim)
-        {
-            break;
-        }
-        grep_calls = grep_calls.saturating_add(1);
         let raw = git_grep_bounded(
             repo.root,
             repo.head_sha,
             symbol,
             limits.matches_per_file,
             GREP_EXCLUDED_PATHSPECS,
-            MAX_GREP_BYTES_PER_SYMBOL,
+            NO_BYTE_LIMIT,
         )
         .map_err(|e| gather_err(e.to_string()))?;
         let mut sym_count = 0_usize;
@@ -218,7 +205,9 @@ pub(crate) fn collect_callers(
             let Some(&defined_in) = sym_origins.first() else {
                 continue;
             };
-            if !seen.insert(((*symbol).to_owned(), caller_path.to_owned(), caller_line)) {
+            if is_definition_line(caller_path, snippet_raw, symbol)
+                || !seen.insert(((*symbol).to_owned(), caller_path.to_owned(), caller_line))
+            {
                 continue;
             }
             let snippet = truncate_chars(snippet_raw.trim(), MAX_SNIPPET_CHARS);
@@ -253,20 +242,15 @@ pub(crate) fn collect_callees(
     let prefix = format!("{}:", repo.head_sha);
     let mut callees = Vec::new();
     let mut blob_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut grep_calls = 0_usize;
 
     for (symbol, sym_origins) in ranked_callees {
-        if grep_calls >= MAX_CALLEE_GREP_INVOCATIONS || callees.len() >= MAX_CALLEE_DEFS {
-            break;
-        }
-        grep_calls = grep_calls.saturating_add(1);
         let raw = git_grep_bounded(
             repo.root,
             repo.head_sha,
             symbol,
-            Some(MAX_CALLEE_MATCHES_PER_FILE),
+            None,
             GREP_EXCLUDED_PATHSPECS,
-            MAX_GREP_BYTES_PER_SYMBOL,
+            NO_BYTE_LIMIT,
         )
         .map_err(|e| gather_err(e.to_string()))?;
 
@@ -350,11 +334,8 @@ fn read_callee_source<'a>(
     cache: &'a mut BTreeMap<String, Option<String>>,
 ) -> Option<&'a str> {
     if !cache.contains_key(path) {
-        if cache.len() >= MAX_CALLEE_BLOB_CACHE_ENTRIES {
-            cache.clear();
-        }
-        // Expected: missing, binary, non-UTF-8, or oversized blobs fall back to the single grep line.
-        let loaded = git_show_bounded(repo.root, repo.head_sha, path, MAX_SOURCE_BYTES).ok();
+        // Expected: missing, binary, or non-UTF-8 blobs fall back to the single grep line.
+        let loaded = git_show_bounded(repo.root, repo.head_sha, path, NO_BYTE_LIMIT).ok();
         cache.insert(path.to_owned(), loaded);
     }
     cache.get(path).and_then(Option::as_deref)
@@ -870,47 +851,16 @@ fn extract_callee_signature(content: &str, line: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SymbolDef;
 
     #[test]
     fn rank_caller_symbols_prioritizes_non_test_files_and_higher_churn() {
-        let files = vec![
-            FileSymbolSummary {
-                path: "tests/huge_test.rs".to_owned(),
-                language: "rust".to_owned(),
-                definitions: vec![SymbolDef {
-                    name: "aaa_test_helper".to_owned(),
-                    kind: "function".to_owned(),
-                    line: 1,
-                    signature: None,
-                }],
-                imports: Vec::new(),
-                siblings: Vec::new(),
-            },
-            FileSymbolSummary {
-                path: "src/low_churn.rs".to_owned(),
-                language: "rust".to_owned(),
-                definitions: vec![SymbolDef {
-                    name: "alpha_prod".to_owned(),
-                    kind: "function".to_owned(),
-                    line: 1,
-                    signature: None,
-                }],
-                imports: Vec::new(),
-                siblings: Vec::new(),
-            },
-            FileSymbolSummary {
-                path: "src/hot_path.rs".to_owned(),
-                language: "rust".to_owned(),
-                definitions: vec![SymbolDef {
-                    name: "zeta_prod".to_owned(),
-                    kind: "function".to_owned(),
-                    line: 1,
-                    signature: None,
-                }],
-                imports: Vec::new(),
-                siblings: Vec::new(),
-            },
+        let files = [
+            (
+                "tests/huge_test.rs",
+                BTreeSet::from(["aaa_test_helper".into()]),
+            ),
+            ("src/low_churn.rs", BTreeSet::from(["alpha_prod".into()])),
+            ("src/hot_path.rs", BTreeSet::from(["zeta_prod".into()])),
         ];
         let churn = BTreeMap::from([
             ("tests/huge_test.rs".to_owned(), 500),

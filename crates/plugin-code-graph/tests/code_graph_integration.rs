@@ -16,12 +16,13 @@ use triage_proto::artifact::{
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{
     ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
 };
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{Analyzer, EventRouter, ReviewPlan, RouteCommand, RouteOutput, RunMeta};
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -135,6 +136,7 @@ impl Analyzer<CodePrDomain> for LeanGraphObserver {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -205,6 +207,10 @@ fn setup_ts_pr_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error:
         "import { calculateTax, TaxLedger } from './tax';\n\n\
          export function finalizeOrder(subtotal: number): number {\n  const ledger = new TaxLedger();\n  const tax = calculateTax(subtotal);\n  ledger.recordEntry(tax);\n  return subtotal + tax;\n}\n",
     )?;
+    fs::write(
+        repo.join("src/unrelated.ts"),
+        "export function calculateTax() { return 0; }\n",
+    )?;
     // Unchanged Python file in the repo: Python grammar must NEVER be loaded.
     fs::write(
         repo.join("scripts/report.py"),
@@ -242,6 +248,12 @@ fn assert_ts_artifact(artifact: &CodeGraphArtifact) -> TestResult {
         .map(|d| (d.kind.as_str(), d.name.as_str()))
         .collect();
     assert!(def_pairs.contains(&("function", "calculateTax")));
+    assert!(
+        !artifact
+            .callers
+            .iter()
+            .any(|edge| edge.caller_path == "src/unrelated.ts")
+    );
     assert!(def_pairs.contains(&("function", "formatTaxRate")));
     assert!(def_pairs.contains(&("class", "TaxLedger")));
     assert!(def_pairs.contains(&("method", "recordEntry")));
@@ -285,7 +297,7 @@ fn typescript_pr_lazy_loads_only_ts_finds_callers_renders_md_and_hits_cache() ->
 
     let observed = Arc::new(Mutex::new(None));
     let cache = InMemoryGatherCache::new();
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     engine.set_gather_cache(cache.clone());
@@ -374,7 +386,7 @@ fn assert_capped_code_graph(
     policy: &Policy<CodePrDomain>,
 ) -> TestResult {
     let capped_observed = Arc::new(Mutex::new(None));
-    let mut capped_engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut capped_engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     let capped_pack = CodeGraphPluginPack::new()
         .with_max_callers(Some(1))
         .with_max_markdown_bytes(Some(180));
@@ -487,7 +499,7 @@ fn extracts_definitions_and_imports_across_all_five_languages() -> TestResult {
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -680,7 +692,7 @@ fn skips_generic_and_short_symbols_and_bounds_callers_per_symbol() -> TestResult
     let (base_sha, head_sha) = setup_generic_symbol_filter_repo(repo)?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(
         CodeGraphPluginPack::new()
             .with_max_callers(Some(10))
@@ -781,7 +793,7 @@ fn render_markdown_bounded_respects_budget_and_utf8_line_boundaries() -> TestRes
 
 #[cfg(feature = "lang-rust")]
 #[test]
-fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestResult {
+fn giant_pr_parses_every_changed_source_file() -> TestResult {
     let tmp = TempDir::new("plugin-code-graph-scale")?;
     let repo = tmp.path();
     init_repo(repo)?;
@@ -797,7 +809,7 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
             format!("pub fn small_fn_{idx:02}() {{}}\n"),
         )?;
     }
-    // Alphabetically last, but highest churn — must be prioritized into the 64-file cap.
+    // Alphabetically last — must still be parsed alongside the 70 small files.
     let mut big_body = String::from("pub fn z_hot_entrypoint() {\n");
     for line in 0..40_usize {
         use std::fmt::Write as _;
@@ -810,7 +822,7 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -824,10 +836,10 @@ fn giant_pr_caps_parsed_source_files_by_churn_and_bounds_grep_calls() -> TestRes
         .map_err(|_| "observed mutex poisoned")?
         .clone()
         .ok_or("missing CodeGraphArtifact")?;
-    assert_eq!(artifact.files.len(), 64);
+    assert_eq!(artifact.files.len(), 71);
     assert!(
         artifact.files.iter().any(|f| f.path == "src/z_hot_file.rs"),
-        "highest-churn file must be kept inside the 64-file cap"
+        "every changed source file must be parsed"
     );
     Ok(())
 }
@@ -921,7 +933,7 @@ fn extracts_callee_signatures_and_referenced_type_definitions_across_files() -> 
     let (base_sha, head_sha) = setup_callee_fixture_repo(repo)?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1043,7 +1055,7 @@ fn explicitly_imported_callee_beats_fifty_method_calls_for_grep_budget() -> Test
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1062,7 +1074,7 @@ fn explicitly_imported_callee_beats_fifty_method_calls_for_grep_budget() -> Test
         .callees
         .iter()
         .find(|c| c.symbol == "zebraCharge")
-        .ok_or("explicitly imported zebraCharge must win a slot in the 48-grep callee budget")?;
+        .ok_or("explicitly imported zebraCharge must resolve among the method-call callees")?;
     assert_eq!(zebra.path, "src/billing.ts");
     assert!(zebra.signature.contains("zebraCharge(cents: number)"));
     Ok(())
@@ -1103,7 +1115,7 @@ fn bracketed_route_paths_extract_hunks_and_callees_cleanly() -> TestResult {
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1215,7 +1227,7 @@ fn extracts_neighboring_method_signatures_in_changed_file_and_renders_them() -> 
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1352,7 +1364,7 @@ fn collects_same_directory_sibling_files_including_bracketed_dirs_and_renders_th
     let (base_sha, head_sha) = setup_siblings_fixture_repo(repo)?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(CodeGraphPluginPack::new())?;
     engine.add_analyzer(LeanGraphObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -1381,6 +1393,8 @@ fn collects_same_directory_sibling_files_including_bracketed_dirs_and_renders_th
             "TokenPermissions.java",
             "UserPermissions.java",
             "ZebraPermissions.java",
+            "helper.ts",
+            "test_permissions.java",
         ]
     );
     assert!(!v2.siblings.iter().any(|s| s == "GroupPermissions.java"));

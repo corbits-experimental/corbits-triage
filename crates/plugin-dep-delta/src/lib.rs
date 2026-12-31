@@ -18,9 +18,9 @@ use triage_proto::PluginPack;
 use triage_proto::artifact::{
     ArtifactBatch, ArtifactBatchBuilder, ArtifactDescriptor, ArtifactSpec, Audience, ContextSection,
 };
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{ContentHash, KeyError, PluginId, PluginVersion};
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{GatherPlugin, RunMeta};
 
 /// Default upper bound on captured manifest `git diff` bytes (32 MiB).
@@ -347,7 +347,7 @@ impl GatherPlugin<CodePrDomain> for DepDeltaGatherer {
     }
 }
 
-/// [`PluginPack`] registering [`DepDeltaGatherer`] onto a [`TriageEngine`].
+/// [`PluginPack`] registering [`DepDeltaGatherer`] onto a [`PluginRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepDeltaPluginPack {
     max_changes: Option<usize>,
@@ -389,7 +389,7 @@ impl DepDeltaPluginPack {
 }
 
 impl PluginPack<CodePrDomain> for DepDeltaPluginPack {
-    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
         engine.add_gather_plugin(
             DepDeltaGatherer::new()?
                 .with_max_changes(self.max_changes)

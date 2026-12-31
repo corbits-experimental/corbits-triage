@@ -5,8 +5,8 @@ pub mod gather;
 
 use triage_git::CodePrDomain;
 use triage_proto::PluginPack;
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
+use triage_proto::registry::PluginRegistry;
 
 pub use flowchart::build_mermaid_flowchart;
 pub use gather::{GitContextGatherPlugin, GitGatherConfig, extract_changed_files};
@@ -43,7 +43,7 @@ impl GitPluginPack {
 }
 
 impl PluginPack<CodePrDomain> for GitPluginPack {
-    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
         engine.add_gather_plugin(GitContextGatherPlugin::new()?.with_config(self.config));
         Ok(())
     }

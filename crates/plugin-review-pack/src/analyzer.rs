@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use triage_git::CodePrDomain;
 use triage_git::artifacts::DiffArtifact;
-use triage_git::domain::{CodeAnchor, PrFindingExt};
-use triage_llm::agent::{AgentLoopConfig, decode_or_repair_json, run_shell_agent_loop};
+use triage_git::domain::{CodeAnchor, CodeFix, PrFindingExt};
 use triage_llm::client::LlmClient;
 use triage_llm::error::LlmError;
+use triage_llm::{AgentLoopConfig, agent_cli};
 use triage_proto::artifact::{ArtifactReader, ContextScope};
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, Finding, RuledOut};
 use triage_proto::hooks::StageError;
@@ -15,22 +15,270 @@ use triage_proto::isolation::Isolation;
 use triage_proto::keys::{ArtifactKey, Fingerprint, KeyError, PluginId, PluginVersion, RuleId};
 use triage_proto::stages::{Analyzer, RunMeta};
 
-use crate::response::{StructuredFinding, decode_analyzer_response};
 use crate::sections::{build_full_system_prompt, build_lean_system_prompt};
-use crate::specs::{AnalyzerSpec, default_signal_kind_for_plugin, has_security_sensitive_paths};
+use crate::specs::{AnalyzerSpec, has_security_sensitive_paths};
 use crate::{PLUGIN_VERSION, SYSTEM_BASE_PROMPT};
 
-const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "\
-Stop exploring once your evidence converges to confirm or rule out findings, and return your final JSON immediately.
-Return one valid JSON object matching this exact schema:
-{\"findings\":[{\"kind\":\"defect|intent_drift|product_risk|churn_bloat\",\"rule\":\"<short-kebab-rule>\",\"title\":\"<short title>\",\"summary\":\"<concise explanation>\",\"severity\":\"info|low|medium|high|critical\",\"confidence_bps\":8500,\"anchor\":{\"path\":\"<repo-relative-path>\",\"start_line\":1,\"end_line\":1},\"evidence\":\"<concrete code, diff, or spec quote>\",\"fixes\":[{\"description\":\"<what fix changes>\",\"replacement\":\"<code replacement>\"}]}],\"ruled_out\":[],\"notes\":[]}
-Return an empty `findings` array when every checked path is sound.";
-const ANALYZER_SCHEMA_HINT: &str = "{\"findings\":[...],\"ruled_out\":[...],\"notes\":[...]} (use empty arrays when there are no confirmed findings)";
+#[derive(Debug)]
+struct Filings(AnalyzerOutput<CodePrDomain>);
+
+// Command and required fields, excluding optional fix advice.
+const FINDING_ARITY: usize = 10;
+
+impl agent_cli::Commands for Filings {
+    fn help(&self) -> &'static str {
+        "finding PATH LINE KIND SEVERITY CONFIDENCE_PERCENT RULE 'TITLE' 'IMPACT' 'EVIDENCE' ['HOW TO FIX' [--replace 'REPLACEMENT CODE']]...
+ruled-out RULE [PATH LINE] 'REASON'
+note 'TEXT'"
+    }
+
+    fn retry_target(&self, args: &[&str]) -> Option<String> {
+        match args {
+            ["finding", ..] if args.len() < FINDING_ARITY => Some("finding".into()),
+            ["finding", ..] => {
+                let [path, line, rule, title] = self.key(args);
+                Some(format!(
+                    "finding {} {} KIND SEVERITY CONFIDENCE_PERCENT {} '{}'",
+                    path.as_deref().unwrap_or("PATH"),
+                    line.as_deref().unwrap_or("LINE"),
+                    rule.as_deref().unwrap_or("RULE"),
+                    title.as_deref().unwrap_or("TITLE")
+                ))
+            }
+            ["ruled-out", rule, ..] if !rule.trim().is_empty() => Some(match ruled_out_at(args) {
+                Some([path, line]) => format!("ruled-out {rule} {path} {line}"),
+                None => format!("ruled-out {rule}"),
+            }),
+            [cmd @ ("ruled-out" | "note"), ..] => Some((*cmd).to_owned()),
+            _ => None,
+        }
+    }
+    fn corrects(&self, original: &[&str], args: &[&str]) -> bool {
+        if original.first() != args.first() {
+            return false;
+        }
+        match original.first() {
+            // A missing positional field shifts everything after it. Accept
+            // insertion of the missing fields without substituting a new issue.
+            Some(&"finding") if original.len() < FINDING_ARITY => {
+                let mut corrected = args.iter().take(FINDING_ARITY);
+                original
+                    .iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .all(|field| corrected.any(|value| value == field))
+            }
+            Some(&"finding") => self
+                .key(original)
+                .into_iter()
+                .zip(self.key(args))
+                .all(|(old, new)| old.is_none() || old == new),
+            Some(&"ruled-out") => {
+                original
+                    .get(1)
+                    .is_none_or(|rule| rule.trim().is_empty() || args.get(1) == Some(rule))
+                    && ruled_out_at(original).is_none_or(|at| ruled_out_at(args) == Some(at))
+            }
+            _ => true,
+        }
+    }
+    fn submit(&mut self, args: &[&str]) -> Result<(), String> {
+        use triage_git::domain::{PrSeverity, PrSignalKind};
+        if args.iter().any(|arg| arg.trim().is_empty()) {
+            return Err("Supply every field.".into());
+        }
+        match args {
+            [
+                "finding",
+                path,
+                line,
+                kind,
+                severity,
+                confidence,
+                rule,
+                title,
+                summary,
+                evidence,
+                fix @ ..,
+            ] => {
+                let anchor = parse_anchor(path, line)?;
+                let kind = match *kind {
+                    "defect" => PrSignalKind::Defect,
+                    "intent_drift" => PrSignalKind::IntentDrift,
+                    "product_risk" => PrSignalKind::ProductRisk,
+                    "churn_bloat" => PrSignalKind::ChurnBloat,
+                    _ => {
+                        return Err("Use defect, intent_drift, product_risk or churn_bloat.".into());
+                    }
+                };
+                let severity = match *severity {
+                    "info" => PrSeverity::Info,
+                    "low" => PrSeverity::Low,
+                    "medium" => PrSeverity::Medium,
+                    "high" => PrSeverity::High,
+                    "critical" => PrSeverity::Critical,
+                    _ => return Err("Use info, low, medium, high or critical.".into()),
+                };
+                let confidence_bps = confidence
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| *n <= 100)
+                    .map(|n| n.saturating_mul(100))
+                    .ok_or("Use a whole confidence percentage from 0 to 100.")?;
+                let rule_id =
+                    normalize_rule_id(&self.0.plugin_id, rule).map_err(|err| err.to_string())?;
+                let fingerprint = match &anchor {
+                    Some(at) => Fingerprint::derive(
+                        &rule_id,
+                        &at.path,
+                        &format!("{}..={}:{title}", at.start_line, at.end_line),
+                    ),
+                    None => Fingerprint::derive(&rule_id, "<unanchored>", title),
+                };
+                let fixes = parse_fixes(fix)?;
+                self.0.findings.push(Finding {
+                    rule_id,
+                    fingerprint,
+                    title: (*title).into(),
+                    summary: (*summary).into(),
+                    confidence_bps,
+                    anchor,
+                    ext: PrFindingExt {
+                        kind,
+                        severity,
+                        evidence: (*evidence).into(),
+                        fixes,
+                    },
+                });
+            }
+            ["ruled-out", rule, at @ .., reason] => {
+                let anchor = match at {
+                    [] => None,
+                    [path, line] => parse_anchor(path, line)?,
+                    _ => return Err(self.help().into()),
+                };
+                self.0.ruled_out.push(RuledOut {
+                    rule_id: normalize_rule_id(&self.0.plugin_id, rule)
+                        .map_err(|err| err.to_string())?,
+                    anchor,
+                    reason: (*reason).into(),
+                });
+            }
+            ["note", text] => self.0.notes.push((*text).into()),
+            ["finding", ..] => {
+                return Err(format!(
+                    "Insert missing fields in order. Include the rule slug between confidence and title. Keep the evidence and fix in separate arguments.\n{}",
+                    self.help()
+                ));
+            }
+            _ => return Err(self.help().into()),
+        }
+        Ok(())
+    }
+}
+
+fn parse_fixes(mut fields: &[&str]) -> Result<Vec<CodeFix>, &'static str> {
+    let mut fixes = Vec::new();
+    while let [description, rest @ ..] = fields {
+        if *description == "--replace" {
+            return Err(
+                "Missing fix description. After RULE supply four separate arguments: 'TITLE' 'IMPACT' 'EVIDENCE' 'HOW TO FIX' before --replace 'CODE'. Each additional edit needs its own description.",
+            );
+        }
+        let (replacement, remaining) = match rest {
+            ["--replace", text, tail @ ..] => (*text, tail),
+            _ => ("", rest),
+        };
+        fields = remaining;
+        fixes.push(CodeFix {
+            description: (*description).into(),
+            replacement: replacement.into(),
+        });
+    }
+    Ok(fixes)
+}
+
+fn repo_path(raw: &str) -> Option<&str> {
+    let path = raw.trim().trim_start_matches("./");
+    (!path.is_empty() && !path.starts_with('/') && path.split('/').all(|part| part != ".."))
+        .then_some(path)
+}
+
+// LINE is one positive line or an inclusive START-END range.
+fn line_range(raw: &str) -> Option<(u32, u32)> {
+    let (start, end) = raw.split_once('-').unwrap_or((raw, raw));
+    let (start, end): (u32, u32) = (start.parse().ok()?, end.parse().ok()?);
+    (0 < start && start <= end).then_some((start, end))
+}
+
+// `- -` as PATH LINE files without an anchor.
+fn parse_anchor(path: &str, line: &str) -> Result<Option<CodeAnchor>, &'static str> {
+    if (path, line) == ("-", "-") {
+        return Ok(None);
+    }
+    let path = repo_path(path).ok_or("Use a repository-relative path.")?;
+    let (start_line, end_line) =
+        line_range(line).ok_or("Use a positive line number or START-END range.")?;
+    Ok(Some(CodeAnchor {
+        path: path.into(),
+        start_line,
+        end_line,
+    }))
+}
+
+// Canonical PATH and LINE for retry matching. An invalid field is None.
+fn anchor_key(path: &str, line: &str) -> [Option<String>; 2] {
+    [
+        repo_path(path).map(str::to_owned),
+        match line_range(line) {
+            Some((start, end)) if start == end => Some(start.to_string()),
+            Some((start, end)) => Some(format!("{start}-{end}")),
+            None => ((path, line) == ("-", "-")).then(|| line.to_owned()),
+        },
+    ]
+}
+
+// A valid anchor identifies a rejected ruled-out. Otherwise the words may
+// belong to an unquoted reason, so they stay editable.
+fn ruled_out_at(args: &[&str]) -> Option<[String; 2]> {
+    let [_, _, path, line, _] = args else {
+        return None;
+    };
+    let [Some(path), Some(line)] = anchor_key(path, line) else {
+        return None;
+    };
+    Some([path, line])
+}
+
+impl Filings {
+    // Match the same fields as the saved fingerprint. Absent or invalid
+    // fields stay editable, e.g. line zero can be replaced by a real line.
+    fn key(&self, args: &[&str]) -> [Option<String>; 4] {
+        let field = |i: usize| args.get(i).copied().filter(|s| !s.trim().is_empty());
+        let [path, line] = anchor_key(field(1).unwrap_or_default(), field(2).unwrap_or_default());
+        [
+            path,
+            line,
+            field(6)
+                .and_then(|s| normalize_rule_id(&self.0.plugin_id, s).ok())
+                .map(|r| r.to_string()),
+            field(7).map(str::to_owned),
+        ]
+    }
+}
+
+const ANALYZER_OUTPUT_INSTRUCTIONS: &str = "Review the numbered patch in the map. If absent, combine the map's git diff, relevant numbered source and caller search in the same shell command.
+Use your assigned lens. For a self-contained change, your first shell command should submit confirmed findings or run triage done if none apply. Investigate further whenever you can name missing evidence that could change that decision. Do not rediscover the checkout or repeat supplied checks.
+KIND is defect, intent_drift, product_risk or churn_bloat. SEVERITY is info, low, medium, high or critical. After the confidence number include a short RULE slug and four quoted arguments: 'TITLE' 'IMPACT' 'EVIDENCE' 'HOW TO FIX'. Evidence explains what proves the problem. Put the suggested action in HOW TO FIX, even for a prose-only fix.
+LINE is a number or START-END in the checked-out file. Use - - for no location. When the fix fits one contiguous span, include --replace with the exact indented lines to insert. This overwrites the entire span.
+If replacing line 12 alone, use 12. Leave enclosing declarations outside the edit.
+If rewriting a block on lines 12 through 18, use 12-18 even when the new block has a different length. Using 12 would leave lines 13 through 18 running again. Check the result with the untouched lines above and below. If unsure, describe the fix without --replace.
+Example for changing only line 12 inside a function:
+triage finding src/unit.rs 12 defect high 95 wrong-unit 'Wait uses seconds' 'The job waits 1000 times too long' 'wait_ms is passed to from_secs' 'Use milliseconds' --replace '    sleep(Duration::from_millis(wait_ms));' && triage done";
 const FALLBACK_RULE_NAME: &str = "finding";
 const FALLBACK_USER_PROMPT: &str =
-    "Inspect the pull request diff and return a structured JSON review response.";
+    "Inspect the pull request diff and file confirmed findings with triage.";
 
-/// Reusable data-driven Stage 3 [`Analyzer`] backed by [`run_shell_agent_loop`].
+/// Reusable data-driven Stage 3 [`Analyzer`] backed by [`agent_cli::run`].
 #[derive(Debug, Clone)]
 pub struct ShellAgentAnalyzer {
     plugin_id: PluginId,
@@ -127,6 +375,7 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
                     self.spec.name
                 )],
                 skipped: true,
+                incomplete: None,
             });
         }
         let system_prompt = self.build_system_prompt(&diff.payload, artifacts)?;
@@ -144,59 +393,39 @@ impl Analyzer<CodePrDomain> for ShellAgentAnalyzer {
         } else {
             format!("{base_prompt}\n\n{ANALYZER_OUTPUT_INSTRUCTIONS}")
         };
-        let agent_result = run_shell_agent_loop(
-            self.client.as_ref(),
-            self.isolation.as_ref(),
+        let (Filings(mut output), stopped) = agent_cli::run(
+            Arc::clone(&self.client),
+            Arc::clone(&self.isolation),
             &system_prompt,
             &user_prompt,
             &self.config,
+            Filings(AnalyzerOutput {
+                plugin_id: self.id(),
+                plugin_version: self.version(),
+                execution_mode: ExecutionMode::Agentic,
+                findings: Vec::new(),
+                ruled_out: Vec::new(),
+                notes: Vec::new(),
+                skipped: false,
+                incomplete: None,
+            }),
         )
-        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "loop failed", &err))?;
+        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "CLI failed", &err))?;
+        if let Some(error) = stopped {
+            if output.findings.is_empty() {
+                return Err(map_analyzer_llm_error(
+                    &self.plugin_id,
+                    "did not complete",
+                    &error,
+                ));
+            }
+            output.incomplete = Some(format!(
+                "Review interrupted after {} filing(s). Recheck this analyzer. {error}",
+                output.findings.len()
+            ));
+        }
 
-        let (decoded, _) = decode_or_repair_json(
-            self.client.as_ref(),
-            &agent_result.messages,
-            &agent_result.content,
-            &self.config,
-            ANALYZER_SCHEMA_HINT,
-            |raw| decode_analyzer_response(raw).map_err(|e| e.to_string()),
-        )
-        .map_err(|err| map_analyzer_llm_error(&self.plugin_id, "returned invalid JSON", &err))?;
-
-        let findings = decoded
-            .findings
-            .into_iter()
-            .map(|item| map_finding(&self.plugin_id, item))
-            .collect::<Result<Vec<_>, _>>()?;
-        let ruled_out = decoded
-            .ruled_out
-            .into_iter()
-            .map(|item| {
-                Ok::<_, KeyError>(RuledOut {
-                    rule_id: normalize_rule_id(&self.plugin_id, &item.rule)?,
-                    anchor: item.anchor,
-                    reason: item.reason,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut notes = vec![format!(
-            "{}: {} turn(s), {} shell command(s), {} finding(s)",
-            self.spec.name,
-            agent_result.turns,
-            agent_result.commands.len(),
-            findings.len()
-        )];
-        notes.extend(decoded.notes);
-        Ok(AnalyzerOutput {
-            plugin_id: self.id(),
-            plugin_version: self.version(),
-            execution_mode: ExecutionMode::Agentic,
-            findings,
-            ruled_out,
-            notes,
-            skipped: false,
-        })
+        Ok(output)
     }
 }
 
@@ -223,41 +452,6 @@ fn map_analyzer_llm_error(plugin_id: &PluginId, context: &str, err: &LlmError) -
     } else {
         StageError::execution("analyze", msg)
     }
-}
-
-fn map_finding(
-    plugin_id: &PluginId,
-    item: StructuredFinding,
-) -> Result<Finding<CodePrDomain>, KeyError> {
-    let rule_id = normalize_rule_id(plugin_id, &item.rule)?;
-    let (scope, location) = match &item.anchor {
-        Some(CodeAnchor {
-            path,
-            start_line,
-            end_line,
-        }) => (
-            path.as_str(),
-            format!("{start_line}..={end_line}:{}", item.title),
-        ),
-        None => ("<unanchored>", item.title.clone()),
-    };
-    let kind = item
-        .kind
-        .unwrap_or_else(|| default_signal_kind_for_plugin(plugin_id.as_str()));
-    Ok(Finding {
-        fingerprint: Fingerprint::derive(&rule_id, scope, &location),
-        rule_id,
-        title: item.title,
-        summary: item.summary,
-        anchor: item.anchor,
-        confidence_bps: item.confidence_bps,
-        ext: PrFindingExt {
-            kind,
-            severity: item.severity,
-            evidence: item.evidence,
-            fixes: item.fixes,
-        },
-    })
 }
 
 /// Normalizes an LLM-emitted rule name into a valid `<plugin_id>/<rule>` [`RuleId`].

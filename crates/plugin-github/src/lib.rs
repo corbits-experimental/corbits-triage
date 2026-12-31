@@ -6,8 +6,8 @@ pub mod router;
 
 use triage_git::CodePrDomain;
 use triage_proto::PluginPack;
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
+use triage_proto::registry::PluginRegistry;
 
 pub use planner::GitHubActionPlanner;
 pub use ratchet::AnchorAndVerdictRatchetHook;
@@ -51,7 +51,7 @@ impl GitHubPluginPack {
 }
 
 impl PluginPack<CodePrDomain> for GitHubPluginPack {
-    fn register(self, engine: &mut TriageEngine<CodePrDomain>) -> Result<(), StageError> {
+    fn register(self, engine: &mut PluginRegistry<CodePrDomain>) -> Result<(), StageError> {
         engine
             .brief_hooks
             .add_post(AnchorAndVerdictRatchetHook::new());

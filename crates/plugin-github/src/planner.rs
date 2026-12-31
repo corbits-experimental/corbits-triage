@@ -91,11 +91,20 @@ fn format_inline_body(bf: &BriefFinding<CodePrDomain>) -> String {
         let _ = write!(out, "\n\nEvidence: {}", f.ext.evidence);
     }
     for fix in &f.ext.fixes {
-        let _ = write!(
-            out,
-            "\n\nSuggested fix ({}):\n```suggestion\n{}\n```",
-            fix.description, fix.replacement
-        );
+        // A GitHub `suggestion` block with no content proposes deleting the anchored
+        // lines, so a fix without replacement text is rendered as prose instead.
+        if fix.replacement.trim().is_empty() {
+            let description = fix.description.trim();
+            if !description.is_empty() {
+                let _ = write!(out, "\n\nSuggested fix: {description}");
+            }
+        } else {
+            let _ = write!(
+                out,
+                "\n\nSuggested fix ({}):\n```suggestion\n{}\n```",
+                fix.description, fix.replacement
+            );
+        }
     }
     out
 }
@@ -374,12 +383,12 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
 
         let (visible_count, actionable_count) =
             count_visible_and_actionable(self.visibility, &brief.findings);
-        let has_failed_analyzers = !brief.failed_analyzers.is_empty();
+        let incomplete = brief.incomplete.is_some() || !brief.failed_analyzers.is_empty();
 
         if ext.emit_ci_check {
             let conclusion = if brief.blocking {
                 CiConclusion::Failure
-            } else if has_failed_analyzers {
+            } else if incomplete {
                 CiConclusion::ActionRequired
             } else {
                 match brief.outcome {
@@ -388,7 +397,9 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
                     PrOutcome::RouteToPerson { .. } => CiConclusion::ActionRequired,
                 }
             };
-            let check_summary = if has_failed_analyzers {
+            let check_summary = if brief.incomplete.is_some() {
+                "Brief incomplete. Review the evidence or rerun Brief.".into()
+            } else if !brief.failed_analyzers.is_empty() {
                 format!(
                     "{} (visible findings: {visible_count}, failed analyzers: {})",
                     format_outcome_line(&brief.outcome, brief.blocking),
@@ -417,7 +428,7 @@ impl ActionPlanner<CodePrDomain> for GitHubActionPlanner {
             && brief.outcome == PrOutcome::Pass
             && !brief.blocking
             && actionable_count == 0
-            && !has_failed_analyzers
+            && !incomplete
         {
             push_candidate(
                 &mut plan,

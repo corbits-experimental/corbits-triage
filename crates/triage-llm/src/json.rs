@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,7 +13,6 @@ use crate::client::{
 };
 use crate::error::LlmError;
 
-const MAX_OBJECT_SCAN_ATTEMPTS: usize = 64;
 const MAX_REASONING_ONLY_BYTES: usize = 512 * 1024;
 const MAX_SSE_CHUNKS: usize = 250_000;
 const MAX_SSE_LINES: usize = 1_000_000;
@@ -386,6 +384,7 @@ pub fn is_empty_sse_stream_error(err: &LlmError) -> bool {
     matches!(err, LlmError::JsonParse { detail, .. } if detail == EMPTY_SSE_STREAM_ERROR)
 }
 
+#[cfg(any(feature = "native", test))]
 pub(crate) fn parse_shell_command_args(raw: &str) -> Result<String, String> {
     serde_json::from_str::<ShellArgs<'_>>(raw)
         .map(|args| args.command.into_owned())
@@ -607,148 +606,6 @@ fn extract_api_error_message(val: &Value) -> String {
 
 fn serde_parse_err(err: &serde_json::Error) -> LlmError {
     LlmError::json_parse(0, err.to_string())
-}
-
-fn is_valid_json(input: &str) -> bool {
-    serde_json::from_str::<IgnoredAny>(input).is_ok()
-}
-
-struct ScannedJsonCandidates<'a> {
-    tagged_valid: Vec<&'a str>,
-    other_valid: Vec<&'a str>,
-    objects: Vec<&'a str>,
-    json_fallback: Option<&'a str>,
-    any_fallback: Option<&'a str>,
-}
-
-fn scan_json_candidates(trimmed: &str) -> ScannedJsonCandidates<'_> {
-    let mut out = ScannedJsonCandidates {
-        tagged_valid: Vec::new(),
-        other_valid: Vec::new(),
-        objects: Vec::new(),
-        json_fallback: None,
-        any_fallback: None,
-    };
-    let mut offset = 0;
-    let mut open_fence: Option<(usize, usize, bool)> = None;
-    while let Some(rest) = trimmed.get(offset..).filter(|s| !s.is_empty()) {
-        let (raw_line, next_offset) = match rest.split_once('\n') {
-            Some((line, _)) => (line, offset.saturating_add(line.len()).saturating_add(1)),
-            None => (rest, trimmed.len()),
-        };
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
-        let tick_count = line.bytes().take_while(|&b| b == b'`').count();
-        if let Some((body_start, open_len, is_json_tag)) = open_fence {
-            if tick_count >= open_len && line.len() == tick_count {
-                let body = trimmed.get(body_start..offset).map_or("", str::trim);
-                if !body.is_empty() {
-                    if is_valid_json(body) {
-                        if is_json_tag {
-                            out.tagged_valid.push(body);
-                        } else {
-                            out.other_valid.push(body);
-                        }
-                    } else {
-                        if is_json_tag {
-                            out.json_fallback = Some(body);
-                        }
-                        out.any_fallback = Some(body);
-                    }
-                }
-                open_fence = None;
-            }
-        } else if tick_count >= 3
-            && let Some(tag_raw) = line.get(tick_count..)
-            && !tag_raw.contains('`')
-        {
-            open_fence = Some((
-                next_offset,
-                tick_count,
-                tag_raw.trim().eq_ignore_ascii_case("json"),
-            ));
-        }
-        offset = next_offset;
-    }
-
-    let mut prev_end = 0_usize;
-    let mut attempts = 0_usize;
-    for (start, _) in trimmed.match_indices('{') {
-        if start < prev_end {
-            continue;
-        }
-        if attempts >= MAX_OBJECT_SCAN_ATTEMPTS {
-            break;
-        }
-        attempts = attempts.saturating_add(1);
-        if let Some(slice) = trimmed.get(start..) {
-            let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<IgnoredAny>();
-            if matches!(stream.next(), Some(Ok(_)))
-                && let Some(found) = slice.get(..stream.byte_offset())
-            {
-                out.objects.push(found);
-                prev_end = start.saturating_add(stream.byte_offset());
-            }
-        }
-    }
-    out
-}
-
-/// Returns valid JSON candidates extracted from `raw` in preference order.
-///
-/// Tiers are the whole response, `json`-tagged fenced blocks, other fenced blocks, then top-level
-/// objects, ordered newest-first within each tier so final revisions win while trailing examples are skipped.
-#[must_use]
-pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
-    let trimmed = raw.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && is_valid_json(trimmed) {
-        return vec![trimmed];
-    }
-    let scanned = scan_json_candidates(trimmed);
-    let mut candidates = Vec::with_capacity(
-        scanned
-            .tagged_valid
-            .len()
-            .saturating_add(scanned.other_valid.len())
-            .saturating_add(scanned.objects.len()),
-    );
-    for slice in scanned
-        .tagged_valid
-        .into_iter()
-        .rev()
-        .chain(scanned.other_valid.into_iter().rev())
-        .chain(scanned.objects.into_iter().rev())
-    {
-        if !candidates.contains(&slice) {
-            candidates.push(slice);
-        }
-    }
-    candidates
-}
-
-/// Extracts the JSON payload from a model response that may wrap JSON in a markdown
-/// code fence (3+ backticks) or surround it with preamble or postamble prose.
-#[must_use]
-pub fn strip_json_code_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && is_valid_json(trimmed) {
-        return trimmed;
-    }
-    let scanned = scan_json_candidates(trimmed);
-    if let Some(found) = scanned
-        .tagged_valid
-        .last()
-        .copied()
-        .or_else(|| scanned.other_valid.last().copied())
-    {
-        return found;
-    }
-    scanned
-        .objects
-        .last()
-        .copied()
-        .or(scanned.json_fallback)
-        .or(scanned.any_fallback)
-        .unwrap_or(trimmed)
 }
 
 #[cfg(test)]
@@ -1159,117 +1016,6 @@ mod tests {
             decode_chat_response(err_json),
             Err(LlmError::ApiError { body, .. }) if body == "rate limit exceeded"
         ));
-    }
-
-    #[test]
-    fn strip_json_code_fence_and_bool_values_parse_cleanly() -> TestResult {
-        let fenced = "```json\n{\"ok\":true,\"skip\":false}\n```";
-        let parsed: Value = serde_json::from_str(strip_json_code_fence(fenced))?;
-        assert_eq!(parsed.pointer("/ok").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            parsed.pointer("/skip").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(strip_json_code_fence("  {\"plain\":1}  "), "{\"plain\":1}");
-        Ok(())
-    }
-
-    #[test]
-    fn strip_json_code_fence_extracts_fenced_and_raw_json_with_prose() -> TestResult {
-        let with_preamble = "Here are my findings:\n```json\n{\"notes\":[\"clean\"]}\n```\nDone.";
-        let parsed: Value = serde_json::from_str(strip_json_code_fence(with_preamble))?;
-        assert_eq!(
-            parsed.pointer("/notes/0").and_then(Value::as_str),
-            Some("clean")
-        );
-
-        let raw_with_prose = "Summary (see fn foo() { bar }):\n{\"notes\":[\"raw\"]}\nAll set.";
-        let raw_parsed: Value = serde_json::from_str(strip_json_code_fence(raw_with_prose))?;
-        assert_eq!(
-            raw_parsed.pointer("/notes/0").and_then(Value::as_str),
-            Some("raw")
-        );
-
-        let inline_backticks = "{\"notes\":[\"```rs fn ok() {} ```\"]}";
-        let inline_parsed: Value = serde_json::from_str(strip_json_code_fence(inline_backticks))?;
-        assert_eq!(
-            inline_parsed.pointer("/notes/0").and_then(Value::as_str),
-            Some("```rs fn ok() {} ```")
-        );
-
-        // 4-backtick fence containing inner 3-backtick code examples.
-        let four_ticks = "Analysis:\n````json\n{\"notes\":[\"```rs\\nfn x() {}\\n```\"]}\n````\n";
-        let four_parsed: Value = serde_json::from_str(strip_json_code_fence(four_ticks))?;
-        assert_eq!(
-            four_parsed.pointer("/notes/0").and_then(Value::as_str),
-            Some("```rs\nfn x() {}\n```")
-        );
-
-        // Prefer the last valid JSON block/object when preamble prose contains an inline JSON snippet.
-        let preamble_snippet =
-            "Checked {\"probe\":true} earlier.\nFinal output:\n{\"findings\":[{\"id\":1}]}\n";
-        let last_obj: Value = serde_json::from_str(strip_json_code_fence(preamble_snippet))?;
-        assert_eq!(
-            last_obj.pointer("/findings/0/id").and_then(Value::as_u64),
-            Some(1)
-        );
-
-        let multi_fence =
-            "First:\n```json\n{\"draft\":1}\n```\nFinal:\n```json\n{\"final\":2}\n```";
-        let last_fence: Value = serde_json::from_str(strip_json_code_fence(multi_fence))?;
-        assert_eq!(
-            last_fence.pointer("/final").and_then(Value::as_u64),
-            Some(2)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn extract_json_candidates_prefers_last_matching_block_and_skips_trailing_example() {
-        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
-        struct ReviewOutput {
-            findings: Vec<String>,
-        }
-
-        let pick_matching = |raw: &str| -> Option<ReviewOutput> {
-            extract_json_candidates(raw)
-                .into_iter()
-                .find_map(|c| serde_json::from_str::<ReviewOutput>(c).ok())
-        };
-
-        // Draft matching block followed by a revised matching block must select the LAST block.
-        let draft_then_final = "\
-Draft:
-```json
-{\"findings\":[\"draft-bug\"]}
-```
-Revised final output:
-```json
-{\"findings\":[\"final-bug\"]}
-```";
-        assert_eq!(
-            pick_matching(draft_then_final),
-            Some(ReviewOutput {
-                findings: vec!["final-bug".to_owned()],
-            })
-        );
-
-        // Matching block followed by a trailing non-matching example skips the trailing example.
-        let matching_then_example = "\
-Review output:
-```json
-{\"findings\":[\"real-bug\"]}
-```
-Example config:
-```json
-{\"port\":8080}
-```";
-        assert_eq!(
-            pick_matching(matching_then_example),
-            Some(ReviewOutput {
-                findings: vec!["real-bug".to_owned()],
-            })
-        );
     }
 
     #[test]

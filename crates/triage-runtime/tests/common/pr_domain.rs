@@ -63,7 +63,7 @@ pub(crate) enum PrTrigger {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PrReviewContext {
     pub repo: String,
     pub pr_number: u64,
@@ -108,7 +108,7 @@ pub(crate) struct PrFindingExt {
     pub fixes: Vec<CodeFix>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PrOutcome {
     Pass,
     AuthorFix,
@@ -153,7 +153,7 @@ impl Default for PrPolicyExt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PrPolicyPatch {
     MaxInlineComments(Option<u32>),
 }
@@ -173,14 +173,14 @@ pub(crate) fn apply_pr_policy_patch(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CiConclusion {
     Success,
     Neutral,
     ActionRequired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PrOutboundAction {
     GitHubInline {
         path: String,
@@ -630,6 +630,7 @@ impl Analyzer<PrDomain> for PureStaticAnalyzer {
             ruled_out: Vec::new(),
             notes: vec!["deterministic scan over Lean DiffHunksPayload".to_owned()],
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -763,6 +764,7 @@ impl Analyzer<PrDomain> for SimulatedAgenticAnalyzer {
                 tickets.payload.tickets.len(),
             )],
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -831,6 +833,7 @@ impl BriefSynthesizer<PrDomain> for PrBriefSynthesizer {
         };
 
         Ok(Brief {
+            incomplete: None,
             blocking,
             outcome,
             summary,

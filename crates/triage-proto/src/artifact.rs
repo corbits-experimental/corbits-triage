@@ -19,7 +19,7 @@ pub enum Audience {
 }
 
 /// Access scope granted to an [`ArtifactReader`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ContextScope {
     LeanOnly,
     Full,
@@ -132,7 +132,7 @@ pub struct ArtifactRecord<T> {
 }
 
 /// Error returned by artifact batch, bundle, or store operations.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum StoreError {
     #[error("invalid artifact key: {0}")]
     InvalidKey(#[from] KeyError),
@@ -269,7 +269,7 @@ fn validate_stored_blob(
 }
 
 /// Per-plugin artifact output batch produced by [`crate::stages::GatherPlugin::gather`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactBatch {
     producer: PluginId,
     entries: Vec<StoredBlob>,

@@ -20,16 +20,17 @@ use triage_proto::artifact::{
 use triage_proto::domain::{
     AnalyzerOutput, ExecutionMode, Finding, GateMode, Policy, RuleMode, RulePolicy,
 };
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{
     ArtifactKey, Fingerprint, KeyError, PluginId, PluginVersion, RevisionKey, RuleId, RunId,
     SubjectKey,
 };
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{
     ActionVisibility, Analyzer, AnchorPlacement, Brief, BriefFinding, BriefStageInput,
     BriefSynthesizer, GatherPlugin, ReadOnlyContext, RouteCommand, RunMeta, SuppressionReason,
 };
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -226,11 +227,13 @@ impl Analyzer<CodePrDomain> for StaticAnalyzer {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
 
 struct StubSynthesizer {
+    incomplete: Option<String>,
     initial_blocking: bool,
     initial_outcome: PrOutcome,
     summary: String,
@@ -239,6 +242,7 @@ struct StubSynthesizer {
 impl StubSynthesizer {
     fn pass() -> Self {
         Self {
+            incomplete: None,
             initial_blocking: false,
             initial_outcome: PrOutcome::Pass,
             summary: "Automated review completed.".to_owned(),
@@ -266,6 +270,7 @@ impl BriefSynthesizer<CodePrDomain> for StubSynthesizer {
             })
             .collect();
         Ok(Brief {
+            incomplete: self.incomplete.clone(),
             blocking: self.initial_blocking,
             outcome: self.initial_outcome.clone(),
             summary: self.summary.clone(),
@@ -347,8 +352,8 @@ fn build_engine(
     include_flowchart_artifact: bool,
     synth: StubSynthesizer,
     pack: GitHubPluginPack,
-) -> Result<TriageEngine<CodePrDomain>, Box<dyn std::error::Error>> {
-    let engine = TriageEngine::minimal(GitHubEventRouter::new())
+) -> Result<PluginRegistry<CodePrDomain>, Box<dyn std::error::Error>> {
+    let engine = PluginRegistry::minimal(GitHubEventRouter::new())
         .with_gather_plugin(FixtureGather {
             plugin_id: PluginId::parse("triage.git")?,
             version: PluginVersion::parse("1.0.0")?,
@@ -406,7 +411,7 @@ fn subject_format_and_parse_round_trip() -> TestResult {
 #[test]
 fn routes_pr_opened_synchronized_and_review_comments() -> TestResult {
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
-    let engine = TriageEngine::minimal(GitHubPluginPack::router());
+    let engine = PluginRegistry::minimal(GitHubPluginPack::router());
 
     let opened = engine.handle_trigger(
         PrTrigger::PrOpened(Box::new(sample_pr_event("run-open")?)),
@@ -482,7 +487,7 @@ fn routes_pr_opened_synchronized_and_review_comments() -> TestResult {
 #[test]
 fn routes_slack_mention_and_cron_tick_bypassing_pr_review() -> TestResult {
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
-    let engine = TriageEngine::minimal(GitHubEventRouter::new());
+    let engine = PluginRegistry::minimal(GitHubEventRouter::new());
 
     let slack = engine.handle_trigger(
         PrTrigger::ChatMention(ChatMentionEvent {
@@ -602,7 +607,7 @@ fn ratchet_validates_anchors_propagates_store_error_and_protects_hidden_findings
         brief.open_questions
     );
 
-    let mut bad_engine = TriageEngine::minimal(GitHubEventRouter::new())
+    let mut bad_engine = PluginRegistry::minimal(GitHubEventRouter::new())
         .with_gather_plugin(WrongSchemaDiffGather {
             plugin_id: PluginId::parse("triage.git")?,
             version: PluginVersion::parse("1.0.0")?,
@@ -636,6 +641,7 @@ fn advisory_only_never_sets_blocking_true() -> TestResult {
             ..PrPolicyExt::default()
         });
     let synth_blocking = StubSynthesizer {
+        incomplete: None,
         initial_blocking: true,
         initial_outcome: PrOutcome::AuthorFix,
         summary: "Test".to_owned(),
@@ -1001,6 +1007,39 @@ fn auto_merge_emits_on_zero_visible_findings_pass() -> TestResult {
             ..
         }
     )));
+
+    let stopped = build_engine(
+        Vec::new(),
+        false,
+        StubSynthesizer {
+            incomplete: Some("interrupted".into()),
+            ..StubSynthesizer::pass()
+        },
+        GitHubPluginPack::new(),
+    )?
+    .handle_trigger(
+        PrTrigger::PrOpened(Box::new(sample_pr_event("incomplete-brief")?)),
+        &auto_merge_policy,
+    )?;
+    let review = stopped.reviews.first().ok_or("missing review")?;
+    let actions = &review.action_gate.as_ref().ok_or("missing gate")?.emitted;
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. })),
+        "{actions:?}"
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        PrOutboundAction::CheckRun {
+            conclusion: CiConclusion::ActionRequired,
+            ..
+        }
+    )));
+    assert!(matches!(
+        review.brief.as_ref().ok_or("missing brief")?.outcome,
+        PrOutcome::RouteToPerson { .. }
+    ));
     Ok(())
 }
 
@@ -1220,6 +1259,7 @@ fn auto_merge_blocked_by_actionable_findings_or_route_to_person() -> TestResult 
         Vec::new(),
         false,
         StubSynthesizer {
+            incomplete: None,
             initial_blocking: false,
             initial_outcome: PrOutcome::RouteToPerson {
                 owner: "@sec-team".to_owned(),
@@ -1404,7 +1444,7 @@ fn mermaid_flowchart_embedding_honors_policy_and_artifact_presence() -> TestResu
 
 #[test]
 fn slack_direct_outbound_respects_shadow_only_gate_mode() -> TestResult {
-    let engine = TriageEngine::minimal(GitHubEventRouter::new());
+    let engine = PluginRegistry::minimal(GitHubEventRouter::new());
     let shadow_policy = Policy::<CodePrDomain>::new(GateMode::ShadowOnly);
     let slack = engine.handle_trigger(
         PrTrigger::ChatMention(ChatMentionEvent {
@@ -1496,8 +1536,9 @@ fn blocking_true_with_pass_outcome_blocks_auto_merge() -> TestResult {
         auto_merge_on_clean: true,
         ..PrPolicyExt::default()
     });
-    let engine = TriageEngine::minimal(GitHubEventRouter::new())
+    let engine = PluginRegistry::minimal(GitHubEventRouter::new())
         .with_brief_synthesizer(StubSynthesizer {
+            incomplete: None,
             initial_blocking: true,
             initial_outcome: PrOutcome::Pass,
             summary: "Externally marked blocking.".to_owned(),
@@ -1537,7 +1578,7 @@ fn flowchart_artifact_store_error_propagates_from_action_planner() -> TestResult
         include_flowchart: true,
         ..PrPolicyExt::default()
     });
-    let engine = TriageEngine::minimal(GitHubEventRouter::new())
+    let engine = PluginRegistry::minimal(GitHubEventRouter::new())
         .with_gather_plugin(WrongSchemaFlowchartGather {
             plugin_id: PluginId::parse("triage.git")?,
             version: PluginVersion::parse("1.0.0")?,
@@ -1604,7 +1645,7 @@ fn router_caps_reviews_above_max_review_rounds_with_human_handoff() -> TestResul
         max_review_rounds: Some(2),
         ..PrPolicyExt::default()
     });
-    let engine = TriageEngine::minimal(GitHubPluginPack::router());
+    let engine = PluginRegistry::minimal(GitHubPluginPack::router());
 
     let mut round2_event = sample_pr_event("run-round-2")?;
     round2_event.context.review_round = 2;
@@ -1647,6 +1688,7 @@ fn partial_review_with_author_fix_keeps_action_required_check_run() -> TestResul
         Some(CodeAnchor::single_line("src/lib.rs", 5)),
     )?;
     let brief = Brief {
+        incomplete: None,
         blocking: false,
         outcome: PrOutcome::AuthorFix,
         summary: "Partial review with one defect.".to_owned(),

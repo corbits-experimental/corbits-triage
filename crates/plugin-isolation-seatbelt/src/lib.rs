@@ -24,6 +24,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = usize::MAX;
 #[derive(Debug, Clone)]
 pub struct MacOsSeatbeltIsolation {
     repo_root: PathBuf,
+    cli: Option<triage_process::AgentCli>,
     cwd: PathBuf,
     scratch: std::sync::Arc<triage_process::Scratch>,
     timeout: Duration,
@@ -31,6 +32,13 @@ pub struct MacOsSeatbeltIsolation {
 }
 
 impl MacOsSeatbeltIsolation {
+    /// Make the installed agent executable available to shell commands.
+    #[must_use]
+    pub fn with_cli(mut self, binary: PathBuf, socket: fn() -> Option<PathBuf>) -> Self {
+        self.cli = Some(triage_process::AgentCli { binary, socket });
+        self
+    }
+
     /// Creates an isolation adapter rooted at the canonical directory of `repo_root`.
     ///
     /// # Errors
@@ -61,6 +69,7 @@ impl MacOsSeatbeltIsolation {
         Ok(Self {
             cwd: canonical.clone(),
             repo_root: canonical,
+            cli: None,
             scratch: std::sync::Arc::new(triage_process::Scratch::new()?),
             timeout: DEFAULT_SHELL_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -138,6 +147,21 @@ impl MacOsSeatbeltIsolation {
             );
         }
 
+        let mut cli_rules = String::new();
+        if let Some(cli) = &self.cli {
+            let binary = escape_sbpl_path(&cli.binary)?;
+            let _ = writeln!(
+                cli_rules,
+                "(allow file-read* file-map-executable (literal \"{binary}\"))"
+            );
+            if let Some(socket) = (cli.socket)() {
+                let path = escape_sbpl_path(&socket)?;
+                let _ = writeln!(
+                    cli_rules,
+                    "(allow network-outbound (remote unix-socket (path \"{path}\")))"
+                );
+            }
+        }
         Ok(format!(
             "(version 1)\n\
              (deny default)\n\
@@ -182,7 +206,7 @@ impl MacOsSeatbeltIsolation {
                (literal \"/dev/zero\"))\n\
              (deny file-write* (subpath \"{escaped_root}\"))\n\
              {extra_write_denies}\
-             (deny network*)\n"
+             (deny network*)\n{cli_rules}"
         ))
     }
 }
@@ -315,8 +339,8 @@ mod macos {
         ensure_seatbelt_available()?;
 
         let profile = sandbox.build_seatbelt_profile()?;
-        let spawned = Command::new(SANDBOX_EXEC_PATH)
-            .args(["-p", &profile, "/bin/sh", "-c", command])
+        let mut cmd = Command::new(SANDBOX_EXEC_PATH);
+        cmd.args(["-p", &profile, "/bin/sh", "-c", command])
             .current_dir(cwd)
             .env_clear()
             .env("PATH", SANDBOX_PATH)
@@ -327,7 +351,11 @@ mod macos {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
+            .process_group(0);
+        if let Some(cli) = &sandbox.cli {
+            cli.configure(&mut cmd, SANDBOX_PATH)?;
+        }
+        let spawned = cmd
             .spawn()
             .map_err(|err| IsolationError::Io(format!("failed to spawn sandbox-exec: {err}")))?;
 

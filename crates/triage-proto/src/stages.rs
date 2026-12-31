@@ -3,6 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
 use crate::artifact::{
     ArtifactBatch, ArtifactBundle, ArtifactDescriptor, ArtifactMeta, ArtifactReader, ContextScope,
     TypedBlobStore,
@@ -60,7 +63,11 @@ pub trait EventRouter<D: TriageDomain>: Send + Sync {
 // ---------------- Shared Run Contexts ----------------
 
 /// Immutable metadata for an active review run shared across Gather and Analyze.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::ReviewContext: Serialize",
+    deserialize = "D::ReviewContext: DeserializeOwned"
+))]
 pub struct RunMeta<D: TriageDomain> {
     pub run_id: RunId,
     pub subject: SubjectKey,
@@ -138,7 +145,7 @@ impl<D: TriageDomain> ReadOnlyContext<D> {
 // ---------------- Stage 2: Gather ----------------
 
 /// Result metadata for one Gather plugin invocation (freshly computed or cached).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatherCallOutput {
     pub plugin_id: PluginId,
     pub plugin_version: PluginVersion,
@@ -147,7 +154,7 @@ pub struct GatherCallOutput {
 }
 
 /// Aggregate Stage 2 output containing one [`GatherCallOutput`] per plugin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatherStageOutput {
     pub calls: Vec<GatherCallOutput>,
 }
@@ -207,7 +214,7 @@ pub trait GatherPlugin<D: TriageDomain>: Send + Sync {
 // ---------------- Stage 3: Analyze ----------------
 
 /// Status of optional post-analyze finding verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationStatus {
     NotRun,
     Verified { kept: usize, dismissed: usize },
@@ -215,14 +222,15 @@ pub enum VerificationStatus {
 }
 
 /// Individual Stage 3 analyzer error recorded when sibling analyzers succeeded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyzerFailure {
     pub plugin_id: PluginId,
     pub error: String,
 }
 
 /// Merged output of Stage 3 Analyze across all registered analyzers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
 pub struct AnalyzeStageOutput<D: TriageDomain> {
     pub per_analyzer: Vec<AnalyzerOutput<D>>,
     pub findings: Vec<Finding<D>>,
@@ -260,7 +268,7 @@ pub trait Analyzer<D: TriageDomain>: Send + Sync {
 // ---------------- Stage 4: Brief ----------------
 
 /// Delivery placement computed for a finding during Stage 4 Brief synthesis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnchorPlacement<A> {
     Anchored(A),
     SummaryOnly { reason: String },
@@ -268,7 +276,8 @@ pub enum AnchorPlacement<A> {
 }
 
 /// Finding enriched with effective policy metadata and anchor placement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
 pub struct BriefFinding<D: TriageDomain> {
     pub finding: Finding<D>,
     pub effective_mode: RuleMode,
@@ -286,8 +295,15 @@ pub struct BriefStageInput<D: TriageDomain> {
 }
 
 /// Synthesized review brief produced by Stage 4 [`BriefSynthesizer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::BriefOutcome: Serialize",
+    deserialize = "D::BriefOutcome: DeserializeOwned"
+))]
 pub struct Brief<D: TriageDomain> {
+    /// Explanation when the briefer stopped before completing its work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
     pub blocking: bool,
     pub outcome: D::BriefOutcome,
     pub summary: String,
@@ -314,7 +330,11 @@ pub trait BriefSynthesizer<D: TriageDomain>: Send + Sync {
 // ---------------- Stage 5: Action Gate ----------------
 
 /// Proposed outbound side effect produced by [`ActionPlanner::plan_actions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::OutboundAction: Serialize",
+    deserialize = "D::OutboundAction: DeserializeOwned"
+))]
 pub struct CandidateAction<D: TriageDomain> {
     pub action: D::OutboundAction,
     pub contributing_rules: Vec<RuleId>,
@@ -322,7 +342,7 @@ pub struct CandidateAction<D: TriageDomain> {
 }
 
 /// Reason why a candidate or direct outbound action was not emitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SuppressionReason {
     GateShadowOnly,
     GateDryRun,
@@ -332,7 +352,11 @@ pub enum SuppressionReason {
 }
 
 /// Outbound action withheld by the planner or policy gate, paired with its reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::OutboundAction: Serialize",
+    deserialize = "D::OutboundAction: DeserializeOwned"
+))]
 pub struct SuppressedAction<D: TriageDomain> {
     pub action: D::OutboundAction,
     pub reason: SuppressionReason,
@@ -376,7 +400,11 @@ impl<D: TriageDomain> From<Vec<CandidateAction<D>>> for ActionPlan<D> {
 }
 
 /// Partitioned output of Stage 5 Action Gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::OutboundAction: Serialize",
+    deserialize = "D::OutboundAction: DeserializeOwned"
+))]
 pub struct ActionGateOutput<D: TriageDomain> {
     pub emitted: Vec<D::OutboundAction>,
     pub pending_approval: Vec<CandidateAction<D>>,
@@ -387,7 +415,7 @@ pub struct ActionGateOutput<D: TriageDomain> {
 }
 
 /// Controls which brief findings an [`ActionPlanner`] receives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ActionVisibility {
     VisibleOnly,
     AllFindings,
@@ -414,7 +442,7 @@ pub trait ActionPlanner<D: TriageDomain>: Send + Sync {
 // ---------------- Stage 6: Improve ----------------
 
 /// Aggregated false-positive and acceptance statistics for one [`RuleId`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleOutcomeStats {
     pub rule_id: RuleId,
     pub total: usize,
@@ -424,7 +452,11 @@ pub struct RuleOutcomeStats {
 }
 
 /// Output of Stage 6 Improve containing per-rule statistics and policy proposals.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::PolicyPatch: Serialize",
+    deserialize = "D::PolicyPatch: DeserializeOwned"
+))]
 pub struct ImproveOutput<D: TriageDomain> {
     pub stats: Vec<RuleOutcomeStats>,
     pub proposals: Vec<PolicyProposal<D>>,

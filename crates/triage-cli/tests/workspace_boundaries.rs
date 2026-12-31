@@ -57,7 +57,9 @@ struct PackageSpec {
 fn classify_package(name: &str) -> Option<Layer> {
     match name {
         "triage-proto" => Some(Layer::L0),
-        "triage-git" | "triage-llm" | "corbits-core-sqlite" | PROCESS_CRATE => Some(Layer::L1),
+        "triage-git" | "triage-llm" | "triage-runtime" | "corbits-core-sqlite" | PROCESS_CRATE => {
+            Some(Layer::L1)
+        }
         "triage-cli" => Some(Layer::L3),
         _ if name
             .strip_prefix("plugin-")
@@ -81,6 +83,8 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
                 || (pkg_name == "triage-llm" && dep_name == "ureq")
                 || (pkg_name == "corbits-core-sqlite"
                     && matches!(dep_name, "rusqlite" | "corbits-core" | "tokio"))
+                || (matches!(pkg_name, "triage-runtime" | "triage-llm")
+                    && matches!(dep_name, "corbits-core" | "tokio"))
         }
         Layer::L2 if is_isolation_plugin(pkg_name) => false,
         Layer::L2 => {
@@ -89,7 +93,10 @@ fn is_allowed_external_dep(layer: Layer, pkg_name: &str, dep_name: &str) -> bool
                 || (pkg_name == "plugin-code-graph"
                     && (dep_name == "tree-sitter" || dep_name.starts_with("tree-sitter-")))
         }
-        Layer::L3 => matches!(dep_name, "clap" | "serde" | "serde_json" | "thiserror"),
+        Layer::L3 => matches!(
+            dep_name,
+            "corbits-core" | "tokio" | "clap" | "serde" | "serde_json" | "thiserror"
+        ),
     }
 }
 

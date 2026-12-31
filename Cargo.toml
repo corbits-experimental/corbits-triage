@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/corbits-core-sqlite",
+    "crates/triage-runtime",
     "crates/triage-proto",
     "crates/triage-git",
     "crates/triage-llm",

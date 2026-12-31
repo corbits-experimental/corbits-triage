@@ -79,6 +79,9 @@ pub struct AnalyzerOutput<D: TriageDomain> {
     pub notes: Vec<String>,
     #[serde(default)]
     pub skipped: bool,
+    /// Accepted findings survive a stopped analyzer, including on replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
 }
 
 /// Enforcement posture for an individual rule or wildcard pattern.
@@ -127,7 +130,7 @@ impl Default for RulePolicy {
 }
 
 /// Error returned when validating or applying a [`PolicyProposal`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum PolicyError {
     #[error("policy proposal targets hash {expected}, but current policy hash is {actual}")]
     HashMismatch {
@@ -145,7 +148,7 @@ pub enum PolicyError {
 }
 
 /// Declarative rule mutation inside a [`PolicyProposal`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuleChange {
     /// Inserts or replaces the rule policy for `target`.
     Upsert {
@@ -159,7 +162,7 @@ pub enum RuleChange {
 }
 
 /// Quantitative outcome evidence justifying a [`PolicyProposal`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProposalEvidence {
     pub total_events: usize,
     pub false_positive_count: usize,
@@ -168,7 +171,11 @@ pub struct ProposalEvidence {
 }
 
 /// Compare-and-swap policy update proposal emitted by Stage 6 Improve.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "D::PolicyPatch: Serialize",
+    deserialize = "D::PolicyPatch: DeserializeOwned"
+))]
 pub struct PolicyProposal<D: TriageDomain> {
     pub base_policy_hash: PolicyHash,
     pub reason: String,
@@ -369,14 +376,15 @@ impl<D: TriageDomain> Policy<D> {
 }
 
 /// Immutable policy snapshot paired with its precomputed [`PolicyHash`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
 pub struct PolicySnapshot<D: TriageDomain> {
     pub hash: PolicyHash,
     pub policy: Policy<D>,
 }
 
 /// Human or downstream feedback signal recorded for a previously emitted finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutcomeSignal {
     Accepted,
     FixedInFollowup,
@@ -386,7 +394,7 @@ pub enum OutcomeSignal {
 }
 
 /// Single observed outcome fed into Stage 6 Improve.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutcomeEvent {
     pub run_id: RunId,
     pub subject: SubjectKey,

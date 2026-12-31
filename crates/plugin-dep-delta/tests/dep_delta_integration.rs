@@ -17,12 +17,13 @@ use triage_proto::artifact::{
 };
 use triage_proto::builtin::cache::InMemoryGatherCache;
 use triage_proto::domain::{AnalyzerOutput, ExecutionMode, GateMode, Policy, PolicySnapshot};
-use triage_proto::engine::TriageEngine;
 use triage_proto::hooks::StageError;
 use triage_proto::keys::{
     ArtifactKey, KeyError, PluginId, PluginVersion, RevisionKey, RunId, SubjectKey,
 };
+use triage_proto::registry::PluginRegistry;
 use triage_proto::stages::{Analyzer, EventRouter, ReviewPlan, RouteCommand, RouteOutput, RunMeta};
+use triage_runtime::Review as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -136,6 +137,7 @@ impl Analyzer<CodePrDomain> for LeanDepObserver {
             ruled_out: Vec::new(),
             notes: Vec::new(),
             skipped: false,
+            incomplete: None,
         })
     }
 }
@@ -446,7 +448,7 @@ fn engine_end_to_end_lean_scope_markdown_and_gather_cache_hit() -> TestResult {
 
     let observed = Arc::new(Mutex::new(None));
     let cache = InMemoryGatherCache::new();
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(DepDeltaPluginPack::new())?;
     engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
     engine.set_gather_cache(cache.clone());
@@ -753,7 +755,7 @@ fn gather_emits_runtime_section_even_without_dependency_diff_changes() -> TestRe
     let head_sha = git_rev_parse(repo, "HEAD")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     engine.register_pack(DepDeltaPluginPack::new())?;
     engine.add_analyzer(LeanDepObserver::new(Arc::clone(&observed))?);
     let policy = Policy::<CodePrDomain>::new(GateMode::Active);
@@ -816,7 +818,7 @@ fn gather_reads_runtime_files_from_head_ref_git_blob_ignoring_working_tree_and_s
     fs::write(repo.join(".node-version"), "99.0.0\n")?;
 
     let observed = Arc::new(Mutex::new(None));
-    let mut engine = TriageEngine::<CodePrDomain>::minimal(TestPrRouter);
+    let mut engine = PluginRegistry::<CodePrDomain>::minimal(TestPrRouter);
     let pack = DepDeltaPluginPack::new().with_probe_host_runtimes(false);
     assert!(!pack.probe_host_runtimes());
     engine.register_pack(pack)?;

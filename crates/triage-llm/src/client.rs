@@ -80,7 +80,7 @@ impl ChatRole {
 }
 
 /// Optional provider reasoning effort hint for OpenAI-compatible chat completions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ReasoningEffort {
     Low,
     Medium,
@@ -127,6 +127,10 @@ impl std::str::FromStr for ReasoningEffort {
 
 /// Typed `OpenAI` native function tool call for the single `shell` tool schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "native",
+    derive(serde::Serialize, serde::Deserialize, corbits_core::Shaped)
+)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,

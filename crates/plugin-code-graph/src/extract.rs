@@ -13,7 +13,6 @@ use crate::{RepoRef, SymbolDef, gather_err};
 
 const HUNK_LINE_PADDING: u32 = 5;
 const MAX_DEF_SIGNATURE_CHARS: usize = 96;
-const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_USE_WALK_NODES: usize = 1024;
 const SIGNATURE_KEYWORDS: &str = "abstract async const data declare def default export extern \
     final fn func function function* get inline internal native open override private protected \
@@ -66,6 +65,7 @@ pub(crate) enum CalleeTier {
 
 pub(crate) struct ParsedFile {
     pub(crate) definitions: Vec<SymbolDef>,
+    pub(crate) touched: BTreeSet<String>,
     pub(crate) imports: Vec<String>,
     pub(crate) referenced_symbols: BTreeMap<String, CalleeTier>,
 }
@@ -141,13 +141,13 @@ pub(crate) fn collect_changed_hunk_ranges(
         .map(|p| format!(":(literal){p}"))
         .collect();
     let spec_refs: Vec<&str> = literal_specs.iter().map(String::as_str).collect();
-    // Expected: fall back to full-file scanning if diff exceeds MAX_DIFF_BYTES or fails.
+    // A failed diff still permits a full-file scan.
     let raw = git_diff_bounded_paths(
         repo.root,
         diff_base,
         repo.head_sha,
         &spec_refs,
-        MAX_DIFF_BYTES,
+        crate::NO_BYTE_LIMIT,
     )
     .ok()?;
     let parsed = parse_unified_diff(&raw);
@@ -186,11 +186,13 @@ pub(crate) fn analyze_file_source(
     let Some(tree) = parser.parse(source, None) else {
         return ParsedFile {
             definitions: Vec::new(),
+            touched: BTreeSet::new(),
             imports: Vec::new(),
             referenced_symbols: BTreeMap::new(),
         };
     };
     let mut definitions = Vec::new();
+    let mut touched = BTreeSet::new();
     let mut imports = BTreeSet::new();
     let mut imported_symbols = BTreeSet::new();
     let mut cursor = tree.walk();
@@ -200,6 +202,15 @@ pub(crate) fn analyze_file_source(
             && let Some(name_node) = node.child_by_field_name("name")
             && let Some(name) = node_text(name_node, source)
         {
+            // Neighbors are useful on the map. Expand callers only for definitions
+            // overlapping a changed hunk, including edits deep in a function body.
+            if ranges_overlap(
+                hunk_ranges,
+                line_number(node.start_position().row),
+                line_number(node.end_position().row),
+            ) {
+                touched.insert(name.to_owned());
+            }
             let signature = extract_def_signature(node, name_node, sym_kind, source);
             definitions.push(SymbolDef {
                 name: name.to_owned(),
@@ -249,6 +260,7 @@ pub(crate) fn analyze_file_source(
                 }
                 return ParsedFile {
                     definitions,
+                    touched,
                     imports: imports.into_iter().collect(),
                     referenced_symbols,
                 };

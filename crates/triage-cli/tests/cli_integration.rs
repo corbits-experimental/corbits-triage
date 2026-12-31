@@ -7,23 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use plugin_review_pack::response::{
-    StructuredAnalyzerResponse, StructuredFinding, StructuredRuledOut, encode_analyzer_response,
-};
-use serde_json::json;
+#[path = "../../../tests/shell_fixture.rs"]
+mod shell_fixture;
+use shell_fixture::{FixtureShell, reply};
 use triage_cli::{
     CliCommand, GatherPacksConfig, OutputFormat, ReasoningStrategy, ReviewConfig, parse_args,
     run_review_with_clients,
 };
-use triage_git::diff::{DiffLineKind, ParsedDiff};
-use triage_git::domain::{
-    CodeAnchor, CodeFix, PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome, PrSeverity,
-};
-use triage_git::git::git_diff_parsed;
+use triage_git::domain::{PrBlockingPolicy, PrDeliveryMode, PrOutboundAction, PrOutcome};
 use triage_llm::ReasoningEffort;
 use triage_llm::client::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
 use triage_llm::error::LlmError;
-use triage_llm::shell::MockIsolation;
+
 use triage_proto::stages::{ActionVisibility, VerificationStatus};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -33,7 +28,6 @@ const ANALYZER_USAGE: TokenUsage = TokenUsage {
     output_tokens: 120,
     cached_input_tokens: 960,
 };
-const BRIEF_JSON: &str = r#"{"summary":"Review completed across active analyzers with verified findings.","open_questions":[]}"#;
 const BRIEF_USAGE: TokenUsage = TokenUsage {
     input_tokens: 600,
     output_tokens: 60,
@@ -55,37 +49,10 @@ struct ScriptedTestClient {
 }
 
 impl ScriptedTestClient {
-    fn for_diff(diff: &ParsedDiff) -> Self {
-        let (anchor, evidence) = first_added_anchor(diff).map_or_else(
-            || (None, "diff change detected".to_owned()),
-            |(anchor, line)| (Some(anchor), line.trim().to_owned()),
-        );
-        let logic_payload = StructuredAnalyzerResponse {
-            findings: vec![StructuredFinding {
-                kind: None,
-                rule: "test-edge-case".to_owned(),
-                title: "Verify boundary handling on modified path".to_owned(),
-                summary: "Test logic analyzer flagged the changed hunk for verification."
-                    .to_owned(),
-                severity: PrSeverity::Medium,
-                confidence_bps: 8_500,
-                anchor: anchor.clone(),
-                evidence,
-                fixes: vec![CodeFix {
-                    description: "Return default 30 seconds instead of 0.".to_owned(),
-                    replacement: "return 30;".to_owned(),
-                }],
-            }],
-            ruled_out: vec![StructuredRuledOut {
-                rule: "checked-non-empty".to_owned(),
-                anchor,
-                reason: "Non-empty inputs parse with a bounded default.".to_owned(),
-            }],
-            notes: vec!["test logic pass".to_owned()],
-        };
+    fn new() -> Self {
         Self {
-            logic_content: encode_analyzer_response(&logic_payload),
-            empty_content: encode_analyzer_response(&StructuredAnalyzerResponse::default()),
+            logic_content: "triage finding src/config.rs 2-4 defect medium 80 test-edge-case 'Verify boundary handling on modified path' 'Test logic analyzer flagged the changed hunk for verification.' 'return 0' 'Return default 30 seconds instead of 0.' --replace '    if raw.is_empty() { return 30; }' && triage ruled-out checked-non-empty src/config.rs 5 'Non-empty inputs parse with a bounded default.' && triage done".into(),
+            empty_content: "triage done".into(),
         }
     }
 }
@@ -96,20 +63,18 @@ impl LlmClient for ScriptedTestClient {
         let system = request.messages.first().map_or("", |m| m.content.as_str());
         let user = request.messages.get(1).map_or("", |m| m.content.as_str());
 
+        assert!(request.enable_shell_tool && !request.json_mode);
         if user.contains("### Skeptic Verifier Task") {
-            let verdicts: Vec<_> = user
-                .lines()
-                .filter_map(|line| line.strip_prefix("- id: "))
-                .filter_map(|id| id.trim().parse::<u64>().ok())
-                .map(|id| json!({ "id": id, "decision": "keep" }))
-                .collect();
-            return Ok(text_response(
-                json!({ "verdicts": verdicts }).to_string(),
+            return Ok(reply(
+                "triage verdict 1 keep 'zero timeout' && triage done",
                 VERIFIER_USAGE,
             ));
         }
         if system.starts_with("You are the Triage Brief Synthesizer.") {
-            return Ok(text_response(BRIEF_JSON.to_owned(), BRIEF_USAGE));
+            return Ok(reply(
+                "triage summary 'Review completed across active analyzers with verified findings.' && triage done",
+                BRIEF_USAGE,
+            ));
         }
         let content = if user
             .lines()
@@ -120,31 +85,8 @@ impl LlmClient for ScriptedTestClient {
         } else {
             self.empty_content.clone()
         };
-        Ok(text_response(content, ANALYZER_USAGE))
+        Ok(reply(&content, ANALYZER_USAGE))
     }
-}
-
-const fn text_response(content: String, usage: TokenUsage) -> ChatResponse {
-    ChatResponse {
-        content,
-        tool_calls: Vec::new(),
-        usage,
-    }
-}
-
-fn first_added_anchor(diff: &ParsedDiff) -> Option<(CodeAnchor, String)> {
-    diff.files.iter().find_map(|file| {
-        let path = file.new_path.as_deref()?;
-        file.hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .find_map(|line| match (line.kind, line.new_line) {
-                (DiffLineKind::Added, Some(line_no)) => {
-                    Some((CodeAnchor::single_line(path, line_no), line.content.clone()))
-                }
-                _ => None,
-            })
-    })
 }
 
 struct TempWorkspace {
@@ -248,12 +190,11 @@ fn create_test_review_repo() -> Result<(TempWorkspace, TempWorkspace), Box<dyn s
 
 fn run_with_scripted_clients(
     config: &ReviewConfig,
-    diff: &ParsedDiff,
 ) -> Result<triage_cli::CliReviewOutput, triage_cli::CliError> {
     run_review_with_clients(
         config,
-        Arc::new(ScriptedTestClient::for_diff(diff)),
-        Arc::new(MockIsolation::new(Vec::new())),
+        Arc::new(ScriptedTestClient::new()),
+        Arc::new(FixtureShell(config.repo_root.clone())),
         TEST_MODEL_NAME,
     )
 }
@@ -261,7 +202,6 @@ fn run_with_scripted_clients(
 #[test]
 fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestResult {
     let (repo, docs) = create_test_review_repo()?;
-    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
 
     let config = ReviewConfig {
         repo_root: repo.path().to_path_buf(),
@@ -269,10 +209,11 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
         head_ref: "HEAD".to_owned(),
         pr_title: Some("Allow empty timeout input".to_owned()),
         docs_dir: Some(docs.path().to_path_buf()),
+        ephemeral: true,
         ..ReviewConfig::default()
     };
 
-    let output = run_with_scripted_clients(&config, &diff)?;
+    let output = run_with_scripted_clients(&config)?;
 
     // Gather ran git scanner, docs loader, dependency delta, and code graph packs by default.
     let artifact_keys: Vec<&str> = output
@@ -312,7 +253,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert!(
         gate.emitted
             .iter()
-            .any(|a| matches!(a, PrOutboundAction::InlineComment { .. }))
+            .any(|a| matches!(a, PrOutboundAction::InlineComment { anchor, body, .. } if (anchor.start_line, anchor.end_line) == (2, 4) && body.contains("```suggestion\n    if raw.is_empty() { return 30; }\n```")))
     );
     assert!(
         gate.emitted
@@ -342,28 +283,21 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
             .contains("- Verification: verified (1 kept, 0 dismissed)")
     );
     assert!(output.rendered.contains("Wall-clock duration:"));
-    assert!(output.rendered.contains("Executed commands: 0"));
-    assert_eq!(output.executed_commands, 0);
+    assert!(output.executed_commands > 0);
 
-    let json_output = run_with_scripted_clients(
-        &ReviewConfig {
-            output_format: OutputFormat::Json,
-            ..config.clone()
-        },
-        &diff,
-    )?;
+    let json_output = run_with_scripted_clients(&ReviewConfig {
+        output_format: OutputFormat::Json,
+        ..config.clone()
+    })?;
     assert_json_report_fields(&json_output.rendered)?;
 
-    let disabled_output = run_with_scripted_clients(
-        &ReviewConfig {
-            gather_packs: GatherPacksConfig {
-                dep_delta: false,
-                code_graph: false,
-            },
-            ..config.clone()
+    let disabled_output = run_with_scripted_clients(&ReviewConfig {
+        gather_packs: GatherPacksConfig {
+            dep_delta: false,
+            code_graph: false,
         },
-        &diff,
-    )?;
+        ..config.clone()
+    })?;
     let disabled_keys: Vec<&str> = disabled_output
         .report
         .artifacts
@@ -373,53 +307,104 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert!(!disabled_keys.contains(&"triage.dep_delta/git.dep_delta"));
     assert!(!disabled_keys.contains(&"triage.code_graph/git.code_graph"));
 
-    assert_capped_round_handoff(config, &diff)
+    assert_capped_round_handoff(config)
+}
+
+#[test]
+fn concurrent_cli_reviews_get_independent_history_unless_ephemeral() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let state = TempWorkspace::create("history")?;
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_triage-cli"));
+        command
+            .env("XDG_STATE_HOME", state.path())
+            .current_dir(repo.path());
+        command
+    };
+    // A round handoff goes through the real router without needing a model.
+    let review = || {
+        let mut cmd = cli();
+        cmd.args([
+            "review",
+            "--review-round",
+            "2",
+            "--max-review-rounds",
+            "1",
+            "--json",
+        ]);
+        cmd
+    };
+    let read =
+        |output: std::process::Output| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+    read(review().arg("--ephemeral").output()?)?;
+    assert!(fs::read_dir(state.path())?.next().is_none());
+    let first = review().stdout(std::process::Stdio::piped()).spawn()?;
+    let second = read(review().output()?)?;
+    let first = read(first.wait_with_output()?)?;
+    assert_ne!(first.get("run_id"), second.get("run_id"));
+    for report in [first, second] {
+        let id = report
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing review id")?;
+        let replayed = read(cli().args(["show", id, "--json"]).output()?)?;
+        assert_eq!(replayed.get("run_id"), report.get("run_id"));
+        assert_eq!(
+            replayed.get("outcome").and_then(serde_json::Value::as_str),
+            Some("RouteToPerson")
+        );
+    }
+    Ok(())
 }
 
 #[test]
 fn review_requires_head_checked_out_and_clean() -> TestResult {
     let (repo, _docs) = create_test_review_repo()?;
-    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
     let config = ReviewConfig {
         repo_root: repo.path().to_path_buf(),
+        ephemeral: true,
         ..ReviewConfig::default()
     };
 
     repo.write_file("untracked.txt", "scratch\n")?;
-    run_with_scripted_clients(&config, &diff)?;
+    run_with_scripted_clients(&config)?;
 
     repo.git(&["tag", "-a", "v1", "-m", "v1"])?;
     let tagged = ReviewConfig {
         head_ref: "v1".to_owned(),
         ..config.clone()
     };
-    run_with_scripted_clients(&tagged, &diff)?;
+    run_with_scripted_clients(&tagged)?;
 
     repo.write_file("src/config.rs", "// uncommitted\n")?;
-    let err = run_with_scripted_clients(&config, &diff)
+    let err = run_with_scripted_clients(&config)
         .err()
         .ok_or("dirty tree accepted")?;
     assert!(err.to_string().contains("uncommitted changes"));
 
     repo.git(&["checkout", "-q", "--", "src/config.rs"])?;
     repo.git(&["checkout", "-q", "--detach", "HEAD~1"])?;
-    let err = run_with_scripted_clients(&tagged, &diff)
+    let err = run_with_scripted_clients(&tagged)
         .err()
         .ok_or("mismatched head accepted")?;
     assert!(err.to_string().contains("not checked out"));
     Ok(())
 }
 
-fn assert_capped_round_handoff(config: ReviewConfig, diff: &ParsedDiff) -> TestResult {
-    let capped_output = run_with_scripted_clients(
-        &ReviewConfig {
-            review_round: 3,
-            max_review_rounds: Some(2),
-            output_format: OutputFormat::Json,
-            ..config
-        },
-        diff,
-    )?;
+fn assert_capped_round_handoff(config: ReviewConfig) -> TestResult {
+    let capped_output = run_with_scripted_clients(&ReviewConfig {
+        review_round: 3,
+        max_review_rounds: Some(2),
+        output_format: OutputFormat::Json,
+        ..config
+    })?;
     assert_eq!(capped_output.metrics.calls, 0);
     let capped_json: serde_json::Value = serde_json::from_str(&capped_output.rendered)?;
     assert_eq!(
@@ -467,10 +452,12 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
             "/findings/0/fixes/0/description",
             "Return default 30 seconds instead of 0.",
         ),
-        ("/findings/0/fixes/0/replacement", "return 30;"),
+        (
+            "/findings/0/fixes/0/replacement",
+            "    if raw.is_empty() { return 30; }",
+        ),
         ("/ruled_out/0/plugin", "triage.review.logic"),
         ("/ruled_out/0/rule", "triage.review.logic/checked-non-empty"),
-        ("/ruled_out/0/path", "src/config.rs"),
         (
             "/ruled_out/0/reason",
             "Non-empty inputs parse with a bounded default.",
@@ -498,7 +485,15 @@ fn assert_json_report_fields(rendered: &str) -> TestResult {
     assert_eq!(
         v.pointer("/findings/0/confidence_bps")
             .and_then(Value::as_u64),
-        Some(8_500)
+        Some(8_000)
+    );
+    assert_eq!(
+        v.pointer("/ruled_out/0/start_line").and_then(Value::as_u64),
+        Some(5)
+    );
+    assert_eq!(
+        v.pointer("/findings/0/end_line").and_then(Value::as_u64),
+        Some(4)
     );
     assert_json_telemetry_fields(&v);
     Ok(())
@@ -543,10 +538,10 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
             .and_then(Value::as_u64),
         Some(0)
     );
-    assert_eq!(
+    assert!(
         v.pointer("/metrics/executed_commands")
-            .and_then(Value::as_u64),
-        Some(0)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
     );
     assert!(
         v.pointer("/metrics/duration_ms")
@@ -648,34 +643,14 @@ fn cli_arg_parsing_enforces_flags_and_rejects_invalid_inputs() -> TestResult {
 #[test]
 fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestResult {
     let (repo, _docs) = create_test_review_repo()?;
-    let diff = git_diff_parsed(repo.path(), "HEAD~1", "HEAD")?;
-    let (anchor, evidence) = first_added_anchor(&diff).map_or_else(
-        || (None, "diff change detected".to_owned()),
-        |(a, line)| (Some(a), line.trim().to_owned()),
-    );
-    let critical_payload = StructuredAnalyzerResponse {
-        findings: vec![StructuredFinding {
-            kind: None,
-            rule: "critical-auth-bypass".to_owned(),
-            title: "Critical auth bypass".to_owned(),
-            summary: "Verified critical defect.".to_owned(),
-            severity: PrSeverity::Critical,
-            confidence_bps: 9_500,
-            anchor,
-            evidence,
-            fixes: Vec::new(),
-        }],
-        ruled_out: Vec::new(),
-        notes: Vec::new(),
-    };
     let make_client = || -> Arc<dyn LlmClient> {
-        Arc::new(ScriptedTestClient {
-            logic_content: encode_analyzer_response(&critical_payload),
-            empty_content: encode_analyzer_response(&StructuredAnalyzerResponse::default()),
-        })
+        let mut client = ScriptedTestClient::new();
+        client.logic_content = client.logic_content.replace("medium", "critical");
+        Arc::new(client)
     };
-
+    let saved = TempWorkspace::create("checkpoints")?;
     let default_cfg = ReviewConfig {
+        checkpoint_dir: Some(saved.path().to_path_buf()),
         repo_root: repo.path().to_path_buf(),
         base_ref: "HEAD~1".to_owned(),
         head_ref: "HEAD".to_owned(),
@@ -684,7 +659,7 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
     let default_out = run_review_with_clients(
         &default_cfg,
         make_client(),
-        Arc::new(MockIsolation::new(Vec::new())),
+        Arc::new(FixtureShell(repo.path().to_owned())),
         TEST_MODEL_NAME,
     )?;
     assert!(
@@ -703,7 +678,7 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
     let advisory_out = run_review_with_clients(
         &advisory_cfg,
         make_client(),
-        Arc::new(MockIsolation::new(Vec::new())),
+        Arc::new(FixtureShell(repo.path().to_owned())),
         TEST_MODEL_NAME,
     )?;
     assert!(
@@ -714,6 +689,436 @@ fn advisory_only_flag_toggles_blocking_on_verified_critical_finding() -> TestRes
             .is_some_and(|b| b.blocking),
         "--advisory-only must keep blocking=false even on Critical findings"
     );
+    assert_eq!(advisory_out.report.analyze, default_out.report.analyze);
+    Ok(())
+}
+
+#[test]
+fn shell_scripts_can_correct_file_verify_and_route_without_final_json() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    // A tool batch can place done before another shell call.
+    let mut batch = reply("triage done", ANALYZER_USAGE);
+    let mut filing = reply(
+        "git diff --no-ext-diff --no-textconv --end-of-options HEAD~1 HEAD -- src/config.rs | grep -q return && triage finding src/config.rs 3 defect 95 timeout 'Zero timeout' 'Empty input disables timeout' 'return 0' && echo UNREACHABLE",
+        ANALYZER_USAGE,
+    )
+    .tool_calls
+    .pop()
+    .ok_or("missing shell command")?;
+    filing.id = "filing".into();
+    batch.tool_calls.push(filing);
+    let client = Arc::new(triage_llm::MockLlmClient::new(vec![
+        batch,
+        reply(
+            "triage retry 1 finding other.rs 20 defect info 90 style Other Impact Evidence && triage done",
+            ANALYZER_USAGE,
+        ),
+        reply("triage note 'Read caller' && triage done", ANALYZER_USAGE),
+        reply(
+            "printf 'return 0' | triage retry 1 finding src/config.rs 3 defect high 95 timeout 'Zero timeout' 'Empty input disables timeout' -",
+            ANALYZER_USAGE,
+        ),
+        // A corrected location can change the help text. It still belongs to the
+        // original receipt, even if the agent tries the corrected command first.
+        reply(
+            "triage ruled-out timeout 'src/config.rs 3' 'no panic'",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage ruled-out timeout src/config.rs 3 'no panic'",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage retry 3 ruled-out timeout src/config.rs 3 'no panic'",
+            ANALYZER_USAGE,
+        ),
+        reply("triage done", ANALYZER_USAGE),
+        reply(
+            "grep 'return 0' src/config.rs && triage verdict 1 keep 'branch returns zero' && triage done",
+            VERIFIER_USAGE,
+        ),
+        reply(
+            "triage route 'API owner' 'Confirm timeout policy' & triage question 'Allow no timeout?' & wait; triage summary 'Recheck empty input.' && triage done",
+            BRIEF_USAGE,
+        ),
+    ]));
+    let output = run_review_with_clients(
+        &config,
+        Arc::clone(&client) as Arc<dyn LlmClient>,
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )?;
+    let brief = output.report.brief.ok_or("missing brief")?;
+    let finding = brief.findings.first().ok_or("missing saved finding")?;
+    assert!(brief.failed_analyzers.is_empty());
+    assert_eq!(brief.findings.len(), 1);
+    assert_eq!(finding.finding.ext.evidence, "return 0");
+    assert_eq!(brief.open_questions, ["Allow no timeout?"]);
+    assert!(matches!(brief.outcome,PrOutcome::RouteToPerson{owner,..} if owner=="API owner"));
+    assert_eq!(brief.summary, "Recheck empty input.");
+    let requests = client.recorded_requests();
+    assert!(requests.iter().all(|r| r.enable_shell_tool && !r.json_mode));
+    let response = requests
+        .get(1)
+        .ok_or("missing rejection feedback")?
+        .messages
+        .iter()
+        .filter(|m| m.role == triage_llm::client::ChatRole::Tool)
+        .map(|m| m.content.as_str())
+        .collect::<String>();
+    assert!(response.contains("triage retry 1 finding"), "{response}");
+    assert!(!response.contains("UNREACHABLE"), "{response}");
+    Ok(())
+}
+
+#[test]
+fn only_verified_advisories_allow_auto_merge() -> TestResult {
+    for (verified, verdicts) in [
+        (
+            true,
+            vec![Ok(reply(
+                "triage verdict 1 keep observed && triage done",
+                VERIFIER_USAGE,
+            ))],
+        ),
+        (
+            false,
+            vec![Err(LlmError::ApiError {
+                status_code: Some(503),
+                body: "verifier unavailable".into(),
+            })],
+        ),
+        (
+            false,
+            vec![
+                Ok(reply(
+                    "triage verdict 1 dismiss safe && triage verdict 1 keep unsafe",
+                    VERIFIER_USAGE,
+                )),
+                Ok(reply("triage done", VERIFIER_USAGE)),
+            ],
+        ),
+    ] {
+        let (repo, _docs) = create_test_review_repo()?;
+        let config = ReviewConfig {
+            repo_root: repo.path().to_owned(),
+            lenses: Some(vec!["logic".into()]),
+            auto_merge_on_clean: true,
+            ephemeral: true,
+            ..ReviewConfig::default()
+        };
+        let mut replies = vec![Ok(reply(
+            "triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0 && triage done",
+            ANALYZER_USAGE,
+        ))];
+        replies.extend(verdicts);
+        replies.push(Ok(reply(
+            "triage summary 'One advisory.' && triage done",
+            BRIEF_USAGE,
+        )));
+        let client = triage_llm::MockLlmClient::from_results(replies);
+        let output = run_review_with_clients(
+            &config,
+            Arc::new(client),
+            Arc::new(FixtureShell(repo.path().to_owned())),
+            TEST_MODEL_NAME,
+        )?;
+        let brief = output.report.brief.ok_or("missing brief")?;
+        assert_eq!(brief.findings.len(), 1);
+        assert!(brief.incomplete.is_none());
+        assert_eq!(
+            matches!(
+                output.report.analyze.verification,
+                VerificationStatus::Verified { .. }
+            ),
+            verified
+        );
+        assert_eq!(brief.outcome == PrOutcome::Pass, verified);
+        let plan = output.report.action_gate.ok_or("missing plan")?;
+        assert_eq!(
+            plan.emitted
+                .iter()
+                .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. })),
+            verified
+        );
+    }
+    Ok(())
+}
+
+fn check_partial_report(root: &Path, id: &str) -> TestResult {
+    let shown = Command::new(env!("CARGO_BIN_EXE_triage-cli"))
+        .args(["show", id, "--json", "--checkpoint-dir"])
+        .arg(root)
+        .output()?;
+    assert!(shown.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        report.pointer("/failed_analyzers/0/plugin"),
+        Some(&serde_json::json!("triage.review.logic"))
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_agent_keeps_accepted_work_without_claiming_completion() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let saved = TempWorkspace::create("interrupted")?;
+    let config = ReviewConfig {
+        checkpoint_dir: Some(saved.path().to_path_buf()),
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        auto_merge_on_clean: true,
+        ..ReviewConfig::default()
+    };
+    let client = triage_llm::MockLlmClient::from_results(vec![
+        Ok(reply(
+            "sh -c 'triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0; triage finding src/config.rs 3 defect info 80 timeout Zero Empty return0'",
+            ANALYZER_USAGE,
+        )),
+        Err(LlmError::ApiError {
+            status_code: Some(503),
+            body: "lost connection".into(),
+        }),
+        Ok(reply(
+            "triage verdict 1 keep 'observed' && triage done",
+            VERIFIER_USAGE,
+        )),
+        Ok(reply(
+            "triage summary 'Logic review incomplete.' && triage done",
+            BRIEF_USAGE,
+        )),
+    ]);
+    let output = run_review_with_clients(
+        &config,
+        Arc::new(client),
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )?;
+    assert_eq!(output.report.analyze.findings.len(), 1);
+    assert_eq!(output.report.analyze.failed_analyzers.len(), 1);
+    let replayed = triage_cli::show(&triage_cli::SavedReview {
+        run_id: output.report.run_id.to_string(),
+        checkpoint_dir: config.checkpoint_dir.clone(),
+        json: true,
+    })?;
+    assert_eq!(replayed.executed_commands, 0);
+    assert_eq!(replayed.metrics.calls, 0);
+    assert_eq!(replayed.report, output.report);
+    check_partial_report(saved.path(), output.report.run_id.as_str())?;
+    let fresh = run_review_with_clients(
+        &config,
+        Arc::new(ScriptedTestClient::new()),
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )?;
+    assert_ne!(fresh.report.run_id, output.report.run_id);
+    assert!(fresh.metrics.calls > 0);
+    assert!(fresh.report.analyze.failed_analyzers.is_empty());
+    let brief = output.report.brief.ok_or("missing partial report")?;
+    assert!(matches!(brief.outcome, PrOutcome::RouteToPerson { .. }));
+    assert!(
+        !output
+            .report
+            .action_gate
+            .ok_or("missing plan")?
+            .emitted
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_shell_batch_and_plain_reply_require_a_fresh_completion() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    let mut batch = reply("triage findng wrong", ANALYZER_USAGE);
+    let mut done = reply("triage done", ANALYZER_USAGE)
+        .tool_calls
+        .pop()
+        .ok_or("missing done")?;
+    done.id = "done".into();
+    batch.tool_calls.push(done);
+    let client = Arc::new(triage_llm::MockLlmClient::new(vec![
+        batch,
+        ChatResponse {
+            content: "Looks fine".into(),
+            tool_calls: vec![],
+            usage: ANALYZER_USAGE,
+        },
+        reply(
+            "triage finding - - defect high 95 timeout Zero Empty 'return 0' && triage done",
+            ANALYZER_USAGE,
+        ),
+        reply(
+            "triage verdict 1 keep observed && triage done",
+            VERIFIER_USAGE,
+        ),
+        reply(
+            "triage summary 'Fix the timeout' && triage done",
+            BRIEF_USAGE,
+        ),
+    ]));
+    let output = run_review_with_clients(
+        &config,
+        Arc::clone(&client) as Arc<dyn LlmClient>,
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )?;
+    let requests = client.recorded_requests();
+    assert!(requests.get(1).is_some_and(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("stage is still open"))
+    }));
+    assert!(requests.get(2).is_some_and(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("Text cannot submit work"))
+    }));
+    let brief = output.report.brief.ok_or("missing brief")?;
+    assert_eq!(brief.outcome, PrOutcome::AuthorFix);
+    assert!(
+        brief
+            .findings
+            .first()
+            .is_some_and(|bf| bf.finding.anchor.is_none())
+    );
+    Ok(())
+}
+
+#[test]
+fn final_json_alone_cannot_pass_an_unfinished_review() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    let client = triage_llm::MockLlmClient::new(vec![
+        ChatResponse {
+            content: r#"{"findings":[]}"#.into(),
+            tool_calls: Vec::new(),
+            usage: ANALYZER_USAGE,
+        };
+        2
+    ]);
+    let err = run_review_with_clients(
+        &config,
+        Arc::new(client),
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )
+    .err()
+    .ok_or("accepted a legacy reply")?;
+    assert!(err.to_string().contains("triage done"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn corrected_verdict_dismisses_false_alarm_but_unfinished_brief_cannot_clear_merge() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        auto_merge_on_clean: true,
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    let client = triage_llm::MockLlmClient::new(vec![
+        reply(&ScriptedTestClient::new().logic_content, ANALYZER_USAGE),
+        reply(
+            "triage verdict 1 unsure 'check' && triage done",
+            VERIFIER_USAGE,
+        ),
+        reply(
+            "triage retry 1 verdict 2 keep 'different candidate' && triage done",
+            VERIFIER_USAGE,
+        ),
+        reply(
+            "triage retry 1 verdict 1 dismiss 'Caller handles zero' && triage done",
+            VERIFIER_USAGE,
+        ),
+        reply("triage summary 'Ready to merge'", BRIEF_USAGE),
+    ]);
+    let output = run_review_with_clients(
+        &config,
+        Arc::new(client),
+        Arc::new(FixtureShell(repo.path().to_owned())),
+        TEST_MODEL_NAME,
+    )?;
+    assert!(matches!(
+        output.report.analyze.verification,
+        VerificationStatus::Verified {
+            kept: 0,
+            dismissed: 1
+        }
+    ));
+    let brief = output.report.brief.ok_or("missing brief")?;
+    assert!(brief.incomplete.is_some());
+    assert!(brief.summary.contains("Brief incomplete"));
+    assert!(!brief.summary.contains("Ready to merge"));
+    assert!(matches!(brief.outcome, PrOutcome::RouteToPerson { .. }));
+    assert!(
+        !output
+            .report
+            .action_gate
+            .ok_or("missing plan")?
+            .emitted
+            .iter()
+            .any(|a| matches!(a, PrOutboundAction::AutoMerge { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_agent_cli_stops_before_inference() -> TestResult {
+    use triage_llm::{IsolatedOutput, MockIsolation, MockLlmClient};
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".to_owned()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    assert!(
+        config
+            .sandbox
+            .open_with_cli(repo.path(), &repo.path().join("missing-triage"))
+            .is_err()
+    );
+    let client = Arc::new(MockLlmClient::new(vec![]));
+    let sandbox = Arc::new(MockIsolation::new(vec![IsolatedOutput {
+        stdout: String::new(),
+        stderr: "triage: command not found".into(),
+        exit_code: 127,
+        timed_out: false,
+        truncated: false,
+    }]));
+    let result = run_review_with_clients(
+        &config,
+        Arc::<MockLlmClient>::clone(&client),
+        sandbox,
+        TEST_MODEL_NAME,
+    );
+    let error = result.err().ok_or("missing agent CLI accepted")?;
+    assert!(
+        error.to_string().contains("triage: command not found"),
+        "{error}"
+    );
+    assert!(client.recorded_requests().is_empty());
     Ok(())
 }
 
@@ -730,7 +1135,8 @@ fn native_shell_reads_history_and_blocks_workspace_writes_and_network() -> TestR
         listener.local_addr()?.port()
     ));
     let write = IsolatedCommand::new("touch review-probe");
-    let shell = SandboxBackend::default().open(repo.path())?;
+    let shell = SandboxBackend::default()
+        .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?;
     let git = shell.exec(&IsolatedCommand::new(
         "git diff HEAD~1 HEAD -- src/config.rs",
     ))?;
@@ -752,7 +1158,8 @@ fn native_shell_reads_history_and_blocks_workspace_writes_and_network() -> TestR
     assert_ne!(read.exit_code, 0);
     assert_ne!(overwrite.exit_code, 0);
     assert_eq!(fs::read(&checkpoint)?, b"saved");
-    let host = SandboxBackend::Off.open(repo.path())?;
+    let host =
+        SandboxBackend::Off.open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?;
     assert_eq!(host.exec(&connect)?.exit_code, 0);
     assert_eq!(host.exec(&write)?.exit_code, 0);
     assert!(repo.path().join("review-probe").is_file());
@@ -761,6 +1168,107 @@ fn native_shell_reads_history_and_blocks_workspace_writes_and_network() -> TestR
     } else {
         SandboxBackend::Bubblewrap
     };
-    assert!(unsupported.open(repo.path()).is_err());
+    assert!(
+        unsupported
+            .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))
+            .is_err()
+    );
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires native sandbox permissions"]
+fn native_shell_files_verifies_and_briefs() -> TestResult {
+    let (repo, _docs) = create_test_review_repo()?;
+    let config = ReviewConfig {
+        repo_root: repo.path().to_owned(),
+        lenses: Some(vec!["logic".into()]),
+        ephemeral: true,
+        ..ReviewConfig::default()
+    };
+    let mut client = ScriptedTestClient::new();
+    client.logic_content = format!(
+        "git diff HEAD~1 HEAD -- src/config.rs | grep -q 'return 0' && {}",
+        client.logic_content
+    );
+    let output = run_review_with_clients(
+        &config,
+        Arc::new(client),
+        config
+            .sandbox
+            .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?,
+        TEST_MODEL_NAME,
+    )?;
+    assert_eq!(
+        output.executed_commands, 4,
+        "one preflight plus three actual model calls"
+    );
+    assert!(matches!(
+        output.report.analyze.verification,
+        VerificationStatus::Verified {
+            kept: 1,
+            dismissed: 0
+        }
+    ));
+    assert_eq!(
+        output.report.brief.ok_or("missing brief")?.outcome,
+        PrOutcome::AuthorFix
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires native sandbox permissions"]
+fn native_shell_parallel_modules_receive_only_their_own_filings() -> TestResult {
+    use triage_llm::{AgentLoopConfig, agent_cli};
+
+    #[derive(Debug, Default)]
+    struct Tags(Vec<String>);
+    impl agent_cli::Commands for Tags {
+        fn help(&self) -> &'static str {
+            "tag NAME"
+        }
+        fn submit(&mut self, args: &[&str]) -> Result<(), String> {
+            let ["tag", name] = args else {
+                return Err("Use tag NAME".into());
+            };
+            self.0.push((*name).to_owned());
+            Ok(())
+        }
+    }
+
+    let (repo, _docs) = create_test_review_repo()?;
+    let sandbox = triage_cli::SandboxBackend::default()
+        .open_with_cli(repo.path(), Path::new(env!("CARGO_BIN_EXE_triage")))?;
+    let host = Arc::new(triage_llm::agent::ReviewHost::new(
+        corbits_core::Stores::in_memory(),
+        corbits_core::node::drive::random_id(),
+    )?);
+    let mut config = AgentLoopConfig::new(TEST_MODEL_NAME);
+    config.host = Some(Arc::downgrade(&host));
+    let run = |name: &str| {
+        let script = format!(
+            "triage --help | grep -q 'tag NAME' && triage tag {name} | grep -q 'Saved #1' && triage done"
+        );
+        let client = triage_llm::MockLlmClient::new(vec![reply(&script, ANALYZER_USAGE)]);
+        agent_cli::run(
+            Arc::new(client),
+            Arc::clone(&sandbox),
+            "Tag",
+            name,
+            &config,
+            Tags::default(),
+        )
+    };
+    std::thread::scope(|scope| -> TestResult {
+        let agents = ["alpha", "beta"].map(|name| (name, scope.spawn(move || run(name))));
+        for (name, agent) in agents {
+            let (tags, stopped) = agent.join().map_err(|_| "agent panicked")??;
+            assert!(stopped.is_none(), "{stopped:?}");
+            assert_eq!(tags.0, [name]);
+        }
+        Ok(())
+    })
 }
