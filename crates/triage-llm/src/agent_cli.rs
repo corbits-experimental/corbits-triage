@@ -102,6 +102,11 @@ impl<C: Commands> Filings<C> {
     fn apply(&mut self, args: &[&str]) -> Result<String, String> {
         let (args, finish) = match args {
             ["done"] => (&[][..], true),
+            ["--done"] | ["done", "--done"] => {
+                return Err(
+                    "Run triage done with no flags. Use --done only on a submission.".into(),
+                );
+            }
             [command @ .., "--done"] if !command.is_empty() => (command, true),
             _ => (args, false),
         };
@@ -325,7 +330,7 @@ impl Channel {
 
 fn help(commands: &impl Commands) -> String {
     format!(
-        "{}\ndone\nUse triage COMMAND with quoted arguments. End the last command with --done. Use - for a final value from stdin.",
+        "Use triage COMMAND with quoted arguments. Use - for a final value from stdin.\n{}\nFinish once. Append --done to a submission to save it and finish. If nothing remains to submit, run exactly `triage done` with no flags.",
         commands.help()
     )
 }
@@ -353,7 +358,7 @@ pub fn run<C: Commands>(
         failed: false,
     }));
     let prompt = format!(
-        "{prompt}\n\nSubmit via shell. triage is ready on PATH. The full syntax is below. Skip CLI discovery and help. Combine submissions with && in one shell call. Put --done on the last submission. Each command reports success or a correction immediately. On failure, fix the rejected item and submit any remaining items. For an empty review run triage done alone. Text replies cannot file results.\n{help}"
+        "{prompt}\n\nSubmit via shell. triage is ready on PATH. The full syntax is below. Skip CLI discovery and help. Combine submissions with && in one shell call. Each command reports success or a correction immediately. On failure, fix the rejected item and submit any remaining items. Text replies cannot file results.\n{help}"
     );
     let result = crate::agent::runtime::run_with_cli(
         client,
