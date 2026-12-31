@@ -85,7 +85,7 @@ impl LlmClient for ScriptedTestClient {
         let content = if user
             .lines()
             .take(10)
-            .any(|line| line.contains("Line-by-Line Logic"))
+            .any(|line| line.contains("Correctness."))
         {
             self.logic_content.clone()
         } else {
@@ -239,7 +239,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
     assert!(artifact_keys.contains(&"triage.code_graph/git.code_graph"));
 
     // ReviewPack ran analyzers + Skeptic Verifier + Brief synthesizer.
-    assert!(output.report.analyze.per_analyzer.len() >= 4);
+    assert_eq!(output.report.analyze.per_analyzer.len(), 3);
     assert!(matches!(
         output.report.analyze.verification,
         VerificationStatus::Verified { kept, dismissed: 0,.. } if kept >= 1
@@ -285,7 +285,7 @@ fn review_runs_full_git_docs_review_pack_and_github_planner_pipeline() -> TestRe
 
     // Non-zero timings, LLM usage metrics, and rendered report contents.
     assert!(output.duration > Duration::ZERO);
-    assert!(output.metrics.calls >= 6);
+    assert_eq!(output.metrics.calls, 5, "three analyzers, Verify and Brief");
     assert!(output.metrics.prompt_tokens > 0);
     assert!(output.metrics.cached_tokens > 0);
     assert!(
@@ -529,7 +529,7 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
         v.pointer("/per_analyzer")
             .and_then(Value::as_array)
             .map(Vec::len),
-        Some(7)
+        Some(3)
     );
     assert!(
         v.pointer("/per_analyzer")
@@ -574,7 +574,7 @@ fn assert_json_telemetry_fields(v: &serde_json::Value) {
     assert!(
         v.pointer("/metrics/llm_calls")
             .and_then(Value::as_u64)
-            .is_some_and(|n| n >= 6)
+            .is_some_and(|n| n == 5)
     );
     assert!(
         v.pointer("/metrics/cache_hit_pct")
